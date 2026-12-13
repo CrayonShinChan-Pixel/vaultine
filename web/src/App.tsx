@@ -1,13 +1,13 @@
 import * as React from 'react';
 import {
   Database, LayoutDashboard, HardDrive, KeyRound, Moon, Sun, Copy, Check, Trash2,
-  Search, Plus, LogOut, X, LoaderCircle, PanelLeftClose, PanelLeftOpen,
+  Search, Plus, LogOut, X, PanelLeftClose, PanelLeftOpen,
   ChevronRight, ChevronsUpDown, Folder, FolderPlus, File, FileText, FileCode,
   FileArchive, FileAudio, FileVideo, FileImage, FileSpreadsheet, Upload, Download,
   Pencil, Info, RefreshCw, ArrowUp, Ellipsis, TriangleAlert, Lock, Boxes, Layers,
   Users, Settings, History, ShieldCheck, Clock, RotateCcw, UserPlus, Eye, EyeOff,
   BookOpen, Link2, Tags, Globe, Archive, ScrollText, KeySquare, Bell, CopyCheck,
-  ScanSearch, Recycle, Share2, ChartColumn, Menu, FolderDown, FolderInput, Move,
+  ScanSearch, Recycle, Share2, ChartColumn, Menu, FolderDown, FolderInput,
   Snowflake, Gauge, Table as TableIcon, Play, ArrowRightLeft, Flame,
   ArchiveRestore, Keyboard, ListChecks,
 } from 'lucide-react';
@@ -19,8 +19,9 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Sheet, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from '@/components/ui/sheet';
 import {
-  Sidebar, SidebarHeader, SidebarContent, SidebarFooter, SidebarGroup, SidebarGroupLabel,
-  SidebarMenu, SidebarMenuItem, SidebarMenuButton, SidebarInset,
+  Sidebar, SidebarContent, SidebarFooter, SidebarGroup, SidebarGroupLabel,
+  SidebarHeader, SidebarInset, SidebarMenu, SidebarMenuButton, SidebarMenuItem,
+  SidebarProvider,
 } from '@/components/ui/sidebar';
 import {
   DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuItem,
@@ -30,6 +31,37 @@ import { Progress } from '@/components/ui/progress';
 import { Select, SelectTrigger, SelectValue, SelectContent, SelectItem } from '@/components/ui/select';
 import { Switch } from '@/components/ui/switch';
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs';
+import { Alert, AlertAction, AlertDescription, AlertTitle } from '@/components/ui/alert';
+import {
+  AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent,
+  AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
+} from '@/components/ui/alert-dialog';
+import { Avatar, AvatarFallback } from '@/components/ui/avatar';
+import {
+  Breadcrumb, BreadcrumbItem, BreadcrumbLink, BreadcrumbList, BreadcrumbPage,
+  BreadcrumbSeparator,
+} from '@/components/ui/breadcrumb';
+import { Checkbox } from '@/components/ui/checkbox';
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
+import {
+  ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuTrigger,
+} from '@/components/ui/context-menu';
+import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from '@/components/ui/empty';
+import { Field, FieldDescription, FieldLabel } from '@/components/ui/field';
+import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupInput } from '@/components/ui/input-group';
+import { Label } from '@/components/ui/label';
+import {
+  Pagination, PaginationContent, PaginationItem, PaginationLink,
+  PaginationNext, PaginationPrevious,
+} from '@/components/ui/pagination';
+import { ScrollArea } from '@/components/ui/scroll-area';
+import { Separator } from '@/components/ui/separator';
+import { Skeleton } from '@/components/ui/skeleton';
+import { Toaster } from '@/components/ui/sonner';
+import { toast } from 'sonner';
+import { Spinner } from '@/components/ui/spinner';
+import { Textarea } from '@/components/ui/textarea';
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
 import {
   api, bucketPath, downloadObject, uploadObject, getToken, setToken,
   previewBlob, batchDownloadZip, bucketBackupZip, exportConfigJson,
@@ -45,9 +77,9 @@ import {
 } from '@/lib/api';
 import { cn, fmtSize, fmtNum, fmtDate } from '@/lib/utils';
 import {
-  AdminExtras, BatchJobsDialog, ContextMenu, ImageTools, InlinePreview,
+  AdminExtras, BatchJobsDialog, ImageTools, InlinePreview,
   ObjectThumb, ReplicationStatusLine, RestoreZipDialog, ShortcutHelpDialog,
-  TextEditor, isImageKey, isTextKey, type ContextMenuItem,
+  TextEditor, isImageKey, isTextKey,
 } from '@/batch3';
 
 /*
@@ -70,6 +102,10 @@ function useTheme() {
     localStorage.setItem('os-theme', dark ? 'dark' : 'light');
   }, [dark]);
   return { dark, toggle: () => setDark((d) => !d) };
+}
+
+interface ObjectMenuItem {
+  label: string; icon?: React.ReactNode; danger?: boolean; onClick: () => void;
 }
 
 type Route =
@@ -150,16 +186,16 @@ function FormSelect<T extends string>({ id, label, value, onChange, options, hin
   options: { value: T; label: string }[]; hint?: string;
 }) {
   return (
-    <div className="space-y-2">
-      <label htmlFor={id} className="text-sm font-medium">{label}</label>
+    <Field>
+      <FieldLabel htmlFor={id}>{label}</FieldLabel>
       <Select items={options} value={value} onValueChange={(v) => v && onChange(v as T)}>
         <SelectTrigger id={id}><SelectValue /></SelectTrigger>
         <SelectContent>
           {options.map((o) => <SelectItem key={o.value} value={o.value}>{o.label}</SelectItem>)}
         </SelectContent>
       </Select>
-      {hint && <p className="text-muted-foreground text-sm leading-relaxed">{hint}</p>}
-    </div>
+      {hint && <FieldDescription>{hint}</FieldDescription>}
+    </Field>
   );
 }
 
@@ -182,23 +218,52 @@ function CopyBtn({ text, label, className }: { text: string; label?: string; cla
 }
 
 function SecretRow({ label, value }: { label: string; value: string }) {
+  const [done, setDone] = React.useState(false);
   return (
     <div className="flex flex-wrap items-center gap-2">
-      <Badge variant="secondary" className="order-1 min-w-24 shrink-0 justify-center">{label}</Badge>
-      <CopyBtn text={value} className="order-2 ml-auto shrink-0 sm:order-3 sm:ml-0" />
-      <Input readOnly value={value} onFocus={(e) => e.target.select()}
-        className="order-3 h-11 w-full min-w-0 font-mono text-base sm:order-2 sm:h-9 sm:w-auto sm:flex-1 sm:text-sm" />
+      <Badge variant="secondary" className="min-w-24 shrink-0 justify-center">{label}</Badge>
+      <InputGroup className="h-11 min-w-0 flex-1 basis-56 sm:h-9">
+        <InputGroupInput readOnly value={value} aria-label={label}
+          onFocus={(e) => e.target.select()} className="font-mono text-base sm:text-sm" />
+        <InputGroupAddon align="inline-end">
+          <InputGroupButton size="sm" className="min-h-9 px-2" onClick={async () => {
+            try { await navigator.clipboard.writeText(value); } catch {
+              const ta = document.createElement('textarea');
+              ta.value = value; document.body.appendChild(ta);
+              ta.select(); document.execCommand('copy'); ta.remove();
+            }
+            setDone(true); setTimeout(() => setDone(false), 1500);
+          }}>
+            {done ? <Check /> : <Copy />}{done ? '已复制' : '复制'}
+          </InputGroupButton>
+        </InputGroupAddon>
+      </InputGroup>
     </div>
   );
 }
 
 function ErrorBanner({ message, onRetry }: { message: string; onRetry?: () => void }) {
   return (
-    <div role="alert" className="bg-card flex flex-wrap items-center gap-3 rounded-lg border px-4 py-3">
-      <TriangleAlert className="text-destructive size-5 shrink-0" />
-      <p className="min-w-0 flex-1 text-[15px]">{message}</p>
-      {onRetry && <Button variant="outline" size="sm" onClick={onRetry}><RefreshCw />重试</Button>}
-    </div>
+    <Alert variant="destructive" className="px-4 py-3">
+      <TriangleAlert className="size-5" />
+      <AlertTitle className="text-[15px]">出错了</AlertTitle>
+      <AlertDescription className="text-[15px]">{message}</AlertDescription>
+      {onRetry && (
+        <AlertAction>
+          <Button variant="outline" size="sm" onClick={onRetry}><RefreshCw />重试</Button>
+        </AlertAction>
+      )}
+    </Alert>
+  );
+}
+
+/** Inline form/page error text as a destructive Alert. */
+function ErrorText({ children }: { children: React.ReactNode }) {
+  return (
+    <Alert variant="destructive">
+      <TriangleAlert />
+      <AlertDescription>{children}</AlertDescription>
+    </Alert>
   );
 }
 
@@ -206,12 +271,14 @@ function EmptyState({ icon, title, desc, action }: {
   icon: React.ReactNode; title: string; desc: string; action?: React.ReactNode;
 }) {
   return (
-    <div className="bg-card rounded-lg border px-4 py-14 text-center">
-      <div className="text-muted-foreground mx-auto mb-3 flex size-11 items-center justify-center [&_svg]:size-7">{icon}</div>
-      <p className="font-medium">{title}</p>
-      <p className="text-muted-foreground mx-auto mt-1 max-w-[55ch] text-sm leading-relaxed">{desc}</p>
-      {action && <div className="mt-5 flex justify-center">{action}</div>}
-    </div>
+    <Empty className="bg-card border px-4 py-14">
+      <EmptyHeader>
+        <EmptyMedia variant="icon" className="size-11 [&_svg]:size-7">{icon}</EmptyMedia>
+        <EmptyTitle className="text-base">{title}</EmptyTitle>
+        <EmptyDescription className="max-w-[55ch]">{desc}</EmptyDescription>
+      </EmptyHeader>
+      {action && <EmptyContent>{action}</EmptyContent>}
+    </Empty>
   );
 }
 
@@ -219,10 +286,22 @@ function SkeletonRows({ rows = 4 }: { rows?: number }) {
   return (
     <div className="bg-card space-y-3 rounded-lg border px-4 py-4" aria-label="加载中">
       {Array.from({ length: rows }).map((_, i) => (
-        <div key={i} className="bg-muted h-6 animate-pulse rounded" style={{ width: `${92 - i * 9}%` }} />
+        <Skeleton key={i} className="h-6" style={{ width: `${92 - i * 9}%` }} />
       ))}
     </div>
   );
+}
+
+/** Success notice rendered as a Sonner toast (replaces inline status text). */
+function useNoticeToast(notice: string) {
+  const last = React.useRef('');
+  React.useEffect(() => {
+    if (notice && notice !== last.current) {
+      last.current = notice;
+      toast.success(notice);
+    }
+    if (!notice) last.current = '';
+  }, [notice]);
 }
 
 /** Confirm dialog; onConfirm may throw — the error stays inside the dialog. */
@@ -234,26 +313,29 @@ function ConfirmDialog({ open, title, desc, confirmLabel, onClose, onConfirm }: 
   const [err, setErr] = React.useState('');
   React.useEffect(() => { if (open) { setErr(''); setBusy(false); } }, [open ]);
   return (
-    <Dialog open={open} onOpenChange={(o) => !o && !busy && onClose()}>
-      <DialogContent>
-        <DialogHeader>
-          <DialogTitle className="pr-8">{title}</DialogTitle>
-          <DialogDescription className="text-[15px] leading-relaxed">{desc}</DialogDescription>
-        </DialogHeader>
-        {err && <p role="alert" className="text-destructive text-sm leading-relaxed">{err}</p>}
-        <DialogFooter>
-          <Button variant="outline" disabled={busy} onClick={onClose}>取消</Button>
-          <Button variant="destructive" disabled={busy} onClick={async () => {
-            setBusy(true); setErr('');
-            try { await onConfirm(); onClose(); }
-            catch (e) { setErr((e as Error).message); }
-            finally { setBusy(false); }
-          }}>
-            {busy && <LoaderCircle className="animate-spin" />}{confirmLabel}
-          </Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
+    <AlertDialog open={open} onOpenChange={(o) => !o && !busy && onClose()}>
+      <AlertDialogContent>
+        <AlertDialogHeader>
+          <AlertDialogTitle>{title}</AlertDialogTitle>
+          <AlertDialogDescription className="text-[15px] leading-relaxed">{desc}</AlertDialogDescription>
+        </AlertDialogHeader>
+        {err && <ErrorText>{err}</ErrorText>}
+        <AlertDialogFooter>
+          <AlertDialogCancel disabled={busy} render={<Button variant="outline" />}>取消</AlertDialogCancel>
+          <AlertDialogAction disabled={busy}
+            render={<Button variant="destructive" />}
+            onClick={async (e) => {
+              e.preventDefault();
+              setBusy(true); setErr('');
+              try { await onConfirm(); onClose(); }
+              catch (e2) { setErr((e2 as Error).message); }
+              finally { setBusy(false); }
+            }}>
+            {busy && <Spinner />}{confirmLabel}
+          </AlertDialogAction>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
   );
 }
 
@@ -274,16 +356,44 @@ function Pager({ total, page, pageSize, onPage }: {
 }) {
   if (total <= pageSize) return null;
   const pageCount = Math.max(1, Math.ceil(total / pageSize));
+  const pages = Array.from({ length: pageCount }, (_, i) => i)
+    .filter((i) => i === 0 || i === pageCount - 1 || Math.abs(i - page) <= 1);
   return (
-    <div className="flex flex-wrap items-center justify-center gap-3">
-      <Button variant="outline" size="sm" disabled={page <= 0}
-        onClick={() => onPage(Math.max(0, page - 1))}>上一页</Button>
-      <span className="text-muted-foreground text-sm tabular-nums">
-        第 {page + 1}/{pageCount} 页 · 共 {fmtNum(total)} 条
-      </span>
-      <Button variant="outline" size="sm" disabled={page >= pageCount - 1}
-        onClick={() => onPage(Math.min(pageCount - 1, page + 1))}>下一页</Button>
-    </div>
+    <Pagination aria-label="分页">
+      <PaginationContent className="flex-wrap justify-center gap-1">
+        <PaginationItem>
+          <PaginationPrevious href="#" text="上一页" aria-label="上一页"
+            aria-disabled={page <= 0}
+            className={page <= 0 ? 'pointer-events-none opacity-50' : 'min-h-11 sm:min-h-9'}
+            onClick={(e) => { e.preventDefault(); if (page > 0) onPage(page - 1); }} />
+        </PaginationItem>
+        {pages.map((i, idx) => (
+          <React.Fragment key={i}>
+            {idx > 0 && pages[idx - 1] < i - 1 && (
+              <PaginationItem><span className="text-muted-foreground px-1">…</span></PaginationItem>
+            )}
+            <PaginationItem>
+              <PaginationLink href="#" isActive={i === page} aria-label={`第 ${i + 1} 页`}
+                className="size-11 sm:size-9"
+                onClick={(e) => { e.preventDefault(); onPage(i); }}>
+                {i + 1}
+              </PaginationLink>
+            </PaginationItem>
+          </React.Fragment>
+        ))}
+        <PaginationItem>
+          <span className="text-muted-foreground px-2 text-sm tabular-nums">
+            共 {fmtNum(total)} 条
+          </span>
+        </PaginationItem>
+        <PaginationItem>
+          <PaginationNext href="#" text="下一页" aria-label="下一页"
+            aria-disabled={page >= pageCount - 1}
+            className={page >= pageCount - 1 ? 'pointer-events-none opacity-50' : 'min-h-11 sm:min-h-9'}
+            onClick={(e) => { e.preventDefault(); if (page < pageCount - 1) onPage(page + 1); }} />
+        </PaginationItem>
+      </PaginationContent>
+    </Pagination>
   );
 }
 
@@ -394,9 +504,9 @@ function LoginPage({ dark, onToggleTheme, onLogin, oidcError }: {
           </span>
           ObjectStore
         </span>
-        <Button variant="ghost" size="icon" onClick={onToggleTheme} aria-label="切换深浅色" title="切换深浅色">
+        <Tooltip><TooltipTrigger render={<Button variant="ghost" size="icon" onClick={onToggleTheme} aria-label="切换深浅色">
           {dark ? <Sun /> : <Moon />}
-        </Button>
+        </Button>} /><TooltipContent>切换深浅色</TooltipContent></Tooltip>
       </header>
       <main className="mx-auto flex w-full max-w-md flex-1 flex-col justify-center px-4 py-8">
         <Card>
@@ -408,30 +518,30 @@ function LoginPage({ dark, onToggleTheme, onLogin, oidcError }: {
           </CardHeader>
           <form onSubmit={submit}>
             <CardContent className="space-y-4">
-              <div className="space-y-2">
-                <label htmlFor="login-username" className="text-sm font-medium">用户名</label>
+              <Field>
+                <FieldLabel htmlFor="login-username">用户名</FieldLabel>
                 <Input id="login-username" value={username} onChange={(e) => setUsername(e.target.value)}
                   placeholder="用户名" autoComplete="username" autoFocus required />
-              </div>
-              <div className="space-y-2">
-                <label htmlFor="login-password" className="text-sm font-medium">密码</label>
+              </Field>
+              <Field>
+                <FieldLabel htmlFor="login-password">密码</FieldLabel>
                 <Input id="login-password" type="password" value={password}
                   onChange={(e) => setPassword(e.target.value)} placeholder="密码"
                   autoComplete="current-password" required />
-              </div>
+              </Field>
               {needTotp && (
-                <div className="space-y-2">
-                  <label htmlFor="login-totp" className="text-sm font-medium">两步验证码</label>
+                <Field>
+                  <FieldLabel htmlFor="login-totp">两步验证码</FieldLabel>
                   <Input id="login-totp" value={totpCode} inputMode="numeric" autoComplete="one-time-code"
                     maxLength={6} placeholder="验证器 6 位数字" autoFocus
                     onChange={(e) => setTotpCode(e.target.value.replace(/\D/g, ''))} />
-                </div>
+                </Field>
               )}
-              {err && <p role="alert" className="text-destructive text-sm leading-relaxed">{err}</p>}
+              {err && <ErrorText>{err}</ErrorText>}
             </CardContent>
             <CardFooter className="mt-2 flex-col gap-2.5">
               <Button type="submit" size="lg" className="w-full" disabled={busy || !username.trim() || !password}>
-                {busy && <LoaderCircle className="animate-spin" />}登录控制台
+                {busy && <Spinner />}登录控制台
               </Button>
               {oidcEnabled && (
                 <Button type="button" variant="outline" size="lg" className="w-full"
@@ -555,13 +665,16 @@ function DashboardPage() {
             </div>
 
             {resumeCount > 0 && (
-              <div role="status" className="bg-card flex flex-wrap items-center gap-3 rounded-lg border px-4 py-3">
-                <Upload className="text-muted-foreground size-5 shrink-0" />
-                <p className="min-w-0 flex-1 text-[15px] leading-relaxed">
+              <Alert className="px-4 py-3">
+                <Upload className="size-5" />
+                <AlertTitle className="text-[15px]">未完成的分片上传</AlertTitle>
+                <AlertDescription className="text-[15px]">
                   有 {resumeCount} 个未完成的分片上传可断点续传，进入对应存储桶后在横幅里选择原文件继续。
-                </p>
-                <Button variant="outline" size="sm" onClick={() => go('#/buckets')}>去存储桶</Button>
-              </div>
+                </AlertDescription>
+                <AlertAction>
+                  <Button variant="outline" size="sm" onClick={() => go('#/buckets')}>去存储桶</Button>
+                </AlertAction>
+              </Alert>
             )}
 
             <Card>
@@ -579,7 +692,7 @@ function DashboardPage() {
                 </div>
               </CardHeader>
               <CardContent className="space-y-2">
-                {historyErr && <p role="alert" className="text-destructive text-sm leading-relaxed">{historyErr}</p>}
+                {historyErr && <ErrorText>{historyErr}</ErrorText>}
                 <UsageChart points={history} />
               </CardContent>
             </Card>
@@ -598,8 +711,8 @@ function DashboardPage() {
                 : (
                   <div className="bg-card overflow-hidden rounded-lg border">
                     {(buckets ?? []).map((b) => (
-                      <button key={b.name} type="button" onClick={() => go(bucketHash(b.name))}
-                        className="hover:bg-muted/50 flex min-h-14 w-full cursor-pointer items-center gap-3 border-b px-4 py-3 text-left transition-colors last:border-b-0">
+                      <Button key={b.name} type="button" variant="ghost" onClick={() => go(bucketHash(b.name))}
+                        className="hover:bg-muted/50 flex h-auto min-h-14 w-full items-center justify-start gap-3 rounded-none border-b px-4 py-3 text-left whitespace-normal last:border-b-0">
                         <HardDrive className="text-muted-foreground size-5 shrink-0" />
                         <span className="min-w-0 flex-1">
                           <span className="block truncate text-[15px] font-medium">{b.name}</span>
@@ -611,7 +724,7 @@ function DashboardPage() {
                         <span className="hidden shrink-0 sm:block"><VersioningBadge status={b.versioning} /></span>
                         <span className="text-muted-foreground hidden text-sm tabular-nums md:block">{fmtDate(b.created_at)}</span>
                         <ChevronRight className="text-muted-foreground size-4 shrink-0" />
-                      </button>
+                      </Button>
                     ))}
                   </div>
                 )}
@@ -708,11 +821,11 @@ function BucketsPage({ isAdmin }: { isAdmin: boolean }) {
                   {(buckets ?? []).map((b) => (
                     <TableRow key={b.name}>
                       <TableCell className="pl-4">
-                        <button type="button" onClick={() => go(bucketHash(b.name))}
-                          className="flex min-h-11 cursor-pointer items-center gap-2.5 text-left font-medium">
+                        <Button type="button" variant="ghost" onClick={() => go(bucketHash(b.name))}
+                          className="flex h-auto min-h-11 items-center justify-start gap-2.5 px-1 text-left font-medium whitespace-normal">
                           <HardDrive className="text-muted-foreground size-4.5 shrink-0" />
                           <span className="max-w-[42vw] truncate sm:max-w-xs">{b.name}</span>
-                        </button>
+                        </Button>
                         <span className="mt-1 flex flex-wrap items-center gap-1.5 sm:hidden">
                           <VersioningBadge status={b.versioning} />
                           {b.owner && <span className="text-muted-foreground text-sm">所有者 {b.owner}</span>}
@@ -737,16 +850,12 @@ function BucketsPage({ isAdmin }: { isAdmin: boolean }) {
                       <TableCell className="pr-4">
                         <div className="flex justify-end gap-1">
                           <Button variant="ghost" size="sm" className="hidden sm:inline-flex" onClick={() => go(bucketHash(b.name))}>打开</Button>
-                          <Button variant="ghost" size="icon" aria-label={`整桶备份 ${b.name}`}
-                            title="整桶备份 zip" onClick={() => bucketBackupZip(b.name).catch((e) => setErr((e as Error).message))}><Archive /></Button>
+                          <Tooltip><TooltipTrigger render={<Button variant="ghost" size="icon" aria-label={`整桶备份 ${b.name}`} onClick={() => bucketBackupZip(b.name).catch((e) => setErr((e as Error).message))}><Archive /></Button>} /><TooltipContent>整桶备份 zip</TooltipContent></Tooltip>
                           {isAdmin && (
-                            <Button variant="ghost" size="icon" aria-label={`整桶迁移 ${b.name}`}
-                              title="整桶迁移到另一个桶" onClick={() => setMigrating(b)}><ArrowRightLeft /></Button>
+                            <Tooltip><TooltipTrigger render={<Button variant="ghost" size="icon" aria-label={`整桶迁移 ${b.name}`} onClick={() => setMigrating(b)}><ArrowRightLeft /></Button>} /><TooltipContent>整桶迁移到另一个桶</TooltipContent></Tooltip>
                           )}
-                          <Button variant="ghost" size="icon" aria-label={`桶设置 ${b.name}`}
-                            title="桶设置" onClick={() => go(bucketSettingsHash(b.name))}><Settings /></Button>
-                          <Button variant="ghost" size="icon" className="text-destructive" aria-label={`删除桶 ${b.name}`}
-                            title="删除桶" onClick={() => setDeleting(b)}><Trash2 /></Button>
+                          <Tooltip><TooltipTrigger render={<Button variant="ghost" size="icon" aria-label={`桶设置 ${b.name}`} onClick={() => go(bucketSettingsHash(b.name))}><Settings /></Button>} /><TooltipContent>桶设置</TooltipContent></Tooltip>
+                          <Tooltip><TooltipTrigger render={<Button variant="ghost" size="icon" className="text-destructive" aria-label={`删除桶 ${b.name}`} onClick={() => setDeleting(b)}><Trash2 /></Button>} /><TooltipContent>删除桶</TooltipContent></Tooltip>
                         </div>
                       </TableCell>
                     </TableRow>
@@ -766,11 +875,11 @@ function BucketsPage({ isAdmin }: { isAdmin: boolean }) {
           </DialogHeader>
           <form onSubmit={(e) => { e.preventDefault(); create(); }} className="space-y-3">
             <div className="space-y-2">
-              <label htmlFor="bucket-name" className="text-sm font-medium">桶名</label>
+              <Label htmlFor="bucket-name" className="text-sm font-medium">桶名</Label>
               <Input id="bucket-name" value={name} autoFocus autoComplete="off" spellCheck={false}
                 onChange={(e) => setName(e.target.value)} onBlur={() => setTouched(true)}
                 placeholder="如：my-photos" aria-invalid={touched && !!nameErr} />
-              {touched && nameErr && <p role="alert" className="text-destructive text-sm">{nameErr}</p>}
+              {touched && nameErr && <ErrorText>{nameErr}</ErrorText>}
               {!nameErr && name.trim() && <p className="text-muted-foreground flex items-center gap-1.5 text-sm"><Check className="size-4" />名称格式可用（是否已被占用以服务端为准）</p>}
             </div>
             <div className="bg-muted/60 flex items-start gap-2 rounded-md border-l-2 border-l-foreground/70 px-3 py-2">
@@ -782,11 +891,11 @@ function BucketsPage({ isAdmin }: { isAdmin: boolean }) {
                 <code className="bg-muted mx-1 rounded px-1.5 py-0.5 font-mono text-xs">/{name.trim() || '<桶名>'}/&lt;对象key&gt;</code>
               </p>
             </div>
-            {createErr && <p role="alert" className="text-destructive text-sm leading-relaxed">{createErr}</p>}
+            {createErr && <ErrorText>{createErr}</ErrorText>}
             <DialogFooter>
               <Button type="button" variant="outline" disabled={busy} onClick={() => setCreateOpen(false)}>取消</Button>
               <Button type="submit" disabled={busy || !name.trim()}>
-                {busy && <LoaderCircle className="animate-spin" />}创建
+                {busy && <Spinner />}创建
               </Button>
             </DialogFooter>
           </form>
@@ -935,28 +1044,28 @@ function MigrateDialog({ source, buckets, onClose, onDone }: {
                 .map((b) => ({ value: b.name, label: b.name })),
             ]} />
           <div className="space-y-2">
-            <label htmlFor="migrate-new-name" className="text-sm font-medium">
+            <Label htmlFor="migrate-new-name" className="text-sm font-medium">
               或新建目标桶（填了优先于上方选择）
-            </label>
+            </Label>
             <Input id="migrate-new-name" value={newName} autoComplete="off" spellCheck={false}
               placeholder="如：my-photos-copy"
               onChange={(e) => setNewName(e.target.value)} />
             {newName.trim() && targetErr && (
-              <p role="alert" className="text-destructive text-sm">{targetErr}</p>
+              <ErrorText>{targetErr}</ErrorText>
             )}
           </div>
-          <label className="flex min-h-11 cursor-pointer items-center gap-3 text-[15px] font-medium">
+          <Label className="flex min-h-11 cursor-pointer items-center gap-3 text-[15px] font-medium">
             <Switch checked={includeVersions} onCheckedChange={setIncludeVersions}
               aria-label="包含历史版本" />
             包含历史版本
             <span className="text-muted-foreground text-sm font-normal">
               关 = 只迁当前版本；开 = 连同旧版本与删除标记一起迁
             </span>
-          </label>
+          </Label>
           {sameBucket && (
-            <p role="alert" className="text-destructive text-sm">目标桶不能与源桶相同。</p>
+            <ErrorText>目标桶不能与源桶相同。</ErrorText>
           )}
-          {err && <p role="alert" className="text-destructive text-sm leading-relaxed">{err}</p>}
+          {err && <ErrorText>{err}</ErrorText>}
           {job && <MigrateJobLine job={job} />}
           {!job && jobs.length > 0 && (
             <div className="space-y-2">
@@ -971,7 +1080,7 @@ function MigrateDialog({ source, buckets, onClose, onDone }: {
           </Button>
           <Button disabled={busy || !!targetErr || sameBucket
             || (!!job && !migrateTerminal(job.status))} onClick={start}>
-            {busy && <LoaderCircle className="animate-spin" />}
+            {busy && <Spinner />}
             <ArrowRightLeft />开始迁移
           </Button>
         </DialogFooter>
@@ -1014,6 +1123,7 @@ function BucketPage({ bucket, prefix }: { bucket: string; prefix: string }) {
   const [data, setData] = React.useState<ObjectList | null>(null);
   const [err, setErr] = React.useState('');
   const [notice, setNotice] = React.useState('');
+  useNoticeToast(notice);
   const [loading, setLoading] = React.useState(true);
   const [searchInput, setSearchInput] = React.useState('');
   const [search, setSearch] = React.useState('');
@@ -1060,7 +1170,6 @@ function BucketPage({ bucket, prefix }: { bucket: string; prefix: string }) {
   const [selectBusy, setSelectBusy] = React.useState(false);
   type DetailTab = 'detail' | 'preview' | 'edit' | 'image' | 'tags' | 'versions' | 'share';
   const [detailTab, setDetailTab] = React.useState<DetailTab>('detail');
-  const [ctxMenu, setCtxMenu] = React.useState<{ x: number; y: number; obj: ObjectItem } | null>(null);
   const [dragOverFolder, setDragOverFolder] = React.useState<string | null>(null);
   const [restoreOpen, setRestoreOpen] = React.useState(false);
   const [batchJobsOpen, setBatchJobsOpen] = React.useState(false);
@@ -1343,7 +1452,7 @@ function BucketPage({ bucket, prefix }: { bucket: string; prefix: string }) {
     },
   });
 
-  const contextItems = (o: ObjectItem): ContextMenuItem[] => [
+  const contextItems = (o: ObjectItem): ObjectMenuItem[] => [
     { label: '详情', icon: <Info />, onClick: () => openDetail(o) },
     { label: '预览', icon: <Eye />, onClick: () => openDetail(o, 'preview') },
     ...(isTextKey(o.key, o.content_type)
@@ -1428,33 +1537,51 @@ function BucketPage({ bucket, prefix }: { bucket: string; prefix: string }) {
   return (
     <div className="space-y-4">
       {/* Breadcrumb */}
-      <nav aria-label="目录路径" className="flex flex-wrap items-center gap-1 text-[15px]">
-        <button type="button" onClick={() => go('#/buckets')}
-          className="text-muted-foreground flex min-h-11 cursor-pointer items-center px-1 font-medium">存储桶</button>
-        <ChevronRight className="text-muted-foreground size-4" />
-        <button type="button" onClick={() => go(bucketHash(bucket))}
-          className={cn('flex min-h-11 max-w-[50vw] cursor-pointer items-center truncate px-1 font-medium',
-            segments.length === 0 && 'font-semibold')}>{bucket}</button>
-        {segments.map((seg, i) => (
-          <React.Fragment key={`${seg}-${i}`}>
-            <ChevronRight className="text-muted-foreground size-4 shrink-0" />
-            <button type="button"
-              onClick={() => go(bucketHash(bucket, `${segments.slice(0, i + 1).join('/')}/`))}
-              className={cn('flex min-h-11 max-w-[40vw] cursor-pointer items-center truncate px-1',
-                i === segments.length - 1 ? 'font-semibold' : 'text-muted-foreground font-medium')}>
-              {seg}
-            </button>
-          </React.Fragment>
-        ))}
-        {loading && <LoaderCircle className="text-muted-foreground ml-1 size-4 animate-spin" />}
-      </nav>
+      <div className="flex flex-wrap items-center gap-1">
+        <Breadcrumb aria-label="目录路径">
+          <BreadcrumbList className="text-[15px]">
+            <BreadcrumbItem>
+              <BreadcrumbLink href="#/buckets" className="flex min-h-11 items-center px-1 font-medium"
+                onClick={(e) => { e.preventDefault(); go('#/buckets'); }}>存储桶</BreadcrumbLink>
+            </BreadcrumbItem>
+            <BreadcrumbSeparator />
+            <BreadcrumbItem>
+              {segments.length === 0
+                ? <BreadcrumbPage className="flex min-h-11 max-w-[50vw] items-center truncate px-1 font-semibold">{bucket}</BreadcrumbPage>
+                : (
+                  <BreadcrumbLink href={bucketHash(bucket)} className="flex min-h-11 max-w-[50vw] items-center truncate px-1 font-medium"
+                    onClick={(e) => { e.preventDefault(); go(bucketHash(bucket)); }}>{bucket}</BreadcrumbLink>
+                )}
+            </BreadcrumbItem>
+            {segments.map((seg, i) => (
+              <React.Fragment key={`${seg}-${i}`}>
+                <BreadcrumbSeparator />
+                <BreadcrumbItem>
+                  {i === segments.length - 1
+                    ? <BreadcrumbPage className="flex min-h-11 max-w-[40vw] items-center truncate px-1 font-semibold">{seg}</BreadcrumbPage>
+                    : (
+                      <BreadcrumbLink href={bucketHash(bucket, `${segments.slice(0, i + 1).join('/')}/`)}
+                        className="flex min-h-11 max-w-[40vw] items-center truncate px-1 font-medium"
+                        onClick={(e) => { e.preventDefault(); go(bucketHash(bucket, `${segments.slice(0, i + 1).join('/')}/`)); }}>
+                        {seg}
+                      </BreadcrumbLink>
+                    )}
+                </BreadcrumbItem>
+              </React.Fragment>
+            ))}
+          </BreadcrumbList>
+        </Breadcrumb>
+        {loading && <Spinner className="text-muted-foreground ml-1 size-4" />}
+      </div>
 
       {/* Toolbar */}
       <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center">
-        <div ref={searchWrapRef} className="relative w-full sm:max-w-xs sm:flex-1">
-          <Search className="text-muted-foreground absolute top-1/2 left-3 size-4 -translate-y-1/2" />
-          <Input className="pl-9" placeholder="跨目录搜索对象 key…" value={searchInput}
-            onChange={(e) => setSearchInput(e.target.value)} aria-label="搜索对象" />
+        <div ref={searchWrapRef} className="w-full sm:max-w-xs sm:flex-1">
+          <InputGroup className="h-11 sm:h-9">
+            <InputGroupAddon><Search /></InputGroupAddon>
+            <InputGroupInput placeholder="跨目录搜索对象 key…" value={searchInput}
+              onChange={(e) => setSearchInput(e.target.value)} aria-label="搜索对象" />
+          </InputGroup>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           {prefix && !search && (
@@ -1475,10 +1602,10 @@ function BucketPage({ bucket, prefix }: { bucket: string; prefix: string }) {
           <Button variant="outline" onClick={() => setRestoreOpen(true)}>
             <ArchiveRestore />从 zip 还原
           </Button>
-          <Button variant="ghost" size="icon" aria-label="键盘快捷键帮助" title="键盘快捷键（?）"
-            onClick={() => setHelpOpen(true)}><Keyboard /></Button>
+          <Tooltip><TooltipTrigger render={<Button variant="ghost" size="icon" aria-label="键盘快捷键帮助"
+            onClick={() => setHelpOpen(true)}><Keyboard /></Button>} /><TooltipContent>键盘快捷键（?）</TooltipContent></Tooltip>
           <Button onClick={() => fileRef.current?.click()}><Upload />上传文件</Button>
-          <input ref={fileRef} type="file" multiple className="hidden" aria-label="选择要上传的文件"
+          <Input ref={fileRef} type="file" multiple className="hidden" aria-label="选择要上传的文件"
             onChange={(e) => { if (e.target.files) handleFiles(e.target.files); e.target.value = ''; }} />
         </div>
       </div>
@@ -1487,7 +1614,6 @@ function BucketPage({ bucket, prefix }: { bucket: string; prefix: string }) {
           当前为跨目录搜索「{search}」的结果，清空搜索框回到目录视图。
         </p>
       )}
-      {notice && <p role="status" className="flex items-center gap-1.5 text-sm font-medium"><Check className="size-4" />{notice}</p>}
       {err && <ErrorBanner message={err} onRetry={load} />}
       {resumeRecords.length > 0 && (
         <div className="space-y-2">
@@ -1514,7 +1640,7 @@ function BucketPage({ bucket, prefix }: { bucket: string; prefix: string }) {
               </span>
             </div>
           ))}
-          <input ref={resumeFileRef} type="file" className="hidden"
+          <Input ref={resumeFileRef} type="file" className="hidden"
             aria-label="选择原文件继续上传"
             onChange={(e) => {
               const f = e.target.files?.[0];
@@ -1573,7 +1699,7 @@ function BucketPage({ bucket, prefix }: { bucket: string; prefix: string }) {
                   ? <span className="os-check-pop bg-primary text-primary-foreground flex size-6 shrink-0 items-center justify-center rounded-full"><Check className="size-4" /></span>
                   : t.status === 'error'
                     ? <TriangleAlert className="text-destructive size-5 shrink-0" />
-                    : <LoaderCircle className="text-muted-foreground size-5 shrink-0 animate-spin" />}
+                    : <Spinner className="text-muted-foreground size-5 shrink-0" />}
                 <div className="min-w-0 flex-1">
                   <p className="truncate text-[15px] font-medium" title={t.key}>
                     {t.name}
@@ -1638,9 +1764,9 @@ function BucketPage({ bucket, prefix }: { bucket: string; prefix: string }) {
                   <TableHeader>
                     <TableRow>
                       <TableHead className="w-11 pl-4">
-                        <input type="checkbox" aria-label="全选本页对象" className="size-4.5 cursor-pointer align-middle"
+                        <Checkbox aria-label="全选本页对象" className="size-5 align-middle"
                           checked={objects.length > 0 && objects.every((o) => selected.has(o.key))}
-                          onChange={(e) => setSelected(e.target.checked
+                          onCheckedChange={(checked) => setSelected(checked
                             ? new Set(objects.map((o) => o.key)) : new Set())} />
                       </TableHead>
                       <TableHead>名称</TableHead>
@@ -1656,27 +1782,26 @@ function BucketPage({ bucket, prefix }: { bucket: string; prefix: string }) {
                           && 'bg-accent outline-2 -outline-offset-2 outline-foreground/40')}>
                         <TableCell className="pl-4" />
                         <TableCell>
-                          <button type="button" onClick={() => go(bucketHash(bucket, f.prefix))}
-                            className="flex min-h-11 cursor-pointer items-center gap-2.5 text-left font-medium">
+                          <Button type="button" variant="ghost" onClick={() => go(bucketHash(bucket, f.prefix))}
+                            className="flex h-auto min-h-11 items-center justify-start gap-2.5 px-1 text-left font-medium whitespace-normal">
                             <Folder className="size-5 shrink-0" />
                             <span className="max-w-[46vw] truncate sm:max-w-md">{f.name.replace(/\/$/, '')}</span>
-                          </button>
+                          </Button>
                         </TableCell>
                         <TableCell className="text-muted-foreground text-right">—</TableCell>
                         <TableCell className="text-muted-foreground hidden lg:table-cell">—</TableCell>
                         <TableCell className="pr-4">
                           <div className="flex items-center justify-end gap-1">
-                            <Button variant="ghost" size="icon" aria-label={`重命名文件夹 ${f.prefix}`}
-                              title="重命名文件夹"
+                            <Tooltip><TooltipTrigger render={<Button variant="ghost" size="icon" aria-label={`重命名文件夹 ${f.prefix}`}
                               onClick={() => {
                                 setFolderRenameErr('');
                                 setFolderRename({ from: f.prefix, value: f.name.replace(/\/$/, '') });
-                              }}><Pencil /></Button>
-                            <Button variant="ghost" size="icon" className="text-destructive"
-                              aria-label={`删除文件夹 ${f.prefix}`} title="删除文件夹（递归）"
-                              onClick={() => setFolderDeleting(f)}><Trash2 /></Button>
+                              }}><Pencil /></Button>} /><TooltipContent>重命名文件夹</TooltipContent></Tooltip>
+                            <Tooltip><TooltipTrigger render={<Button variant="ghost" size="icon" className="text-destructive"
+                              aria-label={`删除文件夹 ${f.prefix}`}
+                              onClick={() => setFolderDeleting(f)}><Trash2 /></Button>} /><TooltipContent>删除文件夹（递归）</TooltipContent></Tooltip>
                             <DropdownMenu>
-                              <DropdownMenuTrigger className="size-11 px-0 sm:size-9"
+                              <DropdownMenuTrigger render={<Button variant="ghost" size="icon" />}
                                 aria-label={`更多文件夹操作 ${f.prefix}`}>
                                 <Ellipsis className="size-5" />
                               </DropdownMenuTrigger>
@@ -1720,32 +1845,31 @@ function BucketPage({ bucket, prefix }: { bucket: string; prefix: string }) {
                       </TableRow>
                     ))}
                     {objects.map((o) => (
-                      <TableRow key={o.key}
-                        draggable
-                        onDragStart={(e) => {
-                          e.dataTransfer.setData('application/x-os-object', o.key);
-                          e.dataTransfer.effectAllowed = 'move';
-                        }}
-                        onDragEnd={() => setDragOverFolder(null)}
-                        onContextMenu={(e) => {
-                          e.preventDefault();
-                          setCtxMenu({ x: e.clientX, y: e.clientY, obj: o });
-                        }}
-                        {...swipeProps(o)}
-                        className={cn('touch-pan-y',
-                          swipe?.key === o.key && 'bg-card relative z-[1]')}
-                        style={swipe?.key === o.key
-                          ? { transform: `translateX(${swipe.dx}px)` }
-                          : undefined}>
+                      <ContextMenu key={o.key}>
+                        <ContextMenuTrigger render={(
+                          <TableRow
+                            draggable
+                            onDragStart={(e) => {
+                              e.dataTransfer.setData('application/x-os-object', o.key);
+                              e.dataTransfer.effectAllowed = 'move';
+                            }}
+                            onDragEnd={() => setDragOverFolder(null)}
+                            {...swipeProps(o)}
+                            className={cn('touch-pan-y',
+                              swipe?.key === o.key && 'bg-card relative z-[1]')}
+                            style={swipe?.key === o.key
+                              ? { transform: `translateX(${swipe.dx}px)` }
+                              : undefined} />
+                        )}>
                         <TableCell className="pl-4">
-                          <input type="checkbox" aria-label={`选择 ${o.key}`}
-                            className="size-4.5 cursor-pointer align-middle"
+                          <Checkbox aria-label={`选择 ${o.key}`}
+                            className="size-5 align-middle"
                             checked={selected.has(o.key)}
-                            onChange={() => toggleSelect(o.key)} />
+                            onCheckedChange={() => toggleSelect(o.key)} />
                         </TableCell>
                         <TableCell>
-                          <button type="button" onClick={() => openDetail(o)}
-                            className="flex min-h-11 cursor-pointer items-center gap-2.5 text-left">
+                          <Button type="button" variant="ghost" onClick={() => openDetail(o)}
+                            className="flex h-auto min-h-11 items-center justify-start gap-2.5 px-1 text-left whitespace-normal">
                             {isImageKey(o.key, o.content_type)
                               ? <ObjectThumb bucket={bucket} objectKey={o.key} />
                               : fileIcon(o.name || o.key)}
@@ -1764,28 +1888,28 @@ function BucketPage({ bucket, prefix }: { bucket: string; prefix: string }) {
                                 </span>
                               )}
                             </span>
-                          </button>
+                          </Button>
                         </TableCell>
                         <TableCell className="text-right tabular-nums">{fmtSize(o.size)}</TableCell>
                         <TableCell className="text-muted-foreground hidden tabular-nums lg:table-cell">{fmtDate(o.last_modified)}</TableCell>
                         <TableCell className="relative pr-4">
                           {swipe?.key === o.key && swipe.dx < 0 && (
-                            <button type="button" aria-label={`删除 ${o.key}`}
+                            <Button type="button" variant="destructive" aria-label={`删除 ${o.key}`}
                               onClick={() => { setSwipe(null); setDeleting(o); }}
                               style={{ width: -swipe.dx, transform: `translateX(${-swipe.dx}px)` }}
-                              className="bg-destructive absolute top-0 right-0 z-10 flex h-full cursor-pointer flex-col items-center justify-center gap-0.5 overflow-hidden text-sm font-medium whitespace-nowrap text-[color:var(--background)]">
+                              className="absolute top-0 right-0 z-10 flex h-full flex-col items-center justify-center gap-0.5 overflow-hidden rounded-none text-sm font-medium whitespace-nowrap">
                               <Trash2 className="size-5 shrink-0" />删除
-                            </button>
+                            </Button>
                           )}
                           <div className="flex items-center justify-end gap-1">
                             {versioning !== 'disabled' && (
-                              <Button variant="ghost" size="icon" aria-label={`查看版本 ${o.key}`} title="版本历史"
-                                onClick={() => setVersionsKey(o.key)}><History /></Button>
+                              <Tooltip><TooltipTrigger render={<Button variant="ghost" size="icon" aria-label={`查看版本 ${o.key}`}
+                                onClick={() => setVersionsKey(o.key)}><History /></Button>} /><TooltipContent>版本历史</TooltipContent></Tooltip>
                             )}
-                            <Button variant="ghost" size="icon" aria-label={`下载 ${o.key}`} title="下载"
-                              onClick={() => doDownload(o)}><Download /></Button>
+                            <Tooltip><TooltipTrigger render={<Button variant="ghost" size="icon" aria-label={`下载 ${o.key}`}
+                              onClick={() => doDownload(o)}><Download /></Button>} /><TooltipContent>下载</TooltipContent></Tooltip>
                             <DropdownMenu>
-                              <DropdownMenuTrigger className="size-11 px-0 sm:size-9" aria-label={`更多操作 ${o.key}`}>
+                              <DropdownMenuTrigger render={<Button variant="ghost" size="icon" />} aria-label={`更多操作 ${o.key}`}>
                                 <Ellipsis className="size-5" />
                               </DropdownMenuTrigger>
                               <DropdownMenuContent>
@@ -1822,7 +1946,17 @@ function BucketPage({ bucket, prefix }: { bucket: string; prefix: string }) {
                             </DropdownMenu>
                           </div>
                         </TableCell>
-                      </TableRow>
+                        </ContextMenuTrigger>
+                        <ContextMenuContent className="min-w-52" aria-label="对象操作菜单">
+                          {contextItems(o).map((item) => (
+                            <ContextMenuItem key={item.label}
+                              variant={item.danger ? 'destructive' : 'default'}
+                              onClick={item.onClick}>
+                              {item.icon}{item.label}
+                            </ContextMenuItem>
+                          ))}
+                        </ContextMenuContent>
+                      </ContextMenu>
                     ))}
                   </TableBody>
                 </Table>
@@ -1848,15 +1982,15 @@ function BucketPage({ bucket, prefix }: { bucket: string; prefix: string }) {
           </DialogHeader>
           <form onSubmit={(e) => { e.preventDefault(); createFolder(); }} className="space-y-3">
             <div className="space-y-2">
-              <label htmlFor="folder-name" className="text-sm font-medium">目录名</label>
+              <Label htmlFor="folder-name" className="text-sm font-medium">目录名</Label>
               <Input id="folder-name" value={folderName} autoFocus autoComplete="off"
                 onChange={(e) => setFolderName(e.target.value)} placeholder="如：photos/2026" />
             </div>
-            {folderErr && <p role="alert" className="text-destructive text-sm">{folderErr}</p>}
+            {folderErr && <ErrorText>{folderErr}</ErrorText>}
             <DialogFooter>
               <Button type="button" variant="outline" disabled={busy} onClick={() => setFolderOpen(false)}>取消</Button>
               <Button type="submit" disabled={busy || !folderName.trim()}>
-                {busy && <LoaderCircle className="animate-spin" />}创建目录
+                {busy && <Spinner />}创建目录
               </Button>
             </DialogFooter>
           </form>
@@ -1875,15 +2009,15 @@ function BucketPage({ bucket, prefix }: { bucket: string; prefix: string }) {
           </DialogHeader>
           <form onSubmit={(e) => { e.preventDefault(); submitNameAction(); }} className="space-y-3">
             <div className="space-y-2">
-              <label htmlFor="target-key" className="text-sm font-medium">目标路径（完整 key）</label>
+              <Label htmlFor="target-key" className="text-sm font-medium">目标路径（完整 key）</Label>
               <Input id="target-key" value={nameAction?.value ?? ''} autoFocus autoComplete="off" spellCheck={false}
                 onChange={(e) => setNameAction((a) => (a ? { ...a, value: e.target.value } : a))} />
             </div>
-            {nameErr && <p role="alert" className="text-destructive text-sm">{nameErr}</p>}
+            {nameErr && <ErrorText>{nameErr}</ErrorText>}
             <DialogFooter>
               <Button type="button" variant="outline" disabled={busy} onClick={() => setNameAction(null)}>取消</Button>
               <Button type="submit" disabled={busy || !nameAction?.value.trim()}>
-                {busy && <LoaderCircle className="animate-spin" />}
+                {busy && <Spinner />}
                 {nameAction?.mode === 'rename' ? '重命名' : '复制'}
               </Button>
             </DialogFooter>
@@ -1893,7 +2027,7 @@ function BucketPage({ bucket, prefix }: { bucket: string; prefix: string }) {
 
       {/* Detail: unified right drawer with tabs */}
       <Sheet open={!!detailKey} onOpenChange={(o) => !o && setDetailKey(null)}>
-        <SheetContent className="sm:max-w-xl">
+        <SheetContent className="data-[side=right]:sm:max-w-xl">
           <SheetHeader>
             <SheetTitle className="pr-8 break-all">{detailKey}</SheetTitle>
             <SheetDescription>对象详情</SheetDescription>
@@ -1912,10 +2046,10 @@ function BucketPage({ bucket, prefix }: { bucket: string; prefix: string }) {
             </TabsList>
             <div className="min-h-0 flex-1 overflow-y-auto pr-0.5">
               <TabsContent value="detail" className="space-y-4 pt-2">
-                {detailErr && <p role="alert" className="text-destructive text-sm leading-relaxed">{detailErr}</p>}
+                {detailErr && <ErrorText>{detailErr}</ErrorText>}
                 {!detail && !detailErr && (
                   <p className="text-muted-foreground flex items-center gap-2 text-sm">
-                    <LoaderCircle className="size-4 animate-spin" />加载详情…
+                    <Spinner className="size-4" />加载详情…
                   </p>
                 )}
                 {detail && (
@@ -1960,7 +2094,7 @@ function BucketPage({ bucket, prefix }: { bucket: string; prefix: string }) {
                 )}
                 {detailKey && <ReplicationStatusLine bucket={bucket} objectKey={detailKey} />}
                 {detail && (
-                  <div className="space-y-2.5 border-t pt-3">
+                  <div className="space-y-2.5 pt-1"><Separator />
                     <p className="flex flex-wrap items-center gap-2 text-sm font-medium">
                       <Snowflake className="size-4" />存储类型
                       <StorageClassBadge sc={detail.storage_class} restored={detailRestored} always />
@@ -2013,7 +2147,7 @@ function BucketPage({ bucket, prefix }: { bucket: string; prefix: string }) {
                       {detailArchived && !detailRestored && (
                         <>
                           <div className="space-y-1.5">
-                            <label htmlFor="restore-days" className="text-sm font-medium">解冻有效期（天）</label>
+                            <Label htmlFor="restore-days" className="text-sm font-medium">解冻有效期（天）</Label>
                             <Input id="restore-days" type="number" min={1} max={365} value={restoreDays}
                               className="w-28" onChange={(e) => setRestoreDays(e.target.value)} />
                           </div>
@@ -2078,20 +2212,20 @@ function BucketPage({ bucket, prefix }: { bucket: string; prefix: string }) {
                           onClick={() => setTagDraft((x) => x.filter((_, j) => j !== i))}><Trash2 /></Button>
                       </div>
                     ))}
-                    {tagErr && <p role="alert" className="text-destructive text-sm">{tagErr}</p>}
+                    {tagErr && <ErrorText>{tagErr}</ErrorText>}
                     <div className="flex flex-wrap gap-2">
                       <Button variant="outline" size="sm" disabled={tagDraft.length >= 10}
                         onClick={() => setTagDraft((x) => [...x, { k: '', v: '' }])}>
                         <Plus />添加标签
                       </Button>
                       <Button size="sm" disabled={busy} onClick={saveTags}>
-                        {busy && <LoaderCircle className="animate-spin" />}保存标签
+                        {busy && <Spinner />}保存标签
                       </Button>
                     </div>
                   </div>
                 )}
                 {detail && (
-                  <div className="space-y-2.5 border-t pt-3">
+                  <div className="space-y-2.5 pt-1"><Separator />
                     <p className="flex flex-wrap items-center gap-2 text-sm font-medium">
                       <Lock className="size-4" />对象 ACL
                       {acl && <Badge variant={acl === 'private' ? 'outline' : 'secondary'}>{acl}</Badge>}
@@ -2108,7 +2242,7 @@ function BucketPage({ bucket, prefix }: { bucket: string; prefix: string }) {
                       hint={aclDraft === 'private'
                         ? '私有：只有桶所有者、管理员与持有密钥者可访问。'
                         : '公开意味着任何人无需登录、知道 key 即可访问该对象，公开读写还允许他人覆盖内容，请谨慎。'} />
-                    {aclErr && <p role="alert" className="text-destructive text-sm">{aclErr}</p>}
+                    {aclErr && <ErrorText>{aclErr}</ErrorText>}
                     <Button size="sm" disabled={busy || aclDraft === acl || (!acl && !!aclErr)}
                       onClick={async () => {
                       if (!detailKey) return;
@@ -2122,12 +2256,12 @@ function BucketPage({ bucket, prefix }: { bucket: string; prefix: string }) {
                       } catch (e) { setAclErr((e as Error).message); }
                       finally { setBusy(false); }
                     }}>
-                      {busy && <LoaderCircle className="animate-spin" />}保存 ACL
+                      {busy && <Spinner />}保存 ACL
                     </Button>
                   </div>
                 )}
                 {detail && (
-                  <div className="space-y-2 border-t pt-3">
+                  <div className="space-y-2 pt-1"><Separator />
                     <p className="flex items-center gap-1.5 text-sm font-medium">
                       <ShieldCheck className="size-4" />对象锁
                     </p>
@@ -2149,7 +2283,7 @@ function BucketPage({ bucket, prefix }: { bucket: string; prefix: string }) {
                   </div>
                 )}
                 {detail && detailSelectable && (
-                  <div className="space-y-2.5 border-t pt-3">
+                  <div className="space-y-2.5 pt-1"><Separator />
                     <p className="flex items-center gap-1.5 text-sm font-medium">
                       <TableIcon className="size-4" />S3 Select 试查
                     </p>
@@ -2157,12 +2291,12 @@ function BucketPage({ bucket, prefix }: { bucket: string; prefix: string }) {
                       对 CSV / JSON 对象跑 SQL，只返回匹配的行，不必整文件下载。表名固定为 s3object。
                     </p>
                     <div className="space-y-2">
-                      <label htmlFor="select-sql" className="text-sm font-medium">SQL</label>
-                      <textarea id="select-sql" value={selectSql} spellCheck={false}
+                      <Label htmlFor="select-sql" className="text-sm font-medium">SQL</Label>
+                      <Textarea id="select-sql" value={selectSql} spellCheck={false}
                         onChange={(e) => setSelectSql(e.target.value)}
-                        className="border-input bg-card focus-visible:border-ring focus-visible:ring-ring/50 min-h-20 w-full rounded-md border px-3 py-2.5 font-mono text-base leading-relaxed outline-none focus-visible:ring-[3px] sm:text-sm" />
+                        className="min-h-20 font-mono text-base leading-relaxed sm:text-sm" />
                     </div>
-                    {selectErr && <p role="alert" className="text-destructive text-sm leading-relaxed">{selectErr}</p>}
+                    {selectErr && <ErrorText>{selectErr}</ErrorText>}
                     <Button size="sm" disabled={selectBusy || !selectSql.trim()} onClick={async () => {
                       if (!detailKey) return;
                       setSelectBusy(true); setSelectErr(''); setSelectResult(null);
@@ -2173,7 +2307,7 @@ function BucketPage({ bucket, prefix }: { bucket: string; prefix: string }) {
                       } catch (e) { setSelectErr((e as Error).message); }
                       finally { setSelectBusy(false); }
                     }}>
-                      {selectBusy ? <LoaderCircle className="animate-spin" /> : <Play />}执行查询
+                      {selectBusy ? <Spinner /> : <Play />}执行查询
                     </Button>
                     {selectResult && (
                       <div className="space-y-2">
@@ -2228,13 +2362,13 @@ function BucketPage({ bucket, prefix }: { bucket: string; prefix: string }) {
                   有效期内任何人可打开。
                 </p>
                 <div className="space-y-2">
-                  <label htmlFor="presign-hours" className="text-sm font-medium">有效期（小时，1–168）</label>
+                  <Label htmlFor="presign-hours" className="text-sm font-medium">有效期（小时，1–168）</Label>
                   <Input id="presign-hours" type="number" min={1} max={168} value={presignHours}
                     className="max-w-40" onChange={(e) => setPresignHours(e.target.value)} />
                 </div>
                 {presignUrl && (
                   <div className="space-y-2">
-                    <label htmlFor="presign-url" className="text-sm font-medium">链接</label>
+                    <Label htmlFor="presign-url" className="text-sm font-medium">链接</Label>
                     <div className="flex items-center gap-2">
                       <Input id="presign-url" readOnly value={presignUrl} className="flex-1 font-mono text-sm"
                         onFocus={(e) => e.target.select()} />
@@ -2242,9 +2376,9 @@ function BucketPage({ bucket, prefix }: { bucket: string; prefix: string }) {
                     </div>
                   </div>
                 )}
-                {presignErr && <p role="alert" className="text-destructive text-sm">{presignErr}</p>}
+                {presignErr && <ErrorText>{presignErr}</ErrorText>}
                 <Button disabled={busy} onClick={doPresign}>
-                  {busy && <LoaderCircle className="animate-spin" />}生成链接
+                  {busy && <Spinner />}生成链接
                 </Button>
               </TabsContent>
             </div>
@@ -2311,15 +2445,15 @@ function BucketPage({ bucket, prefix }: { bucket: string; prefix: string }) {
             } catch (ex) { setFolderRenameErr((ex as Error).message); } finally { setBusy(false); }
           }} className="space-y-3">
             <div className="space-y-2">
-              <label htmlFor="folder-new-name" className="text-sm font-medium">新名称</label>
+              <Label htmlFor="folder-new-name" className="text-sm font-medium">新名称</Label>
               <Input id="folder-new-name" value={folderRename?.value ?? ''} autoFocus autoComplete="off"
                 onChange={(e) => setFolderRename((a) => (a ? { ...a, value: e.target.value } : a))} />
             </div>
-            {folderRenameErr && <p role="alert" className="text-destructive text-sm">{folderRenameErr}</p>}
+            {folderRenameErr && <ErrorText>{folderRenameErr}</ErrorText>}
             <DialogFooter>
               <Button type="button" variant="outline" disabled={busy} onClick={() => setFolderRename(null)}>取消</Button>
               <Button type="submit" disabled={busy || !folderRename?.value.trim()}>
-                {busy && <LoaderCircle className="animate-spin" />}重命名
+                {busy && <Spinner />}重命名
               </Button>
             </DialogFooter>
           </form>
@@ -2371,7 +2505,7 @@ function BucketPage({ bucket, prefix }: { bucket: string; prefix: string }) {
           </DialogHeader>
           <form onSubmit={(e) => { e.preventDefault(); submitFolderOp(); }} className="space-y-3">
             <div className="space-y-2">
-              <label htmlFor="folder-op-target" className="text-sm font-medium">目标前缀</label>
+              <Label htmlFor="folder-op-target" className="text-sm font-medium">目标前缀</Label>
               <Input id="folder-op-target" value={folderOp?.value ?? ''} autoFocus autoComplete="off"
                 spellCheck={false} placeholder="如：archive/2026/"
                 onChange={(e) => setFolderOp((a) => (a ? { ...a, value: e.target.value } : a))} />
@@ -2379,19 +2513,19 @@ function BucketPage({ bucket, prefix }: { bucket: string; prefix: string }) {
                 以 / 结尾的前缀；不写结尾的 / 会自动补上。目标目录不存在也会自动形成。
               </p>
             </div>
-            <label className="flex min-h-11 cursor-pointer items-center gap-3 text-[15px] font-medium">
+            <Label className="flex min-h-11 cursor-pointer items-center gap-3 text-[15px] font-medium">
               <Switch checked={!!folderOp?.overwrite}
                 onCheckedChange={(c) => setFolderOp((a) => (a ? { ...a, overwrite: c } : a))}
                 aria-label="覆盖目标已存在的对象" />
               覆盖目标已存在的对象
               <span className="text-muted-foreground text-sm font-normal">关 = 跳过并计数</span>
-            </label>
-            {folderOpErr && <p role="alert" className="text-destructive text-sm">{folderOpErr}</p>}
+            </Label>
+            {folderOpErr && <ErrorText>{folderOpErr}</ErrorText>}
             <DialogFooter>
               <Button type="button" variant="outline" disabled={busy}
                 onClick={() => setFolderOp(null)}>取消</Button>
               <Button type="submit" disabled={busy || !folderOp?.value.trim()}>
-                {busy && <LoaderCircle className="animate-spin" />}
+                {busy && <Spinner />}
                 {folderOp?.mode === 'move' ? '移动' : '复制'}
               </Button>
             </DialogFooter>
@@ -2428,10 +2562,6 @@ function BucketPage({ bucket, prefix }: { bucket: string; prefix: string }) {
         onClose={() => setBatchJobsOpen(false)}
         onCreated={(msg) => setNotice(msg)} />
       <ShortcutHelpDialog open={helpOpen} onClose={() => setHelpOpen(false)} />
-      {ctxMenu && (
-        <ContextMenu x={ctxMenu.x} y={ctxMenu.y} items={contextItems(ctxMenu.obj)}
-          onClose={() => setCtxMenu(null)} />
-      )}
     </div>
   );
 }
@@ -2487,10 +2617,10 @@ function PreviewDialog({ bucket, objectKey, onClose }: {
         </DialogHeader>
         {loading && (
           <p className="text-muted-foreground flex items-center gap-2 text-sm">
-            <LoaderCircle className="size-4 animate-spin" />加载预览…
+            <Spinner className="size-4" />加载预览…
           </p>
         )}
-        {err && <p role="alert" className="text-destructive text-sm">{err}</p>}
+        {err && <ErrorText>{err}</ErrorText>}
         {!loading && !err && kind === 'image' && url && (
           <img src={url} alt={objectKey ?? ''} className="max-h-[65dvh] w-full rounded-md object-contain" />
         )}
@@ -2506,7 +2636,9 @@ function PreviewDialog({ bucket, objectKey, onClose }: {
           <audio src={url} controls className="w-full" />
         )}
         {!loading && !err && kind === 'text' && (
-          <pre className="bg-muted/60 max-h-[65dvh] overflow-auto rounded-md border px-3.5 py-3 font-mono text-sm leading-relaxed whitespace-pre-wrap break-all">{text}</pre>
+          <ScrollArea className="bg-muted/60 max-h-[65dvh] rounded-md border">
+            <pre className="px-3.5 py-3 font-mono text-sm leading-relaxed whitespace-pre-wrap break-all">{text}</pre>
+          </ScrollArea>
         )}
         {!loading && !err && kind === 'other' && (
           <p className="text-muted-foreground text-[15px] leading-relaxed">
@@ -2568,10 +2700,10 @@ function VersionsDialog({ bucket, objectKey, onClose, onChanged }: {
               恢复会把该版本内容写为当前版本；彻底删除只删这一个版本，不可恢复。
             </SheetDescription>
           </SheetHeader>
-          {err && <p role="alert" className="text-destructive text-sm leading-relaxed">{err}</p>}
+          {err && <ErrorText>{err}</ErrorText>}
           {!versions && !err && (
             <p className="text-muted-foreground flex items-center gap-2 text-sm">
-              <LoaderCircle className="size-4 animate-spin" />加载版本…
+              <Spinner className="size-4" />加载版本…
             </p>
           )}
           {versions && versions.length === 0 && (
@@ -2613,7 +2745,7 @@ function VersionsDialog({ bucket, objectKey, onClose, onChanged }: {
                           await onChanged(`已恢复「${objectKey}」的版本 ${v.version_id.slice(0, 18)} 为当前版本`);
                         })}>
                         {busyId === v.version_id
-                          ? <LoaderCircle className="animate-spin" /> : <RotateCcw />}
+                          ? <Spinner /> : <RotateCcw />}
                         恢复为当前
                       </Button>
                     )}
@@ -2767,60 +2899,60 @@ function SearchPage({ initialBucket }: { initialBucket: string }) {
         <CardContent className="space-y-3 pt-1">
           <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
             <div className="space-y-2">
-              <label htmlFor="search-bucket" className="text-sm font-medium">存储桶</label>
+              <Label htmlFor="search-bucket" className="text-sm font-medium">存储桶</Label>
               <BucketFilterSelect id="search-bucket" value={draft.bucket} buckets={buckets}
                 onChange={(v) => set({ bucket: v })} />
             </div>
             <div className="space-y-2">
-              <label htmlFor="search-q" className="text-sm font-medium">key 关键词</label>
+              <Label htmlFor="search-q" className="text-sm font-medium">key 关键词</Label>
               <Input id="search-q" value={draft.q} autoComplete="off" spellCheck={false}
                 placeholder="如：invoice 或 photos/2026"
                 onChange={(e) => set({ q: e.target.value })}
                 onKeyDown={(e) => { if (e.key === 'Enter') submit(); }} />
             </div>
             <div className="space-y-2">
-              <label htmlFor="search-ext" className="text-sm font-medium">扩展名</label>
+              <Label htmlFor="search-ext" className="text-sm font-medium">扩展名</Label>
               <Input id="search-ext" value={draft.ext} autoComplete="off" spellCheck={false}
                 placeholder="如：pdf / jpg / csv（可不带点）"
                 onChange={(e) => set({ ext: e.target.value })} />
             </div>
             <div className="space-y-2">
-              <label htmlFor="search-tag-key" className="text-sm font-medium">标签键</label>
+              <Label htmlFor="search-tag-key" className="text-sm font-medium">标签键</Label>
               <Input id="search-tag-key" value={draft.tagKey} autoComplete="off" spellCheck={false}
                 placeholder="如：env" onChange={(e) => set({ tagKey: e.target.value })} />
             </div>
             <div className="space-y-2">
-              <label htmlFor="search-tag-value" className="text-sm font-medium">标签值</label>
+              <Label htmlFor="search-tag-value" className="text-sm font-medium">标签值</Label>
               <Input id="search-tag-value" value={draft.tagValue} autoComplete="off" spellCheck={false}
                 placeholder="如：prod（与标签键同时匹配）"
                 onChange={(e) => set({ tagValue: e.target.value })} />
             </div>
             <div className="grid grid-cols-2 gap-2">
               <div className="space-y-2">
-                <label htmlFor="search-min" className="text-sm font-medium">最小（MB）</label>
+                <Label htmlFor="search-min" className="text-sm font-medium">最小（MB）</Label>
                 <Input id="search-min" type="number" min={0} step="any" value={draft.minMb}
                   placeholder="不限" onChange={(e) => set({ minMb: e.target.value })} />
               </div>
               <div className="space-y-2">
-                <label htmlFor="search-max" className="text-sm font-medium">最大（MB）</label>
+                <Label htmlFor="search-max" className="text-sm font-medium">最大（MB）</Label>
                 <Input id="search-max" type="number" min={0} step="any" value={draft.maxMb}
                   placeholder="不限" onChange={(e) => set({ maxMb: e.target.value })} />
               </div>
             </div>
             <div className="space-y-2">
-              <label htmlFor="search-from" className="text-sm font-medium">修改日期起</label>
+              <Label htmlFor="search-from" className="text-sm font-medium">修改日期起</Label>
               <Input id="search-from" type="date" value={draft.from}
                 onChange={(e) => set({ from: e.target.value })} />
             </div>
             <div className="space-y-2">
-              <label htmlFor="search-to" className="text-sm font-medium">修改日期止</label>
+              <Label htmlFor="search-to" className="text-sm font-medium">修改日期止</Label>
               <Input id="search-to" type="date" value={draft.to}
                 onChange={(e) => set({ to: e.target.value })} />
             </div>
           </div>
           <div className="flex flex-wrap gap-2">
             <Button onClick={submit} disabled={loading}>
-              {loading ? <LoaderCircle className="animate-spin" /> : <Search />}搜索
+              {loading ? <Spinner /> : <Search />}搜索
             </Button>
             <Button variant="outline" onClick={reset} disabled={loading}>清空条件</Button>
           </div>
@@ -2853,10 +2985,10 @@ function SearchPage({ initialBucket }: { initialBucket: string }) {
                     {items.map((it) => (
                       <TableRow key={`${it.bucket}/${it.key}`}>
                         <TableCell className="pl-4">
-                          <button type="button"
+                          <Button type="button" variant="ghost"
                             onClick={() => go(bucketHash(it.bucket,
                               it.key.includes('/') ? it.key.slice(0, it.key.lastIndexOf('/') + 1) : ''))}
-                            className="flex min-h-11 cursor-pointer items-center gap-2.5 text-left">
+                            className="flex h-auto min-h-11 items-center justify-start gap-2.5 px-1 text-left whitespace-normal">
                             {fileIcon(it.key)}
                             <span className="min-w-0">
                               <span className="block max-w-[52vw] truncate font-medium sm:max-w-md"
@@ -2875,7 +3007,7 @@ function SearchPage({ initialBucket }: { initialBucket: string }) {
                                 </span>
                               )}
                             </span>
-                          </button>
+                          </Button>
                         </TableCell>
                         <TableCell className="hidden max-w-44 truncate md:table-cell">{it.bucket}</TableCell>
                         <TableCell className="text-right tabular-nums">{fmtSize(it.size)}</TableCell>
@@ -2884,12 +3016,10 @@ function SearchPage({ initialBucket }: { initialBucket: string }) {
                         </TableCell>
                         <TableCell className="pr-4">
                           <div className="flex items-center justify-end gap-1">
-                            <Button variant="ghost" size="icon" aria-label={`预览 ${it.key}`}
-                              title="预览" onClick={() => setPreview({ bucket: it.bucket, key: it.key })}>
+                            <Tooltip><TooltipTrigger render={<Button variant="ghost" size="icon" aria-label={`预览 ${it.key}`} onClick={() => setPreview({ bucket: it.bucket, key: it.key })}>
                               <Eye />
-                            </Button>
-                            <Button variant="ghost" size="icon" aria-label={`下载 ${it.key}`}
-                              title="下载" onClick={() => doDownload(it)}><Download /></Button>
+                            </Button>} /><TooltipContent>预览</TooltipContent></Tooltip>
+                            <Tooltip><TooltipTrigger render={<Button variant="ghost" size="icon" aria-label={`下载 ${it.key}`} onClick={() => doDownload(it)}><Download /></Button>} /><TooltipContent>下载</TooltipContent></Tooltip>
                             <Button variant="ghost" size="sm" className="hidden sm:inline-flex"
                               onClick={() => go(bucketHash(it.bucket,
                                 it.key.includes('/') ? it.key.slice(0, it.key.lastIndexOf('/') + 1) : ''))}>
@@ -2921,6 +3051,7 @@ function RecyclePage() {
   const [page, setPage] = React.useState(0);
   const [err, setErr] = React.useState('');
   const [notice, setNotice] = React.useState('');
+  useNoticeToast(notice);
   const [loading, setLoading] = React.useState(true);
   const [busyKey, setBusyKey] = React.useState('');
   const [purging, setPurging] = React.useState<RecycleItem | null>(null);
@@ -2962,7 +3093,6 @@ function RecyclePage() {
             <RefreshCw className={loading ? 'animate-spin' : ''} />刷新
           </Button>
         </>} />
-      {notice && <p role="status" className="flex items-center gap-1.5 text-sm font-medium"><Check className="size-4" />{notice}</p>}
       {err && <ErrorBanner message={err} onRetry={load} />}
       {items === null
         ? <SkeletonRows rows={5} />
@@ -3015,12 +3145,12 @@ function RecyclePage() {
                               disabled={busyKey === `${it.bucket}/${it.key}`}
                               onClick={() => restore(it)}>
                               {busyKey === `${it.bucket}/${it.key}`
-                                ? <LoaderCircle className="animate-spin" /> : <RotateCcw />}
+                                ? <Spinner /> : <RotateCcw />}
                               恢复
                             </Button>
-                            <Button variant="ghost" size="icon" className="text-destructive"
-                              aria-label={`彻底删除 ${it.key}`} title="彻底删除"
-                              onClick={() => setPurging(it)}><Trash2 /></Button>
+                            <Tooltip><TooltipTrigger render={<Button variant="ghost" size="icon" className="text-destructive"
+                              aria-label={`彻底删除 ${it.key}`}
+                              onClick={() => setPurging(it)}><Trash2 /></Button>} /><TooltipContent>彻底删除</TooltipContent></Tooltip>
                           </div>
                         </TableCell>
                       </TableRow>
@@ -3063,6 +3193,7 @@ function ShareLinksPage() {
   const [page, setPage] = React.useState(0);
   const [err, setErr] = React.useState('');
   const [notice, setNotice] = React.useState('');
+  useNoticeToast(notice);
   const [loading, setLoading] = React.useState(true);
   const [revoking, setRevoking] = React.useState<PresignedLink | null>(null);
 
@@ -3099,7 +3230,6 @@ function ShareLinksPage() {
         actions={<Button variant="outline" onClick={load} disabled={loading}>
           <RefreshCw className={loading ? 'animate-spin' : ''} />刷新
         </Button>} />
-      {notice && <p role="status" className="flex items-center gap-1.5 text-sm font-medium"><Check className="size-4" />{notice}</p>}
       {err && <ErrorBanner message={err} onRetry={load} />}
       {items === null
         ? <SkeletonRows rows={5} />
@@ -3428,9 +3558,9 @@ function AccessKeysPage({ isAdmin }: { isAdmin: boolean }) {
                         {k.last_used_at ? fmtDate(k.last_used_at) : '从未使用'}
                       </TableCell>
                       <TableCell className="pr-4 text-right">
-                        <Button variant="ghost" size="icon" className="text-destructive"
-                          aria-label={`删除 Access Key ${k.access_key}`} title="删除"
-                          onClick={() => setDeleting(k)}><Trash2 /></Button>
+                        <Tooltip><TooltipTrigger render={<Button variant="ghost" size="icon" className="text-destructive"
+                          aria-label={`删除 Access Key ${k.access_key}`}
+                          onClick={() => setDeleting(k)}><Trash2 /></Button>} /><TooltipContent>删除</TooltipContent></Tooltip>
                       </TableCell>
                     </TableRow>
                   ))}
@@ -3471,12 +3601,13 @@ function AccessKeysPage({ isAdmin }: { isAdmin: boolean }) {
                   请立即复制保存下面两项，关闭后 Secret Key 无法再查看。
                 </DialogDescription>
               </DialogHeader>
-              <div role="alert" className="bg-muted flex gap-2.5 rounded-md px-3.5 py-3">
-                <TriangleAlert className="mt-0.5 size-5 shrink-0" />
-                <p className="text-sm leading-relaxed">
-                  <strong>Secret Key 只显示这一次。</strong>丢失只能删除此 Key 后重新创建；也不要把 Secret 提交到代码仓库或发给他人。
-                </p>
-              </div>
+              <Alert>
+                <TriangleAlert className="size-5" />
+                <AlertTitle>Secret Key 只显示这一次</AlertTitle>
+                <AlertDescription>
+                  丢失只能删除此 Key 后重新创建；也不要把 Secret 提交到代码仓库或发给他人。
+                </AlertDescription>
+              </Alert>
               <div className="space-y-2.5">
                 <SecretRow label="Access Key" value={created.access_key} />
                 <SecretRow label="Secret Key" value={created.secret_key} />
@@ -3495,7 +3626,7 @@ function AccessKeysPage({ isAdmin }: { isAdmin: boolean }) {
               </DialogHeader>
               <form onSubmit={(e) => { e.preventDefault(); create(); }} className="space-y-3">
                 <div className="space-y-2">
-                  <label htmlFor="key-desc" className="text-sm font-medium">描述（可选）</label>
+                  <Label htmlFor="key-desc" className="text-sm font-medium">描述（可选）</Label>
                   <Input id="key-desc" value={description} autoFocus autoComplete="off"
                     onChange={(e) => setDescription(e.target.value)} placeholder="如：备份脚本" />
                 </div>
@@ -3523,26 +3654,26 @@ function AccessKeysPage({ isAdmin }: { isAdmin: boolean }) {
                           {allBuckets.map((b) => {
                             const checked = scopedBuckets.includes(b.name);
                             return (
-                              <label key={b.name}
+                              <Label key={b.name} htmlFor={`scope-bucket-${b.name}`}
                                 className="hover:bg-muted/50 flex min-h-11 cursor-pointer items-center gap-2.5 rounded-md px-2.5 text-[15px]">
-                                <input type="checkbox" checked={checked}
-                                  className="accent-primary size-5 shrink-0"
-                                  onChange={(e) => setScopedBuckets((s) => e.target.checked
+                                <Checkbox id={`scope-bucket-${b.name}`} checked={checked} aria-label={`选择桶 ${b.name}`}
+                                  className="size-5 shrink-0"
+                                  onCheckedChange={(c) => setScopedBuckets((s) => c
                                     ? [...s, b.name] : s.filter((x) => x !== b.name))} />
                                 <span className="min-w-0 flex-1 truncate">{b.name}</span>
                                 {b.owner && <span className="text-muted-foreground shrink-0 text-sm">{b.owner}</span>}
-                              </label>
+                              </Label>
                             );
                           })}
                         </div>
                       )}
                   </fieldset>
                 )}
-                {createErr && <p role="alert" className="text-destructive text-sm">{createErr}</p>}
+                {createErr && <ErrorText>{createErr}</ErrorText>}
                 <DialogFooter>
                   <Button type="button" variant="outline" disabled={busy} onClick={closeCreate}>取消</Button>
                   <Button type="submit" disabled={busy}>
-                    {busy && <LoaderCircle className="animate-spin" />}创建
+                    {busy && <Spinner />}创建
                   </Button>
                 </DialogFooter>
               </form>
@@ -3575,6 +3706,7 @@ function UsersPage({ currentUserId }: { currentUserId: number }) {
   const [users, setUsers] = React.useState<ManagedUser[] | null>(null);
   const [err, setErr] = React.useState('');
   const [notice, setNotice] = React.useState('');
+  useNoticeToast(notice);
   const [loading, setLoading] = React.useState(true);
   const [createOpen, setCreateOpen] = React.useState(false);
   const [form, setForm] = React.useState<{ username: string; password: string; role: Role }>(
@@ -3689,7 +3821,6 @@ function UsersPage({ currentUserId }: { currentUserId: number }) {
             <UserPlus />新建用户
           </Button>
         </>} />
-      {notice && <p role="status" className="flex items-center gap-1.5 text-sm font-medium"><Check className="size-4" />{notice}</p>}
       {err && <ErrorBanner message={err} onRetry={load} />}
       {loading && !users
         ? <SkeletonRows />
@@ -3730,24 +3861,22 @@ function UsersPage({ currentUserId }: { currentUserId: number }) {
                         <SelectItem value="user">普通用户</SelectItem>
                       </SelectContent>
                     </Select>
-                    <label className="flex min-h-11 cursor-pointer items-center gap-2.5 text-sm font-medium">
+                    <Label className="flex min-h-11 cursor-pointer items-center gap-2.5 text-sm font-medium">
                       <Switch checked={!u.disabled} disabled={rowBusy === u.id}
                         aria-label={`${u.disabled ? '启用' : '停用'}用户 ${u.username}`}
                         onCheckedChange={(c) => patch(u, { disabled: !c },
                           c ? `用户「${u.username}」已启用` : `用户「${u.username}」已停用，现有会话失效`)} />
                       {u.disabled ? '停用' : '启用'}
-                    </label>
+                    </Label>
                     <span className="ml-auto flex gap-1">
-                      <Button variant="ghost" size="icon" aria-label={`编辑 ${u.username} 的 IAM 策略`}
-                        title="IAM 策略" onClick={() => openPolicy(u)}><ShieldCheck /></Button>
-                      <Button variant="ghost" size="icon" aria-label={`重置 ${u.username} 的密码`}
-                        title="重置密码"
+                      <Tooltip><TooltipTrigger render={<Button variant="ghost" size="icon" aria-label={`编辑 ${u.username} 的 IAM 策略`} onClick={() => openPolicy(u)}><ShieldCheck /></Button>} /><TooltipContent>IAM 策略</TooltipContent></Tooltip>
+                      <Tooltip><TooltipTrigger render={<Button variant="ghost" size="icon" aria-label={`重置 ${u.username} 的密码`}
                         onClick={() => { setResetPw(''); setResetErr(''); setNewPassword(''); setResetting(u); }}>
                         <KeyRound />
-                      </Button>
-                      <Button variant="ghost" size="icon" className="text-destructive"
-                        aria-label={`删除用户 ${u.username}`} title="删除用户"
-                        onClick={() => setDeleting(u)}><Trash2 /></Button>
+                      </Button>} /><TooltipContent>重置密码</TooltipContent></Tooltip>
+                      <Tooltip><TooltipTrigger render={<Button variant="ghost" size="icon" className="text-destructive"
+                        aria-label={`删除用户 ${u.username}`}
+                        onClick={() => setDeleting(u)}><Trash2 /></Button>} /><TooltipContent>删除用户</TooltipContent></Tooltip>
                     </span>
                   </div>
                 </div>
@@ -3800,13 +3929,13 @@ function UsersPage({ currentUserId }: { currentUserId: number }) {
                         </Select>
                       </TableCell>
                       <TableCell>
-                        <label className="flex min-h-11 cursor-pointer items-center gap-2.5 text-sm font-medium">
+                        <Label className="flex min-h-11 cursor-pointer items-center gap-2.5 text-sm font-medium">
                           <Switch checked={!u.disabled} disabled={rowBusy === u.id}
                             aria-label={`${u.disabled ? '启用' : '停用'}用户 ${u.username}`}
                             onCheckedChange={(c) => patch(u, { disabled: !c },
                               c ? `用户「${u.username}」已启用` : `用户「${u.username}」已停用，现有会话失效`)} />
                           {u.disabled ? '停用' : '启用'}
-                        </label>
+                        </Label>
                       </TableCell>
                       <TableCell className="text-right tabular-nums">{fmtNum(u.bucket_count)}</TableCell>
                       <TableCell className="text-muted-foreground hidden tabular-nums lg:table-cell">
@@ -3814,16 +3943,14 @@ function UsersPage({ currentUserId }: { currentUserId: number }) {
                       </TableCell>
                       <TableCell className="pr-4">
                         <div className="flex justify-end gap-1">
-                          <Button variant="ghost" size="icon" aria-label={`编辑 ${u.username} 的 IAM 策略`}
-                            title="IAM 策略" onClick={() => openPolicy(u)}><ShieldCheck /></Button>
-                          <Button variant="ghost" size="icon" aria-label={`重置 ${u.username} 的密码`}
-                            title="重置密码"
+                          <Tooltip><TooltipTrigger render={<Button variant="ghost" size="icon" aria-label={`编辑 ${u.username} 的 IAM 策略`} onClick={() => openPolicy(u)}><ShieldCheck /></Button>} /><TooltipContent>IAM 策略</TooltipContent></Tooltip>
+                          <Tooltip><TooltipTrigger render={<Button variant="ghost" size="icon" aria-label={`重置 ${u.username} 的密码`}
                             onClick={() => { setResetPw(''); setResetErr(''); setNewPassword(''); setResetting(u); }}>
                             <KeyRound />
-                          </Button>
-                          <Button variant="ghost" size="icon" className="text-destructive"
-                            aria-label={`删除用户 ${u.username}`} title="删除用户"
-                            onClick={() => setDeleting(u)}><Trash2 /></Button>
+                          </Button>} /><TooltipContent>重置密码</TooltipContent></Tooltip>
+                          <Tooltip><TooltipTrigger render={<Button variant="ghost" size="icon" className="text-destructive"
+                            aria-label={`删除用户 ${u.username}`}
+                            onClick={() => setDeleting(u)}><Trash2 /></Button>} /><TooltipContent>删除用户</TooltipContent></Tooltip>
                         </div>
                       </TableCell>
                     </TableRow>
@@ -3847,12 +3974,12 @@ function UsersPage({ currentUserId }: { currentUserId: number }) {
           </DialogHeader>
           <form onSubmit={(e) => { e.preventDefault(); create(); }} className="space-y-3">
             <div className="space-y-2">
-              <label htmlFor="new-username" className="text-sm font-medium">用户名</label>
+              <Label htmlFor="new-username" className="text-sm font-medium">用户名</Label>
               <Input id="new-username" value={form.username} autoFocus autoComplete="off"
                 onChange={(e) => setForm({ ...form, username: e.target.value })} placeholder="如：alice" />
             </div>
             <div className="space-y-2">
-              <label htmlFor="new-user-password" className="text-sm font-medium">初始密码（至少 6 位）</label>
+              <Label htmlFor="new-user-password" className="text-sm font-medium">初始密码（至少 6 位）</Label>
               <Input id="new-user-password" type="password" value={form.password} autoComplete="new-password"
                 onChange={(e) => setForm({ ...form, password: e.target.value })} />
             </div>
@@ -3862,11 +3989,11 @@ function UsersPage({ currentUserId }: { currentUserId: number }) {
                 { value: 'user', label: '普通用户' },
                 { value: 'admin', label: '管理员' },
               ]} />
-            {createErr && <p role="alert" className="text-destructive text-sm leading-relaxed">{createErr}</p>}
+            {createErr && <ErrorText>{createErr}</ErrorText>}
             <DialogFooter>
               <Button type="button" variant="outline" disabled={busy} onClick={() => setCreateOpen(false)}>取消</Button>
               <Button type="submit" disabled={busy || !form.username.trim() || !form.password}>
-                {busy && <LoaderCircle className="animate-spin" />}创建用户
+                {busy && <Spinner />}创建用户
               </Button>
             </DialogFooter>
           </form>
@@ -3885,10 +4012,11 @@ function UsersPage({ currentUserId }: { currentUserId: number }) {
           </DialogHeader>
           {newPassword ? (
             <>
-              <div role="alert" className="bg-muted flex gap-2.5 rounded-md px-3.5 py-3">
-                <TriangleAlert className="mt-0.5 size-5 shrink-0" />
-                <p className="text-sm leading-relaxed"><strong>新密码只显示这一次。</strong>关闭后无法再查看，只能再次重置。</p>
-              </div>
+              <Alert>
+                <TriangleAlert className="size-5" />
+                <AlertTitle>新密码只显示这一次</AlertTitle>
+                <AlertDescription>关闭后无法再查看，只能再次重置。</AlertDescription>
+              </Alert>
               <SecretRow label="新密码" value={newPassword} />
               <DialogFooter>
                 <Button onClick={() => setResetting(null)}><Check />我已保存，关闭</Button>
@@ -3897,15 +4025,15 @@ function UsersPage({ currentUserId }: { currentUserId: number }) {
           ) : (
             <form onSubmit={(e) => { e.preventDefault(); doReset(); }} className="space-y-3">
               <div className="space-y-2">
-                <label htmlFor="reset-password" className="text-sm font-medium">新密码（可选，留空自动生成）</label>
+                <Label htmlFor="reset-password" className="text-sm font-medium">新密码（可选，留空自动生成）</Label>
                 <Input id="reset-password" type="password" value={resetPw} autoFocus autoComplete="new-password"
                   onChange={(e) => setResetPw(e.target.value)} placeholder="留空 = 系统生成" />
               </div>
-              {resetErr && <p role="alert" className="text-destructive text-sm leading-relaxed">{resetErr}</p>}
+              {resetErr && <ErrorText>{resetErr}</ErrorText>}
               <DialogFooter>
                 <Button type="button" variant="outline" disabled={busy} onClick={() => setResetting(null)}>取消</Button>
                 <Button type="submit" disabled={busy}>
-                  {busy && <LoaderCircle className="animate-spin" />}重置密码
+                  {busy && <Spinner />}重置密码
                 </Button>
               </DialogFooter>
             </form>
@@ -3955,22 +4083,22 @@ function UsersPage({ currentUserId }: { currentUserId: number }) {
               模板里的 my-bucket、203.0.113.0/24 请换成真实桶名与你的出口网段。
             </p>
             <div className="space-y-2">
-              <label htmlFor="user-policy" className="text-sm font-medium">
+              <Label htmlFor="user-policy" className="text-sm font-medium">
                 策略 JSON{policyUser && !policyUser.policy ? '（当前无策略）' : ''}
-              </label>
-              <textarea id="user-policy" value={policyText} spellCheck={false}
+              </Label>
+              <Textarea id="user-policy" value={policyText} spellCheck={false}
                 onChange={(e) => setPolicyText(e.target.value)}
                 placeholder={'{\n  "Version": "2012-10-17",\n  "Statement": [ … ]\n}'}
-                className="border-input bg-card focus-visible:border-ring focus-visible:ring-ring/50 min-h-56 w-full rounded-md border px-3 py-2.5 font-mono text-base leading-relaxed outline-none focus-visible:ring-[3px] sm:text-sm" />
+                className="min-h-56 font-mono text-base leading-relaxed sm:text-sm" />
             </div>
-            {policyErr && <p role="alert" className="text-destructive text-sm leading-relaxed">{policyErr}</p>}
+            {policyErr && <ErrorText>{policyErr}</ErrorText>}
           </div>
           <DialogFooter>
             <Button variant="outline" className="text-destructive" disabled={busy}
               onClick={() => savePolicy(true)}>清除策略</Button>
             <Button variant="outline" disabled={busy} onClick={() => setPolicyUser(null)}>取消</Button>
             <Button disabled={busy} onClick={() => savePolicy(false)}>
-              {busy && <LoaderCircle className="animate-spin" />}保存策略
+              {busy && <Spinner />}保存策略
             </Button>
           </DialogFooter>
         </DialogContent>
@@ -4047,6 +4175,7 @@ function BucketSettingsPage({ bucket, tab }: { bucket: string; tab: string }) {
   const [rules, setRules] = React.useState<RuleDraft[]>([]);
   const [err, setErr] = React.useState('');
   const [notice, setNotice] = React.useState('');
+  useNoticeToast(notice);
   const [busy, setBusy] = React.useState('');
   const [loading, setLoading] = React.useState(true);
   const [config, setConfig] = React.useState<BucketConfig | null>(null);
@@ -4207,17 +4336,23 @@ function BucketSettingsPage({ bucket, tab }: { bucket: string; tab: string }) {
 
   return (
     <div className="space-y-4">
-      <nav aria-label="目录路径" className="flex flex-wrap items-center gap-1 text-[15px]">
-        <button type="button" onClick={() => go('#/buckets')}
-          className="text-muted-foreground flex min-h-11 cursor-pointer items-center px-1 font-medium">存储桶</button>
-        <ChevronRight className="text-muted-foreground size-4" />
-        <button type="button" onClick={() => go(bucketHash(bucket))}
-          className="text-muted-foreground flex min-h-11 max-w-[50vw] cursor-pointer items-center truncate px-1 font-medium">
-          {bucket}
-        </button>
-        <ChevronRight className="text-muted-foreground size-4" />
-        <span className="flex min-h-11 items-center px-1 font-semibold">桶设置</span>
-      </nav>
+      <Breadcrumb aria-label="目录路径">
+        <BreadcrumbList className="text-[15px]">
+          <BreadcrumbItem>
+            <BreadcrumbLink href="#/buckets" className="flex min-h-11 items-center px-1 font-medium"
+              onClick={(e) => { e.preventDefault(); go('#/buckets'); }}>存储桶</BreadcrumbLink>
+          </BreadcrumbItem>
+          <BreadcrumbSeparator />
+          <BreadcrumbItem>
+            <BreadcrumbLink href={bucketHash(bucket)} className="flex min-h-11 max-w-[50vw] items-center truncate px-1 font-medium"
+              onClick={(e) => { e.preventDefault(); go(bucketHash(bucket)); }}>{bucket}</BreadcrumbLink>
+          </BreadcrumbItem>
+          <BreadcrumbSeparator />
+          <BreadcrumbItem>
+            <BreadcrumbPage className="flex min-h-11 items-center px-1 font-semibold">桶设置</BreadcrumbPage>
+          </BreadcrumbItem>
+        </BreadcrumbList>
+      </Breadcrumb>
 
       <PageHead title="桶设置"
         desc={`桶「${bucket}」的版本控制、桶策略与生命周期规则，保存后立即生效（生命周期由后台周期任务执行）。`}
@@ -4227,7 +4362,6 @@ function BucketSettingsPage({ bucket, tab }: { bucket: string; tab: string }) {
             <RefreshCw className={loading ? 'animate-spin' : ''} />刷新
           </Button>
         </>} />
-      {notice && <p role="status" className="flex items-center gap-1.5 text-sm font-medium"><Check className="size-4" />{notice}</p>}
       {err && <ErrorBanner message={err} onRetry={load} />}
       {loading && versioning === null
         ? <SkeletonRows rows={5} />
@@ -4273,7 +4407,7 @@ function BucketSettingsPage({ bucket, tab }: { bucket: string; tab: string }) {
                   <div className="flex flex-wrap gap-2">
                     <Button disabled={busy === 'versioning' || versioning === 'enabled'}
                       onClick={() => setVersioningTo('enabled')}>
-                      {busy === 'versioning' && <LoaderCircle className="animate-spin" />}
+                      {busy === 'versioning' && <Spinner />}
                       <History />{versioning === 'suspended' ? '重新启用版本控制' : '启用版本控制'}
                     </Button>
                     <Button variant="outline"
@@ -4320,17 +4454,17 @@ function BucketSettingsPage({ bucket, tab }: { bucket: string; tab: string }) {
                     </Button>
                   </div>
                   <div className="space-y-2">
-                    <label htmlFor="bucket-policy" className="text-sm font-medium">
+                    <Label htmlFor="bucket-policy" className="text-sm font-medium">
                       策略 JSON{policyLoaded && !policyText.trim() ? '（当前无策略，桶为私有）' : ''}
-                    </label>
-                    <textarea id="bucket-policy" value={policyText} spellCheck={false}
+                    </Label>
+                    <Textarea id="bucket-policy" value={policyText} spellCheck={false}
                       onChange={(e) => setPolicyText(e.target.value)}
                       placeholder={'{\n  "Version": "2012-10-17",\n  "Statement": [ … ]\n}\n留空保存 = 清空策略（私有）'}
-                      className="border-input bg-card focus-visible:border-ring focus-visible:ring-ring/50 min-h-64 w-full rounded-md border px-3 py-2.5 font-mono text-base leading-relaxed outline-none focus-visible:ring-[3px] sm:text-sm" />
+                      className="min-h-64 font-mono text-base leading-relaxed sm:text-sm" />
                   </div>
                   <div className="flex flex-wrap gap-2">
                     <Button disabled={busy === 'policy'} onClick={savePolicy}>
-                      {busy === 'policy' && <LoaderCircle className="animate-spin" />}保存策略
+                      {busy === 'policy' && <Spinner />}保存策略
                     </Button>
                     <Button variant="outline" disabled={busy === 'policy' || !policyText.trim()}
                       onClick={() => {
@@ -4370,13 +4504,13 @@ function BucketSettingsPage({ bucket, tab }: { bucket: string; tab: string }) {
                     <div key={i} className="bg-card space-y-3 rounded-lg border px-3.5 py-3.5">
                       <div className="flex items-center gap-2">
                         <p className="flex-1 text-[15px] font-medium">规则 {i + 1}</p>
-                        <Button variant="ghost" size="icon" className="text-destructive"
-                          aria-label={`删除规则 ${i + 1}`} title="删除这条规则"
-                          onClick={() => setRules((x) => x.filter((_, j) => j !== i))}><Trash2 /></Button>
+                        <Tooltip><TooltipTrigger render={<Button variant="ghost" size="icon" className="text-destructive"
+                          aria-label={`删除规则 ${i + 1}`}
+                          onClick={() => setRules((x) => x.filter((_, j) => j !== i))}><Trash2 /></Button>} /><TooltipContent>删除这条规则</TooltipContent></Tooltip>
                       </div>
                       <div className="grid gap-3 sm:grid-cols-2">
                         <div className="space-y-2 sm:col-span-2">
-                          <label htmlFor={`rule-${i}-prefix`} className="text-sm font-medium">前缀（空 = 全桶）</label>
+                          <Label htmlFor={`rule-${i}-prefix`} className="text-sm font-medium">前缀（空 = 全桶）</Label>
                           <Input id={`rule-${i}-prefix`} value={r.prefix} autoComplete="off" spellCheck={false}
                             placeholder="如：logs/ 或 tmp/"
                             onChange={(e) => setRules((x) => x.map((y, j) => (j === i ? { ...y, prefix: e.target.value } : y)))} />
@@ -4387,7 +4521,7 @@ function BucketSettingsPage({ bucket, tab }: { bucket: string; tab: string }) {
                           ['noncurrent', '旧版本过期天数', '非最新版本保留天数'],
                         ] as const).map(([field, label, hint]) => (
                           <div key={field} className="space-y-2">
-                            <label htmlFor={`rule-${i}-${field}`} className="text-sm font-medium">{label}</label>
+                            <Label htmlFor={`rule-${i}-${field}`} className="text-sm font-medium">{label}</Label>
                             <Input id={`rule-${i}-${field}`} type="number" min={0} inputMode="numeric"
                               value={r[field]} placeholder="0 / 空 = 不启用"
                               onChange={(e) => setRules((x) => x.map((y, j) => (j === i ? { ...y, [field]: e.target.value } : y)))} />
@@ -4395,21 +4529,21 @@ function BucketSettingsPage({ bucket, tab }: { bucket: string; tab: string }) {
                           </div>
                         ))}
                         <div className="space-y-2">
-                          <label htmlFor={`rule-${i}-tag-key`} className="text-sm font-medium">标签过滤键（可空）</label>
+                          <Label htmlFor={`rule-${i}-tag-key`} className="text-sm font-medium">标签过滤键（可空）</Label>
                           <Input id={`rule-${i}-tag-key`} value={r.tagKey} autoComplete="off" spellCheck={false}
                             placeholder="如：env"
                             onChange={(e) => setRules((x) => x.map((y, j) => (j === i ? { ...y, tagKey: e.target.value } : y)))} />
                           <p className="text-muted-foreground text-sm">填了则只过期带该标签的对象</p>
                         </div>
                         <div className="space-y-2">
-                          <label htmlFor={`rule-${i}-tag-value`} className="text-sm font-medium">标签过滤值</label>
+                          <Label htmlFor={`rule-${i}-tag-value`} className="text-sm font-medium">标签过滤值</Label>
                           <Input id={`rule-${i}-tag-value`} value={r.tagValue} autoComplete="off" spellCheck={false}
                             placeholder="如：temp"
                             onChange={(e) => setRules((x) => x.map((y, j) => (j === i ? { ...y, tagValue: e.target.value } : y)))} />
                           <p className="text-muted-foreground text-sm">与标签键同时匹配才过期</p>
                         </div>
                         <div className="space-y-2">
-                          <label htmlFor={`rule-${i}-expire-date`} className="text-sm font-medium">对象过期日期（可空）</label>
+                          <Label htmlFor={`rule-${i}-expire-date`} className="text-sm font-medium">对象过期日期（可空）</Label>
                           <Input id={`rule-${i}-expire-date`} type="date"
                             value={r.expireDate}
                             onChange={(e) => setRules((x) => x.map((y, j) => (j === i ? { ...y, expireDate: e.target.value } : y)))} />
@@ -4423,7 +4557,7 @@ function BucketSettingsPage({ bucket, tab }: { bucket: string; tab: string }) {
                       <Plus />添加规则
                     </Button>
                     <Button disabled={busy === 'lifecycle'} onClick={() => saveLifecycle(false)}>
-                      {busy === 'lifecycle' && <LoaderCircle className="animate-spin" />}保存规则
+                      {busy === 'lifecycle' && <Spinner />}保存规则
                     </Button>
                     <Button variant="outline" className="text-destructive"
                       disabled={busy === 'lifecycle'} onClick={() => saveLifecycle(true)}>
@@ -4449,18 +4583,18 @@ function BucketSettingsPage({ bucket, tab }: { bucket: string; tab: string }) {
                 <CardContent className="space-y-3">
                   <div className="grid gap-3 sm:grid-cols-2">
                     <div className="space-y-2">
-                      <label htmlFor="quota-gb" className="text-sm font-medium">容量配额（GB）</label>
+                      <Label htmlFor="quota-gb" className="text-sm font-medium">容量配额（GB）</Label>
                       <Input id="quota-gb" type="number" min={0} step="any" value={quotaGb}
                         placeholder="空 = 不限" onChange={(e) => setQuotaGb(e.target.value)} />
                     </div>
                     <div className="space-y-2">
-                      <label htmlFor="quota-objects" className="text-sm font-medium">对象数配额</label>
+                      <Label htmlFor="quota-objects" className="text-sm font-medium">对象数配额</Label>
                       <Input id="quota-objects" type="number" min={0} value={quotaObjects}
                         placeholder="空 = 不限" onChange={(e) => setQuotaObjects(e.target.value)} />
                     </div>
                   </div>
                   <Button disabled={busy === 'quota'} onClick={saveQuota}>
-                    {busy === 'quota' && <LoaderCircle className="animate-spin" />}保存配额
+                    {busy === 'quota' && <Spinner />}保存配额
                   </Button>
                 </CardContent>
               </Card>
@@ -4481,12 +4615,12 @@ function BucketSettingsPage({ bucket, tab }: { bucket: string; tab: string }) {
                     }], null, 2))}>模板：允许全部来源</Button>
                     <Button variant="outline" size="sm" onClick={() => setCorsText('')}>清空</Button>
                   </div>
-                  <textarea id="bucket-cors" value={corsText} spellCheck={false} aria-label="CORS 规则 JSON"
+                  <Textarea id="bucket-cors" value={corsText} spellCheck={false} aria-label="CORS 规则 JSON"
                     onChange={(e) => setCorsText(e.target.value)}
                     placeholder={'[{ "allowed_origins": ["https://example.com"], "allowed_methods": ["GET"] }]'}
-                    className="border-input bg-card focus-visible:border-ring focus-visible:ring-ring/50 min-h-40 w-full rounded-md border px-3 py-2.5 font-mono text-base leading-relaxed outline-none focus-visible:ring-[3px] sm:text-sm" />
+                    className="min-h-40 font-mono text-base leading-relaxed sm:text-sm" />
                   <Button disabled={busy === 'cors'} onClick={saveCors}>
-                    {busy === 'cors' && <LoaderCircle className="animate-spin" />}保存 CORS
+                    {busy === 'cors' && <Spinner />}保存 CORS
                   </Button>
                 </CardContent>
               </Card>
@@ -4500,18 +4634,18 @@ function BucketSettingsPage({ bucket, tab }: { bucket: string; tab: string }) {
                   </CardDescription>
                 </CardHeader>
                 <CardContent className="space-y-3">
-                  <label className="flex min-h-11 cursor-pointer items-center gap-3 text-[15px] font-medium">
+                  <Label className="flex min-h-11 cursor-pointer items-center gap-3 text-[15px] font-medium">
                     <Switch checked={siteEnabled} onCheckedChange={setSiteEnabled} aria-label="启用静态网站" />
                     启用静态网站
-                  </label>
+                  </Label>
                   <div className="grid gap-3 sm:grid-cols-2">
                     <div className="space-y-2">
-                      <label htmlFor="site-index" className="text-sm font-medium">索引文档</label>
+                      <Label htmlFor="site-index" className="text-sm font-medium">索引文档</Label>
                       <Input id="site-index" value={siteIndex} autoComplete="off" spellCheck={false}
                         onChange={(e) => setSiteIndex(e.target.value)} />
                     </div>
                     <div className="space-y-2">
-                      <label htmlFor="site-error" className="text-sm font-medium">错误文档（可空）</label>
+                      <Label htmlFor="site-error" className="text-sm font-medium">错误文档（可空）</Label>
                       <Input id="site-error" value={siteError} autoComplete="off" spellCheck={false}
                         placeholder="如：404.html" onChange={(e) => setSiteError(e.target.value)} />
                     </div>
@@ -4522,7 +4656,7 @@ function BucketSettingsPage({ bucket, tab }: { bucket: string; tab: string }) {
                         ? { enabled: true, index: siteIndex.trim() || 'index.html', error: siteError.trim() }
                         : null,
                     }, siteEnabled ? '静态网站已启用' : '静态网站已停用')}>
-                      {busy === 'website' && <LoaderCircle className="animate-spin" />}保存网站设置
+                      {busy === 'website' && <Spinner />}保存网站设置
                     </Button>
                     {siteEnabled && (
                       <Button variant="outline" onClick={() => window.open(`/website/${bucket}/`, '_blank')}>
@@ -4544,19 +4678,19 @@ function BucketSettingsPage({ bucket, tab }: { bucket: string; tab: string }) {
                 </CardHeader>
                 <CardContent className="space-y-3">
                   <div className="space-y-2">
-                    <label htmlFor="lock-days" className="text-sm font-medium">默认保留天数（空/0 = 不启用）</label>
+                    <Label htmlFor="lock-days" className="text-sm font-medium">默认保留天数（空/0 = 不启用）</Label>
                     <Input id="lock-days" type="number" min={0} value={lockDays} className="max-w-48"
                       placeholder="如：30" onChange={(e) => setLockDays(e.target.value)} />
                   </div>
-                  <label className="flex min-h-11 cursor-pointer items-center gap-3 text-[15px] font-medium">
+                  <Label className="flex min-h-11 cursor-pointer items-center gap-3 text-[15px] font-medium">
                     <Switch checked={encryption} onCheckedChange={setEncryption} aria-label="启用桶加密" />
                     启用桶加密（SSE）
-                  </label>
+                  </Label>
                   <Button disabled={busy === 'lock'} onClick={() => saveConfig('lock', {
                     object_lock_days: lockDays.trim() === '' ? null : Number.parseInt(lockDays, 10),
                     encryption,
                   }, '对象锁与加密设置已保存')}>
-                    {busy === 'lock' && <LoaderCircle className="animate-spin" />}保存
+                    {busy === 'lock' && <Spinner />}保存
                   </Button>
                 </CardContent>
               </Card>
@@ -4570,10 +4704,10 @@ function BucketSettingsPage({ bucket, tab }: { bucket: string; tab: string }) {
                   </CardDescription>
                 </CardHeader>
                 <CardContent className="space-y-3">
-                  <label className="flex min-h-11 cursor-pointer items-center gap-3 text-[15px] font-medium">
+                  <Label className="flex min-h-11 cursor-pointer items-center gap-3 text-[15px] font-medium">
                     <Switch checked={repEnabled} onCheckedChange={setRepEnabled} aria-label="启用复制" />
                     启用复制
-                  </label>
+                  </Label>
                   <div className="grid gap-3 sm:grid-cols-2">
                     <FormSelect id="rep-target" label="目标桶" value={repTarget}
                       onChange={setRepTarget}
@@ -4583,19 +4717,19 @@ function BucketSettingsPage({ bucket, tab }: { bucket: string; tab: string }) {
                           .map((b) => ({ value: b.name, label: b.name })),
                       ]} />
                     <div className="space-y-2">
-                      <label htmlFor="rep-prefix" className="text-sm font-medium">前缀过滤（可空）</label>
+                      <Label htmlFor="rep-prefix" className="text-sm font-medium">前缀过滤（可空）</Label>
                       <Input id="rep-prefix" value={repPrefix} autoComplete="off" spellCheck={false}
                         placeholder="空 = 全部对象" onChange={(e) => setRepPrefix(e.target.value)} />
                     </div>
                   </div>
-                  <label className="flex min-h-11 cursor-pointer items-center gap-3 text-[15px] font-medium">
+                  <Label className="flex min-h-11 cursor-pointer items-center gap-3 text-[15px] font-medium">
                     <Switch checked={repDeleteSync} onCheckedChange={setRepDeleteSync}
                       aria-label="复制同步删除" />
                     同步删除（delete_sync）
                     <span className="text-muted-foreground text-sm font-normal">
                       本桶删对象时一并删除目标桶副本
                     </span>
-                  </label>
+                  </Label>
                   <Button disabled={busy === 'replication' || (repEnabled && !repTarget)}
                     onClick={() => saveConfig('replication', {
                       replication: repEnabled
@@ -4605,7 +4739,7 @@ function BucketSettingsPage({ bucket, tab }: { bucket: string; tab: string }) {
                         }
                         : null,
                     }, repEnabled ? '复制规则已保存' : '复制已停用')}>
-                    {busy === 'replication' && <LoaderCircle className="animate-spin" />}保存复制规则
+                    {busy === 'replication' && <Spinner />}保存复制规则
                   </Button>
                 </CardContent>
               </Card>
@@ -4619,27 +4753,27 @@ function BucketSettingsPage({ bucket, tab }: { bucket: string; tab: string }) {
                 </CardHeader>
                 <CardContent className="space-y-3">
                   <div className="space-y-2">
-                    <label htmlFor="hook-url" className="text-sm font-medium">Webhook URL（空 = 停用）</label>
+                    <Label htmlFor="hook-url" className="text-sm font-medium">Webhook URL（空 = 停用）</Label>
                     <Input id="hook-url" value={hookUrl} autoComplete="off" spellCheck={false}
                       placeholder="https://example.com/hook" onChange={(e) => setHookUrl(e.target.value)} />
                   </div>
                   <div className="flex flex-wrap gap-4">
-                    <label className="flex min-h-11 cursor-pointer items-center gap-2.5 text-[15px]">
+                    <Label className="flex min-h-11 cursor-pointer items-center gap-2.5 text-[15px]">
                       <Switch checked={hookPut} onCheckedChange={setHookPut} aria-label="通知写入事件" />写入（put）
-                    </label>
-                    <label className="flex min-h-11 cursor-pointer items-center gap-2.5 text-[15px]">
+                    </Label>
+                    <Label className="flex min-h-11 cursor-pointer items-center gap-2.5 text-[15px]">
                       <Switch checked={hookDelete} onCheckedChange={setHookDelete} aria-label="通知删除事件" />删除（delete）
-                    </label>
+                    </Label>
                   </div>
                   <div className="grid gap-3 sm:grid-cols-2">
                     <div className="space-y-2">
-                      <label htmlFor="hook-prefix" className="text-sm font-medium">key 前缀过滤（可空）</label>
+                      <Label htmlFor="hook-prefix" className="text-sm font-medium">key 前缀过滤（可空）</Label>
                       <Input id="hook-prefix" value={hookPrefix} autoComplete="off" spellCheck={false}
                         placeholder="如：photos/（空 = 全部）"
                         onChange={(e) => setHookPrefix(e.target.value)} />
                     </div>
                     <div className="space-y-2">
-                      <label htmlFor="hook-suffix" className="text-sm font-medium">key 后缀过滤（可空）</label>
+                      <Label htmlFor="hook-suffix" className="text-sm font-medium">key 后缀过滤（可空）</Label>
                       <Input id="hook-suffix" value={hookSuffix} autoComplete="off" spellCheck={false}
                         placeholder="如：.jpg（空 = 全部）"
                         onChange={(e) => setHookSuffix(e.target.value)} />
@@ -4655,7 +4789,7 @@ function BucketSettingsPage({ bucket, tab }: { bucket: string; tab: string }) {
                       }
                       : null,
                   }, hookUrl.trim() ? 'Webhook 已保存' : 'Webhook 已停用')}>
-                    {busy === 'notification' && <LoaderCircle className="animate-spin" />}保存 Webhook
+                    {busy === 'notification' && <Spinner />}保存 Webhook
                   </Button>
                 </CardContent>
               </Card>
@@ -4669,11 +4803,11 @@ function BucketSettingsPage({ bucket, tab }: { bucket: string; tab: string }) {
                   </CardDescription>
                 </CardHeader>
                 <CardContent className="space-y-3">
-                  <label className="flex min-h-11 cursor-pointer items-center gap-3 text-[15px] font-medium">
+                  <Label className="flex min-h-11 cursor-pointer items-center gap-3 text-[15px] font-medium">
                     <Switch checked={invEnabled} onCheckedChange={setInvEnabled}
                       aria-label="启用 Inventory 清单" />
                     启用 Inventory 清单
-                  </label>
+                  </Label>
                   <div className="grid gap-3 sm:grid-cols-2">
                     <FormSelect id="inv-target" label="目标桶" value={invTarget}
                       onChange={setInvTarget}
@@ -4682,7 +4816,7 @@ function BucketSettingsPage({ bucket, tab }: { bucket: string; tab: string }) {
                         ...allBuckets.map((b) => ({ value: b.name, label: b.name })),
                       ]} />
                     <div className="space-y-2">
-                      <label htmlFor="inv-prefix" className="text-sm font-medium">清单文件前缀（可空）</label>
+                      <Label htmlFor="inv-prefix" className="text-sm font-medium">清单文件前缀（可空）</Label>
                       <Input id="inv-prefix" value={invPrefix} autoComplete="off" spellCheck={false}
                         placeholder="如：inventory/（空 = 目标桶根目录）"
                         onChange={(e) => setInvPrefix(e.target.value)} />
@@ -4695,7 +4829,7 @@ function BucketSettingsPage({ bucket, tab }: { bucket: string; tab: string }) {
                           ? { enabled: true, target_bucket: invTarget, prefix: invPrefix.trim() }
                           : null,
                       }, invEnabled ? 'Inventory 配置已保存' : 'Inventory 已停用')}>
-                      {busy === 'inventory' && <LoaderCircle className="animate-spin" />}
+                      {busy === 'inventory' && <Spinner />}
                       保存 Inventory 配置
                     </Button>
                     <Button variant="outline" disabled={busy === 'inventory-run'}
@@ -4709,7 +4843,7 @@ function BucketSettingsPage({ bucket, tab }: { bucket: string; tab: string }) {
                           + `${count != null ? `（${fmtNum(count)} 个对象）` : ''}，请到目标桶查看`;
                       })}>
                       {busy === 'inventory-run'
-                        ? <LoaderCircle className="animate-spin" /> : <Play />}
+                        ? <Spinner /> : <Play />}
                       立即生成清单
                     </Button>
                   </div>
@@ -4778,7 +4912,7 @@ function AuditPage() {
           catch (e) { setErr((e as Error).message); }
           finally { setExporting(false); }
         }}>
-          {exporting ? <LoaderCircle className="animate-spin" /> : <Download />}
+          {exporting ? <Spinner /> : <Download />}
           导出 CSV
         </Button>
       </div>
@@ -4850,9 +4984,11 @@ function CodeBlock({ code, label }: { code: string; label?: string }) {
         {label && <p className="min-w-0 flex-1 truncate text-sm font-medium">{label}</p>}
         <span className={label ? '' : 'ml-auto'}><CopyBtn text={code} label="复制代码" /></span>
       </div>
-      <pre className="bg-muted max-h-80 overflow-auto rounded-md px-3.5 py-3 font-mono text-sm leading-relaxed whitespace-pre">
-        {code}
-      </pre>
+      <ScrollArea className="bg-muted max-h-80 rounded-md border">
+        <pre className="px-3.5 py-3 font-mono text-sm leading-relaxed whitespace-pre">
+          {code}
+        </pre>
+      </ScrollArea>
     </div>
   );
 }
@@ -5187,16 +5323,19 @@ function DocsPage() {
               : groups.map(([group, list]) => {
                 const groupOpen = q ? true : (openGroups[group] ?? true);
                 return (
-                  <div key={group} className="bg-card overflow-hidden rounded-lg border">
-                    <button type="button" aria-expanded={groupOpen}
-                      onClick={() => setOpenGroups((s) => ({ ...s, [group]: !groupOpen }))}
-                      className="hover:bg-muted/50 flex min-h-12 w-full cursor-pointer items-center gap-2.5 px-4 py-2.5 text-left transition-colors">
+                  <Collapsible key={group} open={groupOpen}
+                    onOpenChange={(o) => setOpenGroups((s) => ({ ...s, [group]: o }))}
+                    className="bg-card overflow-hidden rounded-lg border">
+                    <CollapsibleTrigger render={(
+                      <Button type="button" variant="ghost"
+                        className="hover:bg-muted/50 flex h-auto min-h-12 w-full items-center justify-start gap-2.5 rounded-none px-4 py-2.5 text-left whitespace-normal" />
+                    )}>
                       <ChevronRight className={cn('text-muted-foreground size-4 shrink-0 transition-transform',
                         groupOpen && 'rotate-90')} />
                       <span className="min-w-0 flex-1 truncate text-[15px] font-semibold">{group}</span>
                       <Badge variant="secondary">{list.length} 个接口</Badge>
-                    </button>
-                    {groupOpen && list.map((op) => {
+                    </CollapsibleTrigger>
+                    <CollapsibleContent>{list.map((op) => {
                       const key = `${op.method} ${op.path}`;
                       const opOpen = q ? true : !!openOps[key];
                       const reqExample = spec ? bodyExample(spec, op.requestBody) : null;
@@ -5245,18 +5384,21 @@ function DocsPage() {
                       const okExample = spec ? bodyExample(spec, okResp) : null;
                       const errEntries = Object.entries(op.responses).filter(([c]) => !c.startsWith('2'));
                       return (
-                        <div key={key} className="border-t">
-                          <button type="button" aria-expanded={opOpen} title={`${op.method} ${op.path} ${op.summary}`}
-                            onClick={() => setOpenOps((s) => ({ ...s, [key]: !opOpen }))}
-                            className="hover:bg-muted/50 flex min-h-12 w-full cursor-pointer flex-nowrap items-center gap-2 px-3 py-2 text-left whitespace-nowrap transition-colors sm:gap-2.5 sm:px-4">
+                        <Collapsible key={key} open={opOpen}
+                          onOpenChange={(o) => setOpenOps((s) => ({ ...s, [key]: o }))}>
+                          <Separator />
+                          <CollapsibleTrigger render={(
+                            <Button type="button" variant="ghost" title={`${op.method} ${op.path} ${op.summary}`}
+                              className="hover:bg-muted/50 flex h-auto min-h-12 w-full flex-nowrap items-center justify-start gap-2 rounded-none px-3 py-2 text-left whitespace-nowrap sm:gap-2.5 sm:px-4" />
+                          )}>
                             <Badge variant={op.method === 'GET' ? 'secondary' : op.method === 'DELETE' ? 'destructive' : 'default'}
                               className="w-16 shrink-0 justify-center font-mono">{op.method}</Badge>
                             <span title={op.path} className="min-w-0 flex-1 truncate font-mono text-sm whitespace-nowrap">{op.path}</span>
                             <span className="shrink-0 text-sm font-medium whitespace-nowrap">{op.summary}</span>
                             <ChevronRight className={cn('text-muted-foreground size-4 shrink-0 transition-transform',
                               opOpen && 'rotate-90')} />
-                          </button>
-                          {opOpen && (
+                          </CollapsibleTrigger>
+                          <CollapsibleContent>
                             <div className="space-y-4 px-3 pt-3 pb-4 sm:px-4">
                               {op.description && (
                                 <div className="bg-muted/60 flex items-start gap-2 rounded-md border-l-2 border-l-foreground/70 px-3 py-2">
@@ -5320,11 +5462,11 @@ function DocsPage() {
                                 </div>
                               )}
                             </div>
-                          )}
-                        </div>
+                          </CollapsibleContent>
+                        </Collapsible>
                       );
-                    })}
-                  </div>
+                    })}</CollapsibleContent>
+                  </Collapsible>
                 );
               })
             : (
@@ -5454,38 +5596,39 @@ function ChangePasswordDialog({ open, onClose }: { open: boolean; onClose: () =>
         </DialogHeader>
         {done ? (
           <>
-            <p role="status" className="flex items-center gap-2 text-[15px] font-medium">
-              <Check className="size-5" />密码已修改，下次登录请使用新密码。
-            </p>
+            <Alert>
+              <Check className="size-5" />
+              <AlertTitle className="text-[15px]">密码已修改，下次登录请使用新密码。</AlertTitle>
+            </Alert>
             <DialogFooter><Button onClick={onClose}>完成</Button></DialogFooter>
           </>
         ) : (
           <form onSubmit={(e) => { e.preventDefault(); submit(); }} className="space-y-3">
             <div className="space-y-2">
-              <label htmlFor="old-pw" className="text-sm font-medium">旧密码</label>
+              <Label htmlFor="old-pw" className="text-sm font-medium">旧密码</Label>
               <Input id="old-pw" type="password" value={oldPw} autoFocus autoComplete="current-password"
                 onChange={(e) => setOldPw(e.target.value)} required />
             </div>
             <div className="space-y-2">
-              <label htmlFor="new-pw" className="text-sm font-medium">新密码（至少 6 位）</label>
+              <Label htmlFor="new-pw" className="text-sm font-medium">新密码（至少 6 位）</Label>
               <Input id="new-pw" type="password" value={newPw} autoComplete="new-password"
                 onChange={(e) => setNewPw(e.target.value)} required />
             </div>
             <div className="space-y-2">
-              <label htmlFor="confirm-pw" className="text-sm font-medium">确认新密码</label>
+              <Label htmlFor="confirm-pw" className="text-sm font-medium">确认新密码</Label>
               <Input id="confirm-pw" type="password" value={confirmPw} autoComplete="new-password"
                 onChange={(e) => setConfirmPw(e.target.value)} required />
             </div>
-            {err && <p role="alert" className="text-destructive text-sm">{err}</p>}
+            {err && <ErrorText>{err}</ErrorText>}
             <DialogFooter>
               <Button type="button" variant="outline" disabled={busy} onClick={onClose}>取消</Button>
               <Button type="submit" disabled={busy || !oldPw || !newPw || !confirmPw}>
-                {busy && <LoaderCircle className="animate-spin" />}确认修改密码
+                {busy && <Spinner />}确认修改密码
               </Button>
             </DialogFooter>
           </form>
         )}
-        <div className="space-y-3 border-t pt-4">
+        <div className="space-y-3 pt-1"><Separator />
           <p className="flex items-center gap-1.5 text-[15px] font-medium">
             <KeySquare className="size-4.5" />两步验证（TOTP）
             {totpEnabled === true && <Badge variant="secondary">已启用</Badge>}
@@ -5526,9 +5669,10 @@ function ChangePasswordDialog({ open, onClose }: { open: boolean; onClose: () =>
             </div>
           )}
           {totpMsg && (
-            <p role="status" className="flex items-center gap-1.5 text-sm font-medium">
-              <Check className="size-4" />{totpMsg}
-            </p>
+            <Alert>
+              <Check />
+              <AlertDescription>{totpMsg}</AlertDescription>
+            </Alert>
           )}
         </div>
       </DialogContent>
@@ -5640,13 +5784,14 @@ function SettingsPage() {
   };
 
   const groupNote = (group: string) => groupMsg[group]
-    ? (
-      <p role="status" className={cn('flex items-center gap-1.5 text-sm',
-        groupMsg[group].includes('失败') && 'text-destructive')}>
-        {!groupMsg[group].includes('失败') && <Check className="size-4" />}
-        {groupMsg[group]}
-      </p>
-    )
+    ? (groupMsg[group].includes('失败')
+      ? <ErrorText>{groupMsg[group]}</ErrorText>
+      : (
+        <Alert>
+          <Check />
+          <AlertDescription>{groupMsg[group]}</AlertDescription>
+        </Alert>
+      ))
     : null;
 
   const value = prefix.trim().replace(/\/+$/, '');
@@ -5678,15 +5823,15 @@ function SettingsPage() {
       <Card className="gap-0 py-0">
         <div className="space-y-4 px-4 py-4 sm:px-5">
           <div className="space-y-2">
-            <label htmlFor="storage-prefix" className="text-sm font-medium">存储前缀路径</label>
+            <Label htmlFor="storage-prefix" className="text-sm font-medium">存储前缀路径</Label>
             <Input id="storage-prefix" value={prefix} disabled={loading || busy}
               autoComplete="off" spellCheck={false} placeholder="如：/data/obj"
               onChange={(e) => { setPrefix(e.target.value); setMsg(''); }}
               aria-invalid={!!prefix && !valid} />
             {!!prefix && !valid && (
-              <p role="alert" className="text-destructive text-sm">
+              <ErrorText>
                 必须是绝对路径（如 /data/obj），每段可用字母、数字、点、连字符、下划线，不能包含 .. 或空段。
-              </p>
+              </ErrorText>
             )}
             <p className="text-muted-foreground text-sm leading-relaxed">
               对象文件存放在服务端绝对路径数据目录下：
@@ -5695,7 +5840,7 @@ function SettingsPage() {
             </p>
           </div>
           <div className="space-y-2">
-            <label htmlFor="v-domain" className="text-sm font-medium">virtual-host 域名</label>
+            <Label htmlFor="v-domain" className="text-sm font-medium">virtual-host 域名</Label>
             <Input id="v-domain" value={vDomain} disabled={loading || busy}
               autoComplete="off" spellCheck={false} placeholder="如：s3.example.com，空 = 禁用"
               onChange={(e) => { setVDomain(e.target.value); setMsg(''); }} />
@@ -5705,22 +5850,22 @@ function SettingsPage() {
             </p>
           </div>
           <div className="space-y-2">
-            <label htmlFor="part-size" className="text-sm font-medium">分片大小（MB）</label>
+            <Label htmlFor="part-size" className="text-sm font-medium">分片大小（MB）</Label>
             <Input id="part-size" type="number" min={1} max={1024} step={1} value={partMb}
               disabled={loading || busy} className="max-w-40"
               onChange={(e) => { setPartMb(e.target.value); setMsg(''); }}
               aria-invalid={!!partMb && !partValid} />
             {!!partMb && !partValid && (
-              <p role="alert" className="text-destructive text-sm">须为 1–1024 的整数。</p>
+              <ErrorText>须为 1–1024 的整数。</ErrorText>
             )}
             <p className="text-muted-foreground text-sm leading-relaxed">
               大于该大小的文件自动分片上传，每片 {partValid ? partMbNum : '—'} MB；刷新页面后对新上传生效。
             </p>
           </div>
-          {msg && <p className="flex items-center gap-1.5 text-sm"><Check className="size-4" />{msg}</p>}
+          {msg && <Alert><Check /><AlertDescription>{msg}</AlertDescription></Alert>}
           <div className="flex gap-2">
             <Button onClick={save} disabled={loading || busy || !valid || !partValid || !dirty}>
-              {busy && <LoaderCircle className="animate-spin" />}保存
+              {busy && <Spinner />}保存
             </Button>
             <Button variant="outline"
               onClick={() => { setPrefix(saved); setPartMb(savedPartMb); setVDomain(savedVDomain); setMsg(''); }}
@@ -5742,7 +5887,7 @@ function SettingsPage() {
         <CardContent className="space-y-3">
           <div className="grid gap-3 sm:grid-cols-3">
             <div className="space-y-2">
-              <label htmlFor="backup-interval" className="text-sm font-medium">备份间隔（小时）</label>
+              <Label htmlFor="backup-interval" className="text-sm font-medium">备份间隔（小时）</Label>
               <Input id="backup-interval" type="number" min={0} step={1} value={backupInterval}
                 disabled={loading} onChange={(e) => setBackupInterval(e.target.value)} />
               <p className="text-muted-foreground text-sm">0 = 关闭自动备份</p>
@@ -5754,7 +5899,7 @@ function SettingsPage() {
                 ...buckets.map((b) => ({ value: b.name, label: b.name })),
               ]} />
             <div className="space-y-2">
-              <label htmlFor="backup-keep" className="text-sm font-medium">保留份数</label>
+              <Label htmlFor="backup-keep" className="text-sm font-medium">保留份数</Label>
               <Input id="backup-keep" type="number" min={1} step={1} value={backupKeep}
                 disabled={loading} onChange={(e) => setBackupKeep(e.target.value)} />
               <p className="text-muted-foreground text-sm">超出后删除最旧的备份</p>
@@ -5779,7 +5924,7 @@ function SettingsPage() {
                 }, interval > 0 ? `已保存：每 ${interval} 小时备份到「${backupTarget}」，保留 ${keep} 份`
                   : '已保存：自动备份已关闭');
               }}>
-              {groupBusy === 'backup' && <LoaderCircle className="animate-spin" />}保存备份设置
+              {groupBusy === 'backup' && <Spinner />}保存备份设置
             </Button>
             <Button variant="outline" disabled={groupBusy === 'backup-run'}
               onClick={async () => {
@@ -5799,7 +5944,7 @@ function SettingsPage() {
                 } finally { setGroupBusy(''); }
               }}>
               {groupBusy === 'backup-run'
-                ? <LoaderCircle className="animate-spin" /> : <Play />}
+                ? <Spinner /> : <Play />}
               立即备份
             </Button>
           </div>
@@ -5818,7 +5963,7 @@ function SettingsPage() {
         </CardHeader>
         <CardContent className="space-y-3">
           <div className="space-y-2">
-            <label htmlFor="alert-webhook" className="text-sm font-medium">告警 Webhook URL</label>
+            <Label htmlFor="alert-webhook" className="text-sm font-medium">告警 Webhook URL</Label>
             <Input id="alert-webhook" value={alertWebhook} disabled={loading}
               autoComplete="off" spellCheck={false}
               placeholder="https://example.com/alert（空 = 不发送）"
@@ -5826,13 +5971,13 @@ function SettingsPage() {
           </div>
           <div className="grid gap-3 sm:grid-cols-2">
             <div className="space-y-2">
-              <label htmlFor="alert-disk" className="text-sm font-medium">磁盘用量阈值（%）</label>
+              <Label htmlFor="alert-disk" className="text-sm font-medium">磁盘用量阈值（%）</Label>
               <Input id="alert-disk" type="number" min={1} max={100} step={1} value={alertDisk}
                 disabled={loading} onChange={(e) => setAlertDisk(e.target.value)} />
               <p className="text-muted-foreground text-sm">数据盘使用率超过该值告警</p>
             </div>
             <div className="space-y-2">
-              <label htmlFor="alert-quota" className="text-sm font-medium">配额用量阈值（%）</label>
+              <Label htmlFor="alert-quota" className="text-sm font-medium">配额用量阈值（%）</Label>
               <Input id="alert-quota" type="number" min={1} max={100} step={1} value={alertQuota}
                 disabled={loading} onChange={(e) => setAlertQuota(e.target.value)} />
               <p className="text-muted-foreground text-sm">任一桶用量达到其配额的该比例告警</p>
@@ -5840,9 +5985,9 @@ function SettingsPage() {
           </div>
           {groupNote('alerts')}
           {alertResult && (
-            <pre className="bg-muted/60 max-h-64 overflow-auto rounded-md border px-3.5 py-3 font-mono text-sm leading-relaxed whitespace-pre-wrap break-all">
+            <ScrollArea className="bg-muted/60 max-h-64 rounded-md border"><pre className="px-3.5 py-3 font-mono text-sm leading-relaxed whitespace-pre-wrap break-all">
               {alertResult}
-            </pre>
+            </pre></ScrollArea>
           )}
           <div className="flex flex-wrap gap-2">
             <Button disabled={loading || groupBusy === 'alerts'} onClick={() => {
@@ -5858,7 +6003,7 @@ function SettingsPage() {
                 alert_quota_pct: quota,
               }, '告警设置已保存');
             }}>
-              {groupBusy === 'alerts' && <LoaderCircle className="animate-spin" />}保存告警设置
+              {groupBusy === 'alerts' && <Spinner />}保存告警设置
             </Button>
             <Button variant="outline" disabled={groupBusy === 'alerts-check'} onClick={async () => {
               setGroupBusy('alerts-check'); setAlertResult('');
@@ -5885,7 +6030,7 @@ function SettingsPage() {
               } finally { setGroupBusy(''); }
             }}>
               {groupBusy === 'alerts-check'
-                ? <LoaderCircle className="animate-spin" /> : <Play />}
+                ? <Spinner /> : <Play />}
               立即检查
             </Button>
           </div>
@@ -5904,13 +6049,13 @@ function SettingsPage() {
         <CardContent className="space-y-3">
           <div className="grid gap-3 sm:grid-cols-2">
             <div className="space-y-2">
-              <label htmlFor="rate-up" className="text-sm font-medium">上传限速（MB/s）</label>
+              <Label htmlFor="rate-up" className="text-sm font-medium">上传限速（MB/s）</Label>
               <Input id="rate-up" type="number" min={0} step="any" value={rateUp}
                 disabled={loading} onChange={(e) => setRateUp(e.target.value)} />
               <p className="text-muted-foreground text-sm">0 = 不限</p>
             </div>
             <div className="space-y-2">
-              <label htmlFor="rate-down" className="text-sm font-medium">下载限速（MB/s）</label>
+              <Label htmlFor="rate-down" className="text-sm font-medium">下载限速（MB/s）</Label>
               <Input id="rate-down" type="number" min={0} step="any" value={rateDown}
                 disabled={loading} onChange={(e) => setRateDown(e.target.value)} />
               <p className="text-muted-foreground text-sm">0 = 不限</p>
@@ -5928,7 +6073,7 @@ function SettingsPage() {
               download_rate_mbps: down,
             }, `限速已保存：上传 ${up > 0 ? `${up} MB/s` : '不限'}，下载 ${down > 0 ? `${down} MB/s` : '不限'}`);
           }}>
-            {groupBusy === 'rate' && <LoaderCircle className="animate-spin" />}保存限速
+            {groupBusy === 'rate' && <Spinner />}保存限速
           </Button>
         </CardContent>
       </Card>
@@ -5950,7 +6095,7 @@ function SettingsPage() {
         </CardHeader>
         <CardContent className="space-y-3">
           <div className="space-y-2">
-            <label htmlFor="oidc-issuer" className="text-sm font-medium">Issuer</label>
+            <Label htmlFor="oidc-issuer" className="text-sm font-medium">Issuer</Label>
             <Input id="oidc-issuer" value={oidcIssuer} disabled={loading}
               autoComplete="off" spellCheck={false}
               placeholder="https://idp.example.com/realms/main"
@@ -5958,13 +6103,13 @@ function SettingsPage() {
           </div>
           <div className="grid gap-3 sm:grid-cols-2">
             <div className="space-y-2">
-              <label htmlFor="oidc-client-id" className="text-sm font-medium">Client ID</label>
+              <Label htmlFor="oidc-client-id" className="text-sm font-medium">Client ID</Label>
               <Input id="oidc-client-id" value={oidcClientId} disabled={loading}
                 autoComplete="off" spellCheck={false}
                 onChange={(e) => setOidcClientId(e.target.value)} />
             </div>
             <div className="space-y-2">
-              <label htmlFor="oidc-secret" className="text-sm font-medium">Client Secret</label>
+              <Label htmlFor="oidc-secret" className="text-sm font-medium">Client Secret</Label>
               <Input id="oidc-secret" type="password" value={oidcSecret} disabled={loading}
                 autoComplete="new-password"
                 placeholder={oidcHasSecret ? '已设置（留空不修改）' : '尚未设置'}
@@ -5975,15 +6120,15 @@ function SettingsPage() {
             </div>
           </div>
           {oidcHasSecret && (
-            <label className="flex min-h-11 cursor-pointer items-center gap-2.5 text-[15px]">
-              <input type="checkbox" checked={oidcClearSecret}
-                className="accent-primary size-5 shrink-0"
-                onChange={(e) => { setOidcClearSecret(e.target.checked); if (e.target.checked) setOidcSecret(''); }} />
+            <Label htmlFor="oidc-clear-secret" className="flex min-h-11 cursor-pointer items-center gap-2.5 text-[15px]">
+              <Checkbox id="oidc-clear-secret" checked={oidcClearSecret} aria-label="保存时清除已保存的 Client Secret"
+                className="size-5 shrink-0"
+                onCheckedChange={(c) => { setOidcClearSecret(!!c); if (c) setOidcSecret(''); }} />
               保存时清除已保存的 Client Secret
-            </label>
+            </Label>
           )}
           <div className="space-y-2">
-            <label htmlFor="oidc-redirect" className="text-sm font-medium">Redirect URI</label>
+            <Label htmlFor="oidc-redirect" className="text-sm font-medium">Redirect URI</Label>
             <Input id="oidc-redirect" value={oidcRedirect} disabled={loading}
               autoComplete="off" spellCheck={false}
               placeholder={`${window.location.origin}/api/auth/oidc/callback`}
@@ -6003,7 +6148,7 @@ function SettingsPage() {
                 ? 'OIDC 设置已保存，登录页将显示「使用 SSO 登录」'
                 : 'OIDC 设置已保存（Issuer/Client ID 为空，SSO 未启用）');
           }}>
-            {groupBusy === 'oidc' && <LoaderCircle className="animate-spin" />}保存 OIDC 设置
+            {groupBusy === 'oidc' && <Spinner />}保存 OIDC 设置
           </Button>
         </CardContent>
       </Card>
@@ -6098,37 +6243,43 @@ function Shell({ user, route, dark, onToggleTheme, onLogout }: {
   const avatarText = user.username.trim().slice(0, 1).toUpperCase() || 'A';
 
   return (
-    <div className="bg-background flex min-h-dvh w-full">
-      <Sidebar aria-label="控制台导航"
-        className={cn(
-          'sticky top-0 z-30 hidden h-dvh w-60 transition-[width] duration-200 lg:flex',
-          collapsed ? 'lg:w-[76px]' : 'lg:w-60',
-        )}>
-        <SidebarHeader className={cn('justify-between', collapsed && 'lg:justify-center lg:px-2')}>
-          <button type="button" onClick={() => go('#/dashboard')} title="ObjectStore 仪表盘"
-            className="focus-visible:ring-ring/50 flex min-h-11 min-w-0 cursor-pointer items-center gap-2.5 rounded-md px-1 text-left outline-none focus-visible:ring-[3px]">
-            <span className="bg-sidebar-primary text-sidebar-primary-foreground flex size-8 shrink-0 items-center justify-center rounded-md">
-              <Database className="size-4.5" />
-            </span>
-            <span className={cn('min-w-0', collapsed && 'lg:hidden')}>
-              <span className="block truncate text-base leading-tight font-semibold tracking-tight">ObjectStore</span>
-              <span className="text-muted-foreground block truncate text-sm leading-tight">对象存储控制台</span>
-            </span>
-          </button>
+    <TooltipProvider>
+    <SidebarProvider open={!collapsed} onOpenChange={(o) => setCollapsed(!o)}
+      className="bg-background min-h-dvh"
+      style={{ '--sidebar-width': '15rem', '--sidebar-width-icon': '4.75rem' } as React.CSSProperties}>
+      <Sidebar collapsible="icon" aria-label="控制台导航">
+        <SidebarHeader className="min-h-16 justify-center border-b px-3">
+          <Tooltip>
+            <TooltipTrigger render={(
+              <Button type="button" variant="ghost" onClick={() => go('#/dashboard')}
+                aria-label="ObjectStore 仪表盘"
+                className="flex h-auto min-h-11 w-full min-w-0 items-center justify-start gap-2.5 px-1 text-left whitespace-normal group-data-[collapsible=icon]:justify-center" />
+            )}>
+              <span className="bg-sidebar-primary text-sidebar-primary-foreground flex size-8 shrink-0 items-center justify-center rounded-md">
+                <Database className="size-4.5" />
+              </span>
+              <span className="min-w-0 group-data-[collapsible=icon]:hidden">
+                <span className="block truncate text-base leading-tight font-semibold tracking-tight">ObjectStore</span>
+                <span className="text-muted-foreground block truncate text-sm leading-tight">对象存储控制台</span>
+              </span>
+            </TooltipTrigger>
+            <TooltipContent>ObjectStore 仪表盘</TooltipContent>
+          </Tooltip>
         </SidebarHeader>
 
         <SidebarContent>
           <nav aria-label="后台功能">
             {groups.map((group) => (
               <SidebarGroup key={group} className="mb-5 last:mb-0">
-                <SidebarGroupLabel className={cn(collapsed && 'lg:sr-only')}>{group}</SidebarGroupLabel>
+                <SidebarGroupLabel>{group}</SidebarGroupLabel>
                 <SidebarMenu>
                   {nav.filter((n) => n.group === group).map((n) => (
                     <SidebarMenuItem key={n.hash}>
-                      <SidebarMenuButton collapsed={collapsed} isActive={n.name.includes(route.name)}
-                        title={n.label} onClick={() => go(n.hash)}>
+                      <SidebarMenuButton isActive={n.name.includes(route.name)}
+                        tooltip={n.label} onClick={() => go(n.hash)}
+                        className="min-h-11 text-[15px] [&_svg]:size-5">
                         {n.icon}
-                        <span className={cn('min-w-0 truncate', collapsed && 'lg:hidden')}>{n.label}</span>
+                        <span className="min-w-0 truncate">{n.label}</span>
                       </SidebarMenuButton>
                     </SidebarMenuItem>
                   ))}
@@ -6138,46 +6289,70 @@ function Shell({ user, route, dark, onToggleTheme, onLogout }: {
           </nav>
         </SidebarContent>
 
-        <SidebarFooter>
-          <div className={cn('flex items-center gap-3 rounded-md px-2 py-1.5', collapsed && 'lg:flex-col lg:px-0')}>
-            <span className="bg-primary text-primary-foreground flex size-10 shrink-0 items-center justify-center rounded-full text-base font-semibold">
-              {avatarText}
-            </span>
-            <div className={cn('min-w-0 flex-1', collapsed && 'lg:hidden')}>
+        <SidebarFooter className="border-t">
+          <div className="flex items-center gap-3 rounded-md px-2 py-1.5 group-data-[collapsible=icon]:flex-col group-data-[collapsible=icon]:px-0">
+            <Avatar className="size-10 shrink-0">
+              <AvatarFallback className="bg-primary text-primary-foreground text-base font-semibold">
+                {avatarText}
+              </AvatarFallback>
+            </Avatar>
+            <div className="min-w-0 flex-1 group-data-[collapsible=icon]:hidden">
               <p className="truncate text-[15px] leading-tight font-semibold">{user.username}</p>
               <p className="text-muted-foreground truncate text-sm leading-tight">{roleLabel}</p>
             </div>
-            <Button variant="ghost" size="icon" className="shrink-0" title="退出登录"
-              aria-label="退出登录" onClick={onLogout}><LogOut /></Button>
+            <Tooltip><TooltipTrigger render={<Button variant="ghost" size="icon" className="shrink-0"
+              aria-label="退出登录" onClick={onLogout}><LogOut /></Button>} /><TooltipContent>退出登录</TooltipContent></Tooltip>
           </div>
         </SidebarFooter>
       </Sidebar>
 
       <SidebarInset>
         <header className="bg-sidebar border-sidebar-border sticky top-0 z-20 flex min-h-16 items-center gap-2 border-b px-3 sm:gap-3 sm:px-5 lg:px-7">
-          <Button variant="ghost" size="icon" className="hidden shrink-0 lg:inline-flex"
-            aria-label={collapsed ? '展开左侧栏' : '折叠左侧栏'}
-            title={collapsed ? '展开左侧栏' : '折叠左侧栏'}
-            onClick={() => setCollapsed((v) => !v)}>
-            {collapsed ? <PanelLeftOpen /> : <PanelLeftClose />}
-          </Button>
+          <Tooltip>
+            <TooltipTrigger render={(
+              <Button variant="ghost" size="icon" className="hidden shrink-0 lg:inline-flex"
+                aria-label={collapsed ? '展开左侧栏' : '折叠左侧栏'}
+                onClick={() => setCollapsed((v) => !v)} />
+            )}>
+              {collapsed ? <PanelLeftOpen /> : <PanelLeftClose />}
+            </TooltipTrigger>
+            <TooltipContent>{collapsed ? '展开左侧栏' : '折叠左侧栏'}</TooltipContent>
+          </Tooltip>
           <div className="min-w-0 flex-1">
-            <div className="text-muted-foreground hidden items-center gap-1 text-sm sm:flex">
-              <Boxes className="size-4" /><span>控制台</span>
-              {(route.name === 'bucket' || route.name === 'bucket-settings') && <><ChevronRight className="size-4" /><span>存储桶</span></>}
-              {route.name === 'bucket-settings' && <><ChevronRight className="size-4" /><span>桶设置</span></>}
-            </div>
+            <Breadcrumb aria-label="当前位置" className="hidden sm:block">
+              <BreadcrumbList className="gap-1 text-sm">
+                <BreadcrumbItem>
+                  <Boxes className="size-4" />
+                  <BreadcrumbPage className="text-muted-foreground">控制台</BreadcrumbPage>
+                </BreadcrumbItem>
+                {(route.name === 'bucket' || route.name === 'bucket-settings') && (
+                  <>
+                    <BreadcrumbSeparator />
+                    <BreadcrumbItem><BreadcrumbPage className="text-muted-foreground">存储桶</BreadcrumbPage></BreadcrumbItem>
+                  </>
+                )}
+                {route.name === 'bucket-settings' && (
+                  <>
+                    <BreadcrumbSeparator />
+                    <BreadcrumbItem><BreadcrumbPage className="text-muted-foreground">桶设置</BreadcrumbPage></BreadcrumbItem>
+                  </>
+                )}
+              </BreadcrumbList>
+            </Breadcrumb>
             <h1 className="truncate text-lg leading-tight font-semibold tracking-tight sm:text-xl">{title}</h1>
           </div>
-          <Button variant="ghost" size="icon" className="shrink-0" onClick={onToggleTheme}
-            aria-label="切换深浅色" title="切换深浅色">
+          <Tooltip><TooltipTrigger render={<Button variant="ghost" size="icon" className="shrink-0" onClick={onToggleTheme}
+            aria-label="切换深浅色">
             {dark ? <Sun /> : <Moon />}
-          </Button>
+          </Button>} /><TooltipContent>切换深浅色</TooltipContent></Tooltip>
           <DropdownMenu>
-            <DropdownMenuTrigger className="max-w-[11rem] shrink-0 px-1.5 sm:px-2" aria-label="用户菜单">
-              <span className="bg-primary text-primary-foreground flex size-9 shrink-0 items-center justify-center rounded-full text-sm font-semibold">
-                {avatarText}
-              </span>
+            <DropdownMenuTrigger aria-label="用户菜单"
+              render={<Button variant="ghost" className="h-auto min-h-11 max-w-[11rem] shrink-0 px-1.5 sm:px-2" />}>
+              <Avatar className="size-9 shrink-0">
+                <AvatarFallback className="bg-primary text-primary-foreground text-sm font-semibold">
+                  {avatarText}
+                </AvatarFallback>
+              </Avatar>
               <span className="hidden min-w-0 text-left md:block">
                 <span className="block max-w-28 truncate leading-tight font-semibold">{user.username}</span>
                 <span className="text-muted-foreground block max-w-28 truncate text-sm leading-tight">{roleLabel}</span>
@@ -6245,23 +6420,23 @@ function Shell({ user, route, dark, onToggleTheme, onLogout }: {
             const active = n.name.includes(route.name);
             return (
               <li key={n.hash} className="flex-1">
-                <button type="button" aria-current={active ? 'page' : undefined}
+                <Button type="button" variant="ghost" aria-current={active ? 'page' : undefined}
                   onClick={() => go(n.hash)}
-                  className={cn('flex min-h-14 w-full cursor-pointer flex-col items-center justify-center gap-0.5 px-1 py-1.5 text-xs font-medium transition-colors outline-none [&_svg]:size-5',
+                  className={cn('flex h-auto min-h-14 w-full flex-col items-center justify-center gap-0.5 rounded-none px-1 py-1.5 text-xs font-medium whitespace-normal [&_svg]:size-5',
                     active ? 'text-foreground' : 'text-muted-foreground')}>
                   {n.icon}
                   <span className="max-w-full truncate">{n.label}</span>
                   <span className={cn('h-1 w-1 rounded-full', active ? 'bg-foreground' : 'bg-transparent')} />
-                </button>
+                </Button>
               </li>
             );
           })}
           <li className="flex-1">
-            <button type="button" aria-haspopup="dialog"
+            <Button type="button" variant="ghost" aria-haspopup="dialog"
               aria-current={!['dashboard', 'buckets', 'bucket', 'bucket-settings', 'search', 'access-keys']
                 .includes(route.name) ? 'page' : undefined}
               onClick={() => setMoreOpen(true)}
-              className={cn('flex min-h-14 w-full cursor-pointer flex-col items-center justify-center gap-0.5 px-1 py-1.5 text-xs font-medium transition-colors outline-none [&_svg]:size-5',
+              className={cn('flex h-auto min-h-14 w-full flex-col items-center justify-center gap-0.5 rounded-none px-1 py-1.5 text-xs font-medium whitespace-normal [&_svg]:size-5',
                 !['dashboard', 'buckets', 'bucket', 'bucket-settings', 'search', 'access-keys']
                   .includes(route.name) ? 'text-foreground' : 'text-muted-foreground')}>
               <Menu />
@@ -6269,7 +6444,7 @@ function Shell({ user, route, dark, onToggleTheme, onLogout }: {
               <span className={cn('h-1 w-1 rounded-full',
                 !['dashboard', 'buckets', 'bucket', 'bucket-settings', 'search', 'access-keys']
                   .includes(route.name) ? 'bg-foreground' : 'bg-transparent')} />
-            </button>
+            </Button>
           </li>
         </ul>
       </nav>
@@ -6289,15 +6464,15 @@ function Shell({ user, route, dark, onToggleTheme, onLogout }: {
                 {nav.filter((n) => n.group === group).map((n) => {
                   const active = n.name.includes(route.name);
                   return (
-                    <button key={n.hash} type="button"
+                    <Button key={n.hash} type="button" variant="ghost"
                       aria-current={active ? 'page' : undefined}
                       onClick={() => { setMoreOpen(false); go(n.hash); }}
-                      className={cn('flex min-h-12 w-full cursor-pointer items-center gap-3 rounded-md px-2.5 text-left text-[15px] font-medium transition-colors [&_svg]:size-5',
+                      className={cn('flex h-auto min-h-12 w-full items-center justify-start gap-3 px-2.5 text-left text-[15px] font-medium whitespace-normal [&_svg]:size-5',
                         active ? 'bg-accent text-accent-foreground' : 'hover:bg-muted/60')}>
                       {n.icon}
                       <span className="min-w-0 flex-1 truncate">{n.label}</span>
                       {active && <Check className="size-4 shrink-0" />}
-                    </button>
+                    </Button>
                   );
                 })}
               </div>
@@ -6315,7 +6490,9 @@ function Shell({ user, route, dark, onToggleTheme, onLogout }: {
       </Sheet>
 
       <ChangePasswordDialog open={pwOpen} onClose={() => setPwOpen(false)} />
-    </div>
+      <Toaster theme={dark ? 'dark' : 'light'} position="top-center" />
+    </SidebarProvider>
+    </TooltipProvider>
   );
 }
 
@@ -6383,13 +6560,18 @@ export default function App() {
   if (!ready) {
     return (
       <div className="flex min-h-dvh items-center justify-center">
-        <LoaderCircle className="text-muted-foreground size-6 animate-spin" aria-label="加载中" />
+        <Spinner className="text-muted-foreground size-6" aria-label="加载中" />
       </div>
     );
   }
   if (!user) {
-    return <LoginPage dark={dark} onToggleTheme={toggle} oidcError={oidcError}
-      onLogin={(u) => { setUser(u); go('#/dashboard'); }} />;
+    return (
+      <TooltipProvider>
+        <LoginPage dark={dark} onToggleTheme={toggle} oidcError={oidcError}
+          onLogin={(u) => { setUser(u); go('#/dashboard'); }} />
+        <Toaster theme={dark ? 'dark' : 'light'} position="top-center" />
+      </TooltipProvider>
+    );
   }
   return <Shell user={user} route={route.name === 'login' ? { name: 'dashboard' } : route}
     dark={dark} onToggleTheme={toggle} onLogout={logout} />;

@@ -2,7 +2,7 @@ import * as React from 'react';
 import {
   Activity, ArchiveRestore, BellRing, Camera, Check, CircleArrowUp, CloudUpload,
   Copy, Crop, DatabaseBackup, Download, FileImage, HeartPulse, Keyboard,
-  ListChecks, LoaderCircle, Play, RefreshCw, RotateCcw, Scaling, ShieldCheck,
+  ListChecks, Play, RefreshCw, RotateCcw, Scaling, ShieldCheck,
   Terminal, Timer, TriangleAlert, X,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
@@ -15,6 +15,14 @@ import { Switch } from '@/components/ui/switch';
 import {
   Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle,
 } from '@/components/ui/dialog';
+import { Alert, AlertDescription } from '@/components/ui/alert';
+import { Field, FieldDescription, FieldLabel } from '@/components/ui/field';
+import { Kbd } from '@/components/ui/kbd';
+import { Label } from '@/components/ui/label';
+import { ScrollArea } from '@/components/ui/scroll-area';
+import { Separator } from '@/components/ui/separator';
+import { Spinner } from '@/components/ui/spinner';
+import { Textarea } from '@/components/ui/textarea';
 import {
   api, bucketPath, postForm, previewBlob, thumbnailBlob,
   type BatchJob, type Bucket, type ExifResult, type HealthDetail,
@@ -62,15 +70,25 @@ function MiniCopy({ text, label }: { text: string; label?: string }) {
   );
 }
 
-function Field({ id, label, hint, children }: {
+function FormField({ id, label, hint, children }: {
   id: string; label: string; hint?: string; children: React.ReactNode;
 }) {
   return (
-    <div className="space-y-2">
-      <label htmlFor={id} className="text-sm font-medium">{label}</label>
+    <Field>
+      <FieldLabel htmlFor={id}>{label}</FieldLabel>
       {children}
-      {hint && <p className="text-muted-foreground text-sm leading-relaxed">{hint}</p>}
-    </div>
+      {hint && <FieldDescription>{hint}</FieldDescription>}
+    </Field>
+  );
+}
+
+/** Inline error text as a destructive Alert. */
+function ErrorText({ children }: { children: React.ReactNode }) {
+  return (
+    <Alert variant="destructive">
+      <TriangleAlert />
+      <AlertDescription>{children}</AlertDescription>
+    </Alert>
   );
 }
 
@@ -79,14 +97,14 @@ function Pick<T extends string>({ id, label, value, onChange, options, hint }: {
   options: { value: T; label: string }[]; hint?: string;
 }) {
   return (
-    <Field id={id} label={label} hint={hint}>
+    <FormField id={id} label={label} hint={hint}>
       <Select items={options} value={value} onValueChange={(v) => v && onChange(v as T)}>
         <SelectTrigger id={id}><SelectValue /></SelectTrigger>
         <SelectContent>
           {options.map((o) => <SelectItem key={o.value} value={o.value}>{o.label}</SelectItem>)}
         </SelectContent>
       </Select>
-    </Field>
+    </FormField>
   );
 }
 
@@ -162,11 +180,11 @@ export function InlinePreview({ bucket, objectKey }: { bucket: string; objectKey
   if (loading) {
     return (
       <p className="text-muted-foreground flex items-center gap-2 text-sm">
-        <LoaderCircle className="size-4 animate-spin" />加载预览…
+        <Spinner className="size-4" />加载预览…
       </p>
     );
   }
-  if (err) return <p role="alert" className="text-destructive text-sm leading-relaxed">{err}</p>;
+  if (err) return <ErrorText>{err}</ErrorText>;
   if (kind === 'image' && url) {
     return <img src={url} alt={objectKey} className="max-h-[55dvh] w-full rounded-md border object-contain" />;
   }
@@ -181,7 +199,7 @@ export function InlinePreview({ bucket, objectKey }: { bucket: string; objectKey
   }
   if (kind === 'text') {
     return (
-      <pre className="bg-muted/60 max-h-[55dvh] overflow-auto rounded-md border px-3.5 py-3 font-mono text-sm leading-relaxed whitespace-pre-wrap break-all">{text}</pre>
+      <ScrollArea className="bg-muted/60 max-h-[55dvh] rounded-md border"><pre className="px-3.5 py-3 font-mono text-sm leading-relaxed whitespace-pre-wrap break-all">{text}</pre></ScrollArea>
     );
   }
   return <p className="text-muted-foreground text-[15px] leading-relaxed">该类型不支持在线预览，请下载后查看。</p>;
@@ -207,7 +225,7 @@ export function ReplicationStatusLine({ bucket, objectKey }: { bucket: string; o
       {err && <span className="text-muted-foreground text-sm">暂不可用（{err}）</span>}
       {!err && !st && (
         <span className="text-muted-foreground flex items-center gap-1.5 text-sm">
-          <LoaderCircle className="size-4 animate-spin" />查询中…
+          <Spinner className="size-4" />查询中…
         </span>
       )}
       {st && (st.replicated
@@ -310,7 +328,7 @@ export function ImageTools({ bucket, objectKey, onDone }: {
         {exifErr && <p className="text-muted-foreground text-sm leading-relaxed">EXIF 读取失败：{exifErr}</p>}
         {!exif && !exifErr && (
           <p className="text-muted-foreground flex items-center gap-2 text-sm">
-            <LoaderCircle className="size-4 animate-spin" />读取 EXIF…
+            <Spinner className="size-4" />读取 EXIF…
           </p>
         )}
         {exif && (
@@ -329,7 +347,7 @@ export function ImageTools({ bucket, objectKey, onDone }: {
             </dl>
             {exifEntries.length > 0
               ? (
-                <dl className="space-y-2 border-t pt-2.5 text-[15px]">
+                <><Separator /><dl className="space-y-2 pt-1 text-[15px]">
                   {exifEntries.map(([k, v]) => (
                     <div key={k} className="flex gap-3">
                       <dt className="text-muted-foreground w-24 shrink-0 break-all">{k}</dt>
@@ -338,14 +356,14 @@ export function ImageTools({ bucket, objectKey, onDone }: {
                       </dd>
                     </div>
                   ))}
-                </dl>
+                </dl></>
               )
               : <p className="text-muted-foreground text-sm">该图片没有 EXIF 元数据。</p>}
           </>
         )}
       </section>
 
-      <section className="space-y-3 border-t pt-4" aria-label="图片处理">
+      <Separator /><section className="space-y-3 pt-1" aria-label="图片处理">
         <p className="flex items-center gap-1.5 text-sm font-medium">
           {op === 'crop' ? <Crop className="size-4" /> : <Scaling className="size-4" />}
           裁剪 / 压缩 / 缩放
@@ -358,55 +376,55 @@ export function ImageTools({ bucket, objectKey, onDone }: {
           ]} />
         {op === 'crop' && (
           <div className="grid grid-cols-2 gap-3">
-            <Field id="img-x" label="左上角 X（px）">
+            <FormField id="img-x" label="左上角 X（px）">
               <Input id="img-x" type="number" min={0} value={x} onChange={(e) => setX(e.target.value)} />
-            </Field>
-            <Field id="img-y" label="左上角 Y（px）">
+            </FormField>
+            <FormField id="img-y" label="左上角 Y（px）">
               <Input id="img-y" type="number" min={0} value={y} onChange={(e) => setY(e.target.value)} />
-            </Field>
-            <Field id="img-w" label="裁剪宽度（px）">
+            </FormField>
+            <FormField id="img-w" label="裁剪宽度（px）">
               <Input id="img-w" type="number" min={1} value={width} placeholder="如：800"
                 onChange={(e) => setWidth(e.target.value)} />
-            </Field>
-            <Field id="img-h" label="裁剪高度（px）">
+            </FormField>
+            <FormField id="img-h" label="裁剪高度（px）">
               <Input id="img-h" type="number" min={1} value={height} placeholder="如：600"
                 onChange={(e) => setHeight(e.target.value)} />
-            </Field>
+            </FormField>
           </div>
         )}
         {op === 'resize' && (
           <div className="grid grid-cols-2 gap-3">
-            <Field id="img-rw" label="目标宽度（px）" hint="只填一项时另一项按比例。">
+            <FormField id="img-rw" label="目标宽度（px）" hint="只填一项时另一项按比例。">
               <Input id="img-rw" type="number" min={1} value={width} placeholder="如：1024"
                 onChange={(e) => setWidth(e.target.value)} />
-            </Field>
-            <Field id="img-rh" label="目标高度（px）">
+            </FormField>
+            <FormField id="img-rh" label="目标高度（px）">
               <Input id="img-rh" type="number" min={1} value={height} placeholder="可留空"
                 onChange={(e) => setHeight(e.target.value)} />
-            </Field>
+            </FormField>
           </div>
         )}
         {op === 'compress' && (
-          <Field id="img-q" label="压缩质量（1–100）" hint="数值越小文件越小、画质越低，常用 75–85。">
+          <FormField id="img-q" label="压缩质量（1–100）" hint="数值越小文件越小、画质越低，常用 75–85。">
             <Input id="img-q" type="number" min={1} max={100} value={quality} className="max-w-40"
               onChange={(e) => setQuality(e.target.value)} />
-          </Field>
+          </FormField>
         )}
-        <label className="flex min-h-11 cursor-pointer items-center gap-3 text-[15px] font-medium">
-          <Switch checked={overwrite} onCheckedChange={setOverwrite} aria-label="覆盖原图" />
+        <Label htmlFor="image-overwrite" className="flex min-h-11 cursor-pointer items-center gap-3 text-[15px] font-medium">
+          <Switch id="image-overwrite" checked={overwrite} onCheckedChange={setOverwrite} aria-label="覆盖原图" />
           覆盖原图
           <span className="text-muted-foreground text-sm font-normal">关 = 写入新的输出 key</span>
-        </label>
+        </Label>
         {!overwrite && (
-          <Field id="img-out" label="输出 key">
+          <FormField id="img-out" label="输出 key">
             <Input id="img-out" value={outputKey} autoComplete="off" spellCheck={false}
               onChange={(e) => setOutputKey(e.target.value)} />
-          </Field>
+          </FormField>
         )}
-        {msg && <p role="status" className="flex items-center gap-1.5 text-sm font-medium"><Check className="size-4" />{msg}</p>}
-        {err && <p role="alert" className="text-destructive text-sm leading-relaxed">{err}</p>}
+        {msg && <Alert><Check /><AlertDescription>{msg}</AlertDescription></Alert>}
+        {err && <ErrorText>{err}</ErrorText>}
         <Button disabled={busy} onClick={submit}>
-          {busy && <LoaderCircle className="animate-spin" />}
+          {busy && <Spinner />}
           {op === 'crop' ? '开始裁剪' : op === 'resize' ? '开始缩放' : '开始压缩'}
         </Button>
       </section>
@@ -458,7 +476,7 @@ export function TextEditor({ bucket, objectKey, onSaved }: {
   if (loading) {
     return (
       <p className="text-muted-foreground flex items-center gap-2 text-sm">
-        <LoaderCircle className="size-4 animate-spin" />加载内容…
+        <Spinner className="size-4" />加载内容…
       </p>
     );
   }
@@ -470,19 +488,19 @@ export function TextEditor({ bucket, objectKey, onSaved }: {
         {meta?.etag ? <>，ETag <span className="font-mono break-all">{meta.etag}</span></> : null}。
         大文件请下载后编辑再上传。
       </p>
-      <label htmlFor="obj-editor" className="sr-only">对象内容</label>
-      <textarea id="obj-editor" value={content} spellCheck={false}
+      <Label htmlFor="obj-editor" className="sr-only">对象内容</Label>
+      <Textarea id="obj-editor" value={content} spellCheck={false}
         onChange={(e) => { setContent(e.target.value); setMsg(''); }}
-        className="border-input bg-card focus-visible:border-ring focus-visible:ring-ring/50 min-h-72 w-full rounded-md border px-3 py-2.5 font-mono text-base leading-relaxed outline-none focus-visible:ring-[3px] sm:text-sm" />
+        className="min-h-72 font-mono text-base leading-relaxed sm:text-sm" />
       <p className="text-muted-foreground text-sm tabular-nums">
         当前 {fmtNum(content.length)} 字符 · {fmtSize(bytes)}（{fmtNum(bytes)} B）
         {dirty ? ' · 有未保存修改' : ' · 已保存'}
       </p>
-      {msg && <p role="status" className="flex items-center gap-1.5 text-sm font-medium"><Check className="size-4" />{msg}</p>}
-      {err && <p role="alert" className="text-destructive text-sm leading-relaxed">{err}</p>}
+      {msg && <Alert><Check /><AlertDescription>{msg}</AlertDescription></Alert>}
+      {err && <ErrorText>{err}</ErrorText>}
       <div className="flex flex-wrap gap-2">
         <Button disabled={busy || !dirty} onClick={save}>
-          {busy && <LoaderCircle className="animate-spin" />}保存内容
+          {busy && <Spinner />}保存内容
         </Button>
         <Button variant="outline" disabled={busy} onClick={load}>
           <RefreshCw />重新加载
@@ -492,63 +510,7 @@ export function TextEditor({ bucket, objectKey, onSaved }: {
   );
 }
 
-// ---------- context menu + shortcut help ----------
-
-export interface ContextMenuItem {
-  label: string;
-  icon?: React.ReactNode;
-  danger?: boolean;
-  onClick: () => void;
-}
-
-export function ContextMenu({ x, y, items, onClose }: {
-  x: number; y: number; items: ContextMenuItem[]; onClose: () => void;
-}) {
-  const ref = React.useRef<HTMLDivElement>(null);
-  const [pos, setPos] = React.useState({ left: x, top: y });
-  React.useLayoutEffect(() => {
-    const el = ref.current;
-    if (!el) return;
-    const r = el.getBoundingClientRect();
-    setPos({
-      left: Math.max(8, Math.min(x, window.innerWidth - r.width - 8)),
-      top: Math.max(8, Math.min(y, window.innerHeight - r.height - 8)),
-    });
-  }, [x, y]);
-  React.useEffect(() => {
-    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose(); };
-    const onDown = (e: MouseEvent) => {
-      if (ref.current && !ref.current.contains(e.target as Node)) onClose();
-    };
-    window.addEventListener('keydown', onKey);
-    window.addEventListener('mousedown', onDown);
-    window.addEventListener('resize', onClose);
-    window.addEventListener('scroll', onClose, true);
-    return () => {
-      window.removeEventListener('keydown', onKey);
-      window.removeEventListener('mousedown', onDown);
-      window.removeEventListener('resize', onClose);
-      window.removeEventListener('scroll', onClose, true);
-    };
-  }, [onClose]);
-  return (
-    <div ref={ref} role="menu" aria-label="对象操作菜单"
-      className="bg-popover text-popover-foreground fixed z-[60] min-w-52 rounded-lg border p-1.5 shadow-[var(--shadow-pop)]"
-      style={{ left: pos.left, top: pos.top }}>
-      {items.map((item) => (
-        <button key={item.label} type="button" role="menuitem"
-          onClick={() => { onClose(); item.onClick(); }}
-          className={cn(
-            'flex min-h-11 w-full cursor-pointer items-center gap-2.5 rounded-md px-2.5 text-left text-[15px] font-medium transition-colors [&_svg]:size-4.5 sm:min-h-9',
-            item.danger ? 'text-destructive hover:bg-accent' : 'hover:bg-accent hover:text-accent-foreground',
-          )}>
-          {item.icon}
-          <span className="min-w-0 flex-1 truncate">{item.label}</span>
-        </button>
-      ))}
-    </div>
-  );
-}
+// ---------- shortcut help ----------
 
 export function ShortcutHelpDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
   const rows: [string, string][] = [
@@ -573,7 +535,7 @@ export function ShortcutHelpDialog({ open, onClose }: { open: boolean; onClose: 
           {rows.map(([k, v]) => (
             <div key={k} className="flex items-center gap-3">
               <dt className="w-24 shrink-0">
-                <kbd className="bg-muted rounded-md border px-2 py-1 font-mono text-sm font-medium">{k}</kbd>
+                <Kbd className="px-2 py-1 font-mono text-sm">{k}</Kbd>
               </dt>
               <dd className="min-w-0 flex-1">{v}</dd>
             </div>
@@ -662,7 +624,7 @@ export function RestoreZipDialog({ bucket, open, onClose, onDone }: {
             ]} />
           {mode === 'upload'
             ? (
-              <Field id="restore-file" label="zip 文件">
+              <FormField id="restore-file" label="zip 文件">
                 <div className="flex flex-wrap items-center gap-2">
                   <Button type="button" variant="outline" onClick={() => fileRef.current?.click()}>
                     <CloudUpload />选择 zip
@@ -670,11 +632,11 @@ export function RestoreZipDialog({ bucket, open, onClose, onDone }: {
                   <span className="text-muted-foreground min-w-0 flex-1 truncate text-sm">
                     {file ? `${file.name}（${fmtSize(file.size)}）` : '尚未选择文件'}
                   </span>
-                  <input id="restore-file" ref={fileRef} type="file" accept=".zip,application/zip"
+                  <Input id="restore-file" ref={fileRef} type="file" accept=".zip,application/zip"
                     className="hidden" aria-label="选择要还原的 zip 文件"
                     onChange={(e) => setFile(e.target.files?.[0] ?? null)} />
                 </div>
-              </Field>
+              </FormField>
             )
             : (
               <>
@@ -682,21 +644,21 @@ export function RestoreZipDialog({ bucket, open, onClose, onDone }: {
                   onChange={setSourceBucket}
                   options={(buckets.length ? buckets : [{ name: bucket } as Bucket])
                     .map((b) => ({ value: b.name, label: b.name }))} />
-                <Field id="restore-src-key" label="源 zip 对象 key">
+                <FormField id="restore-src-key" label="源 zip 对象 key">
                   <Input id="restore-src-key" value={sourceKey} autoComplete="off" spellCheck={false}
                     placeholder="如：backup/2026-12-13.zip"
                     onChange={(e) => setSourceKey(e.target.value)} />
-                </Field>
+                </FormField>
               </>
             )}
           <Pick id="restore-conflict" label="同名冲突策略" value={conflict}
             onChange={setConflict} options={CONFLICT_OPTIONS} />
-          {err && <p role="alert" className="text-destructive text-sm leading-relaxed">{err}</p>}
+          {err && <ErrorText>{err}</ErrorText>}
         </div>
         <DialogFooter>
           <Button variant="outline" disabled={busy} onClick={onClose}>取消</Button>
           <Button disabled={busy || (mode === 'upload' ? !file : !sourceKey.trim())} onClick={submit}>
-            {busy && <LoaderCircle className="animate-spin" />}开始还原
+            {busy && <Spinner />}开始还原
           </Button>
         </DialogFooter>
       </DialogContent>
@@ -835,34 +797,34 @@ export function BatchJobsDialog({ bucket, keys, open, onClose, onCreated }: {
                 onChange={setTargetBucket}
                 options={(buckets.length ? buckets : [{ name: bucket } as Bucket])
                   .map((b) => ({ value: b.name, label: b.name }))} />
-              <Field id="batch-target-prefix" label="目标前缀（可空）" hint="对象保留原 key，拼在该前缀之后。">
+              <FormField id="batch-target-prefix" label="目标前缀（可空）" hint="对象保留原 key，拼在该前缀之后。">
                 <Input id="batch-target-prefix" value={targetPrefix} autoComplete="off"
                   spellCheck={false} placeholder="如：archive/"
                   onChange={(e) => setTargetPrefix(e.target.value)} />
-              </Field>
+              </FormField>
             </div>
           )}
           {kind === 'tag' && (
-            <Field id="batch-tags" label="标签（键=值，每行一条）">
-              <textarea id="batch-tags" value={tagsText} spellCheck={false}
+            <FormField id="batch-tags" label="标签（键=值，每行一条）">
+              <Textarea id="batch-tags" value={tagsText} spellCheck={false}
                 placeholder={'project=vaultine\nenv=prod'}
                 onChange={(e) => setTagsText(e.target.value)}
-                className="border-input bg-card focus-visible:border-ring focus-visible:ring-ring/50 min-h-24 w-full rounded-md border px-3 py-2.5 font-mono text-base leading-relaxed outline-none focus-visible:ring-[3px] sm:text-sm" />
-            </Field>
+                className="min-h-24 font-mono text-base leading-relaxed sm:text-sm" />
+            </FormField>
           )}
           {kind === 'restore' && (
-            <Field id="batch-restore-days" label="解冻有效期（天）"
+            <FormField id="batch-restore-days" label="解冻有效期（天）"
               hint="归档对象解冻后在有效期内可正常下载。">
               <Input id="batch-restore-days" type="number" min={1} max={365} value={restoreDays}
                 className="max-w-40" onChange={(e) => setRestoreDays(e.target.value)} />
-            </Field>
+            </FormField>
           )}
-          {err && <p role="alert" className="text-destructive text-sm leading-relaxed">{err}</p>}
+          {err && <ErrorText>{err}</ErrorText>}
           <Button disabled={busy || !keys.length} onClick={submit}>
-            {busy && <LoaderCircle className="animate-spin" />}创建批量任务
+            {busy && <Spinner />}创建批量任务
           </Button>
 
-          <div className="space-y-2 border-t pt-3">
+          <div className="space-y-2 pt-1"><Separator />
             <div className="flex items-center gap-2">
               <p className="flex-1 text-sm font-medium">任务进度</p>
               <Button variant="outline" size="sm" onClick={loadJobs}>
@@ -1047,10 +1009,10 @@ export function AdminExtras() {
     <>
       <AdminCard icon={<HeartPulse />} title="健康检查"
         desc="数据库、缓存、数据盘与服务运行状态，打开本页时自动刷新一次。">
-        {healthErr && <p role="alert" className="text-destructive text-sm">健康检查失败：{healthErr}</p>}
+        {healthErr && <ErrorText>健康检查失败：{healthErr}</ErrorText>}
         {!health && !healthErr && (
           <p className="text-muted-foreground flex items-center gap-2 text-sm">
-            <LoaderCircle className="size-4 animate-spin" />检查中…
+            <Spinner className="size-4" />检查中…
           </p>
         )}
         {health && (
@@ -1082,14 +1044,14 @@ export function AdminExtras() {
       <AdminCard icon={<Timer />} title="回收站与数据巡检"
         desc="回收站保留到期后自动彻底删除；巡检核对数据库记录与磁盘文件（缺失 / 大小 / ETag 不一致与孤儿文件），间隔填 0 = 关闭自动巡检。">
         <div className="grid gap-3 sm:grid-cols-2">
-          <Field id="recycle-days" label="回收站保留天数">
+          <FormField id="recycle-days" label="回收站保留天数">
             <Input id="recycle-days" type="number" min={0} step={1} value={recycleDays}
               onChange={(e) => setRecycleDays(e.target.value)} />
-          </Field>
-          <Field id="integrity-hours" label="巡检间隔（小时）">
+          </FormField>
+          <FormField id="integrity-hours" label="巡检间隔（小时）">
             <Input id="integrity-hours" type="number" min={0} step={1} value={integrityHours}
               onChange={(e) => setIntegrityHours(e.target.value)} />
-          </Field>
+          </FormField>
         </div>
         {groupNote('recycle')}
         <div className="flex flex-wrap gap-2">
@@ -1105,25 +1067,25 @@ export function AdminExtras() {
               integrity_interval_hours: hours,
             }, `已保存：回收站保留 ${days} 天，${hours > 0 ? `每 ${hours} 小时巡检` : '自动巡检已关闭'}`);
           }}>
-            {busy === 'recycle' && <LoaderCircle className="animate-spin" />}保存
+            {busy === 'recycle' && <Spinner />}保存
           </Button>
           <Button variant="outline" disabled={busy === 'recycle-clean'} onClick={() =>
             run('recycle-clean', async () => {
               const r = await api<{ cleaned: number }>('/api/admin/recycle/cleanup', { method: 'POST' });
               return `回收站清理完成，彻底删除 ${fmtNum(r.cleaned ?? 0)} 个过期对象`;
             })}>
-            {busy === 'recycle-clean' ? <LoaderCircle className="animate-spin" /> : <Play />}
+            {busy === 'recycle-clean' ? <Spinner /> : <Play />}
             立即清理回收站
           </Button>
         </div>
         {groupNote('recycle-clean')}
-        <div className="space-y-2.5 border-t pt-3">
-          <label className="flex min-h-11 cursor-pointer items-center gap-3 text-[15px] font-medium">
-            <Switch checked={cleanOrphans} onCheckedChange={setCleanOrphans}
+        <div className="space-y-2.5 pt-1"><Separator />
+          <Label htmlFor="clean-orphans" className="flex min-h-11 cursor-pointer items-center gap-3 text-[15px] font-medium">
+            <Switch id="clean-orphans" checked={cleanOrphans} onCheckedChange={setCleanOrphans}
               aria-label="巡检时清理孤儿文件" />
             巡检时清理孤儿文件
             <span className="text-muted-foreground text-sm font-normal">磁盘上有、数据库无记录的文件</span>
-          </label>
+          </Label>
           {report && (
             <div className="bg-muted/60 space-y-1 rounded-md border px-3.5 py-3 text-sm leading-relaxed tabular-nums">
               <p>
@@ -1154,7 +1116,7 @@ export function AdminExtras() {
                 else await loadReport();
                 return '巡检完成，报告见上方';
               })}>
-              {busy === 'integrity' ? <LoaderCircle className="animate-spin" /> : <Activity />}
+              {busy === 'integrity' ? <Spinner /> : <Activity />}
               立即巡检
             </Button>
             <Button variant="ghost" onClick={loadReport}><RefreshCw />刷新报告</Button>
@@ -1165,36 +1127,36 @@ export function AdminExtras() {
       <AdminCard icon={<DatabaseBackup />} title="外部备份（S3）"
         desc="把数据增量备份到外部 S3 兼容存储（另一台服务器 / 云对象存储）。Secret 只写入不回显；间隔填 0 = 关闭自动备份。">
         <div className="grid gap-3 sm:grid-cols-2">
-          <Field id="ext-endpoint" label="Endpoint">
+          <FormField id="ext-endpoint" label="Endpoint">
             <Input id="ext-endpoint" value={extEndpoint} autoComplete="off" spellCheck={false}
               placeholder="https://s3.example.com"
               onChange={(e) => setExtEndpoint(e.target.value)} />
-          </Field>
-          <Field id="ext-bucket" label="目标桶">
+          </FormField>
+          <FormField id="ext-bucket" label="目标桶">
             <Input id="ext-bucket" value={extBucket} autoComplete="off" spellCheck={false}
               placeholder="如：vaultine-backup"
               onChange={(e) => setExtBucket(e.target.value)} />
-          </Field>
-          <Field id="ext-access-key" label="Access Key">
+          </FormField>
+          <FormField id="ext-access-key" label="Access Key">
             <Input id="ext-access-key" value={extAccessKey} autoComplete="off" spellCheck={false}
               onChange={(e) => setExtAccessKey(e.target.value)} />
-          </Field>
-          <Field id="ext-secret" label="Secret Key"
+          </FormField>
+          <FormField id="ext-secret" label="Secret Key"
             hint={extHasSecret ? '服务端已保存 Secret，不会回显；留空不修改。' : '服务端尚未保存 Secret。'}>
             <Input id="ext-secret" type="password" value={extSecret}
               autoComplete="new-password"
               placeholder={extHasSecret ? '已设置（留空不修改）' : '尚未设置'}
               onChange={(e) => setExtSecret(e.target.value)} />
-          </Field>
-          <Field id="ext-prefix" label="前缀（可空）">
+          </FormField>
+          <FormField id="ext-prefix" label="前缀（可空）">
             <Input id="ext-prefix" value={extPrefix} autoComplete="off" spellCheck={false}
               placeholder="如：vaultine/"
               onChange={(e) => setExtPrefix(e.target.value)} />
-          </Field>
-          <Field id="ext-interval" label="备份间隔（小时）">
+          </FormField>
+          <FormField id="ext-interval" label="备份间隔（小时）">
             <Input id="ext-interval" type="number" min={0} step={1} value={extInterval}
               onChange={(e) => setExtInterval(e.target.value)} />
-          </Field>
+          </FormField>
         </div>
         {groupNote('external')}
         <div className="flex flex-wrap gap-2">
@@ -1217,7 +1179,7 @@ export function AdminExtras() {
                 ? `外部备份已保存：每 ${interval} 小时备份到 ${extBucket.trim() || '目标桶'}`
                 : '外部备份配置已保存（自动备份未启用）');
           }}>
-            {busy === 'external' && <LoaderCircle className="animate-spin" />}保存外部备份配置
+            {busy === 'external' && <Spinner />}保存外部备份配置
           </Button>
           <Button variant="outline" disabled={busy === 'external-run'} onClick={() =>
             run('external-run', async () => {
@@ -1227,7 +1189,7 @@ export function AdminExtras() {
               return `外部备份完成：上传 ${fmtNum(r.uploaded ?? 0)} 个，跳过 ${fmtNum(r.skipped ?? 0)} 个`
                 + `${errs ? `，失败 ${fmtNum(errs)} 个` : ''}`;
             })}>
-            {busy === 'external-run' ? <LoaderCircle className="animate-spin" /> : <CloudUpload />}
+            {busy === 'external-run' ? <Spinner /> : <CloudUpload />}
             立即外部备份
           </Button>
         </div>
@@ -1252,9 +1214,7 @@ export function AdminExtras() {
         {exportedKey && (
           <div className="space-y-2">
             {exportWarning && (
-              <p role="alert" className="text-destructive flex items-start gap-1.5 text-sm leading-relaxed">
-                <TriangleAlert className="mt-0.5 size-4 shrink-0" />{exportWarning}
-              </p>
+              <ErrorText>{exportWarning}</ErrorText>
             )}
             <div className="flex flex-wrap items-center gap-2">
               <Input readOnly value={exportedKey} aria-label="SSE 主密钥"
@@ -1281,7 +1241,7 @@ export function AdminExtras() {
 
       <AdminCard icon={<BellRing />} title="通知队列"
         desc="事件通知（Webhook）发送失败后进入队列重试；可在这里查看积压并手动重试。">
-        {queueErr && <p role="alert" className="text-destructive text-sm">队列加载失败：{queueErr}</p>}
+        {queueErr && <ErrorText>队列加载失败：{queueErr}</ErrorText>}
         {!queueErr && queue.length === 0 && (
           <p className="text-muted-foreground text-[15px]">队列为空，没有待重试的通知。</p>
         )}
@@ -1307,7 +1267,7 @@ export function AdminExtras() {
                 return `通知 #${item.id} 已重新投递`;
               })}>
               {busy === 'queue'
-                ? <LoaderCircle className="animate-spin" /> : <RotateCcw />}
+                ? <Spinner /> : <RotateCcw />}
               重试
             </Button>
           </div>
@@ -1342,7 +1302,7 @@ export function AdminExtras() {
         {logs === null
           ? (
             <p className="text-muted-foreground flex items-center gap-2 text-sm">
-              <LoaderCircle className="size-4 animate-spin" />加载日志…
+              <Spinner className="size-4" />加载日志…
             </p>
           )
           : logs.length === 0
@@ -1366,7 +1326,7 @@ export function AdminExtras() {
         {update && (
           <div className="space-y-1.5 text-[15px] leading-relaxed">
             {update.error
-              ? <p role="alert" className="text-destructive text-sm">检查失败：{update.error}</p>
+              ? <ErrorText>检查失败：{update.error}</ErrorText>
               : (
                 <>
                   <p>
@@ -1396,7 +1356,7 @@ export function AdminExtras() {
             setUpdate(await api<UpdateCheck>('/api/admin/update-check'));
             return '更新检查完成';
           })}>
-          {busy === 'update' ? <LoaderCircle className="animate-spin" /> : <RefreshCw />}
+          {busy === 'update' ? <Spinner /> : <RefreshCw />}
           检查更新
         </Button>
       </AdminCard>
