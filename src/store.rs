@@ -1,0 +1,3473 @@
+use crate::util;
+use axum::body::Bytes;
+use chrono::{DateTime, Utc};
+use futures::{Stream, StreamExt};
+use md5::{Digest as _, Md5};
+use redis::AsyncCommands;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sqlx::postgres::PgPool;
+use sqlx::Row;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use tokio::io::AsyncWriteExt;
+
+#[derive(Clone)]
+pub struct AppState {
+    pub db: PgPool,
+    pub redis: Option<redis::aio::ConnectionManager>,
+    pub data_dir: PathBuf,
+    pub dist_dir: PathBuf,
+    pub master_key: [u8; 32],
+    /// Absolute directory where new object blobs are written
+    /// (system setting `storage_prefix`, default <data_dir>/objects).
+    /// Existing objects keep their recorded storage_path, so changing
+    /// it only affects new writes.
+    pub storage_prefix: std::sync::Arc<std::sync::RwLock<String>>,
+    /// Virtual-host style domain (system setting `virtual_host_domain`,
+    /// empty = disabled): Host `{bucket}.<domain>` resolves to that bucket.
+    pub virtual_host_domain: std::sync::Arc<std::sync::RwLock<String>>,
+    /// Cached SSE data key (persisted in system_settings `sse_key`).
+    pub sse_key: std::sync::Arc<std::sync::RwLock<Option<[u8; 32]>>>,
+}
+
+impl AppState {
+    pub fn storage_prefix(&self) -> String {
+        self.storage_prefix.read().unwrap().clone()
+    }
+    pub fn virtual_host_domain(&self) -> String {
+        self.virtual_host_domain.read().unwrap().clone()
+    }
+}
+
+/// (actor, ip) for audit logging, keyed by tokio task id. Set by the auth
+/// middleware / S3 handler around the request future; audit() reads it
+/// synchronously before spawning the insert. (tokio task_local scope
+/// futures are !Send, which axum handlers cannot be.)
+fn audit_map() -> &'static std::sync::Mutex<std::collections::HashMap<tokio::task::Id, (String, String)>> {
+    static MAP: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<tokio::task::Id, (String, String)>>,
+    > = std::sync::OnceLock::new();
+    MAP.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+pub async fn with_audit_ctx<F: std::future::Future>(actor: String, ip: String, fut: F) -> F::Output {
+    let id = tokio::task::try_id();
+    if let Some(id) = id {
+        audit_map().lock().unwrap().insert(id, (actor, ip));
+    }
+    let out = fut.await;
+    if let Some(id) = id {
+        audit_map().lock().unwrap().remove(&id);
+    }
+    out
+}
+
+pub fn audit_actor_ip() -> (String, String) {
+    tokio::task::try_id()
+        .and_then(|id| audit_map().lock().unwrap().get(&id).cloned())
+        .unwrap_or_else(|| ("system".to_string(), String::new()))
+}
+
+/// Validate a storage prefix: absolute path, safe segments only,
+/// at least two segments deep (never the filesystem root itself).
+pub fn valid_storage_prefix(p: &str) -> bool {
+    p.len() <= 256
+        && p.starts_with('/')
+        && !p.ends_with('/')
+        && p.split('/').filter(|seg| !seg.is_empty()).count() >= 2
+        && p[1..].split('/').all(|seg| {
+            !seg.is_empty()
+                && seg != "."
+                && seg != ".."
+                && seg.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        })
+}
+
+#[derive(Clone, Debug)]
+pub struct UserInfo {
+    pub id: i32,
+    pub username: String,
+    pub role: String, // admin | user
+    pub disabled: bool,
+    /// IAM-style user policy (admin_users.policy); None = unrestricted
+    /// (beyond ownership). Admins are never restricted by it.
+    pub policy: Option<Value>,
+}
+
+impl UserInfo {
+    pub fn is_admin(&self) -> bool {
+        self.role == "admin"
+    }
+}
+
+/// An access key plus its owning user and permission scope (S3 principal).
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+pub struct KeyInfo {
+    pub id: i32,
+    pub access_key: String,
+    pub user_id: Option<i32>,
+    pub username: String,
+    pub role: String,
+    pub disabled: bool,
+    pub permission: String, // full | readonly | readwrite
+    /// None = all buckets; Some(list) = only these (readonly/readwrite only).
+    pub buckets: Option<Vec<String>>,
+    /// IAM-style policy of the owning user (admin_users.policy).
+    pub policy: Option<Value>,
+}
+
+impl KeyInfo {
+    pub fn is_admin(&self) -> bool {
+        self.role == "admin"
+    }
+    pub fn is_readonly(&self) -> bool {
+        self.permission == "readonly"
+    }
+    /// Bucket-scope restriction from the key itself (full keys ignore it).
+    pub fn bucket_allowed(&self, bucket: &str) -> bool {
+        if self.permission == "full" {
+            return true;
+        }
+        match &self.buckets {
+            None => true,
+            Some(list) => list.iter().any(|b| b == bucket),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+pub struct BucketInfo {
+    pub name: String,
+    pub owner_id: Option<i32>,
+    pub owner_name: String,
+    pub versioning: String, // disabled | enabled | suspended
+    pub policy: Option<Value>,
+    pub lifecycle: Option<Value>,
+    pub created_at: DateTime<Utc>,
+    pub quota_bytes: Option<i64>,
+    pub quota_objects: Option<i64>,
+    pub cors: Option<Value>,
+    pub website: Option<Value>,
+    pub object_lock_days: Option<i32>,
+    pub encryption: bool,
+    pub replication: Option<Value>,
+    pub notification: Option<Value>,
+    pub inventory: Option<Value>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ObjectMeta {
+    pub bucket: String,
+    pub key: String,
+    pub size: i64,
+    pub etag: String,
+    pub content_type: String,
+    pub metadata: Value,
+    pub storage_path: String,
+    pub updated_at: DateTime<Utc>,
+    #[serde(default)]
+    pub version_id: Option<String>,
+    #[serde(default)]
+    pub is_delete_marker: bool,
+    #[serde(default)]
+    pub is_latest: bool,
+    #[serde(default)]
+    pub tags: Value,
+    #[serde(default)]
+    pub retain_until: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub legal_hold: bool,
+    #[serde(default)]
+    pub encrypted: bool,
+    #[serde(default = "default_storage_class")]
+    pub storage_class: String,
+    #[serde(default)]
+    pub restore_until: Option<DateTime<Utc>>,
+    #[serde(default = "default_acl")]
+    pub acl: String,
+}
+
+pub fn default_storage_class() -> String { "STANDARD".to_string() }
+pub fn default_acl() -> String { "private".to_string() }
+
+impl ObjectMeta {
+    /// GLACIER object that has not been restored (or whose restore window
+    /// expired): data-plane reads are refused with InvalidObjectState.
+    pub fn is_glacier_locked(&self) -> bool {
+        self.storage_class.eq_ignore_ascii_case("GLACIER")
+            && self.restore_until.map(|t| t <= Utc::now()).unwrap_or(true)
+    }
+    pub fn is_locked(&self) -> bool {
+        !self.is_delete_marker
+            && (self.legal_hold
+                || self.retain_until.map(|t| t > Utc::now()).unwrap_or(false))
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct DeleteOutcome {
+    /// A live object existed before the delete.
+    pub existed: bool,
+    pub version_id: Option<String>,
+    pub delete_marker: bool,
+}
+
+fn meta_from_row(r: &sqlx::postgres::PgRow) -> ObjectMeta {
+    ObjectMeta {
+        bucket: r.get("bucket"),
+        key: r.get("key"),
+        size: r.get("size"),
+        etag: r.get("etag"),
+        content_type: r.get("content_type"),
+        metadata: r.get("metadata"),
+        storage_path: r.get("storage_path"),
+        updated_at: r.get("updated_at"),
+        version_id: r.try_get("version_id").ok().flatten(),
+        is_delete_marker: r.try_get("is_delete_marker").unwrap_or(false),
+        is_latest: false,
+        tags: r.try_get("tags").ok().flatten().unwrap_or_else(|| json!({})),
+        retain_until: r.try_get("retain_until").ok().flatten(),
+        legal_hold: r.try_get("legal_hold").unwrap_or(false),
+        encrypted: r.try_get("encrypted").unwrap_or(false),
+        storage_class: r.try_get::<Option<String>, _>("storage_class").ok().flatten()
+            .filter(|v| !v.is_empty()).unwrap_or_else(|| "STANDARD".to_string()),
+        restore_until: r.try_get("restore_until").ok().flatten(),
+        acl: r.try_get::<Option<String>, _>("acl").ok().flatten()
+            .filter(|v| !v.is_empty()).unwrap_or_else(|| "private".to_string()),
+    }
+}
+
+const OBJECT_COLS: &str =
+    "bucket,key,size,etag,content_type,metadata,storage_path,updated_at,version_id,is_delete_marker,tags,retain_until,legal_hold,encrypted,storage_class,restore_until,acl";
+const VERSION_COLS: &str =
+    "bucket,key,size,etag,content_type,metadata,storage_path,created_at AS updated_at,version_id,is_delete_marker,tags,retain_until,legal_hold,encrypted,storage_class,restore_until,acl";
+
+impl AppState {
+    pub fn object_abs_path(&self, storage_path: &str) -> PathBuf {
+        self.data_dir.join(storage_path)
+    }
+    pub fn tmp_dir(&self) -> PathBuf {
+        self.data_dir.join("tmp")
+    }
+    pub fn upload_tmp_dir(&self, upload_id: &str) -> PathBuf {
+        // upload_id is server-generated (uuid / hex), safe as a path segment.
+        self.data_dir.join("tmp").join("uploads").join(upload_id)
+    }
+
+    // ---- Redis cache (best-effort; any failure degrades to direct PG) ----
+    // v2 scope note: only object metadata is cached (keyed by bucket+key,
+    // invalidated on every mutation of that key). Sessions, stats and bucket
+    // lists are read from PG directly so role/disabled/ownership/policy
+    // changes take effect immediately.
+    pub async fn cache_get(&self, key: &str) -> Option<String> {
+        let mut conn = self.redis.clone()?;
+        let fut = async move { conn.get::<_, Option<String>>(key).await.ok().flatten() };
+        tokio::time::timeout(Duration::from_millis(300), fut).await.ok().flatten()
+    }
+    pub async fn cache_set(&self, key: &str, value: &str, ttl_secs: u64) {
+        if let Some(mut conn) = self.redis.clone() {
+            let key = key.to_string();
+            let value = value.to_string();
+            let fut = async move {
+                let _: Result<(), _> = conn.set_ex(&key, &value, ttl_secs).await;
+            };
+            let _ = tokio::time::timeout(Duration::from_millis(300), fut).await;
+        }
+    }
+    pub async fn cache_del(&self, keys: &[String]) {
+        if let Some(mut conn) = self.redis.clone() {
+            if keys.is_empty() {
+                return;
+            }
+            let keys: Vec<String> = keys.to_vec();
+            let fut = async move {
+                let _: Result<(), _> = conn.del(&keys).await;
+            };
+            let _ = tokio::time::timeout(Duration::from_millis(300), fut).await;
+        }
+    }
+    pub fn obj_cache_key(bucket: &str, key: &str) -> String {
+        format!("obj:{}:{}", bucket, key)
+    }
+    /// Kept for call-site compatibility; aggregate caches were removed in v2
+    /// (per-user scoping made them unsafe). Still clears legacy keys.
+    pub async fn invalidate_aggregates(&self) {
+        self.cache_del(&["stats".to_string(), "buckets:all".to_string()]).await;
+    }
+    pub async fn invalidate_object(&self, bucket: &str, key: &str) {
+        self.cache_del(&[Self::obj_cache_key(bucket, key)]).await;
+    }
+
+    // ---- users / buckets ----
+    pub async fn get_user(&self, id: i32) -> Result<Option<UserInfo>, sqlx::Error> {
+        let row = sqlx::query("SELECT id,username,role,disabled,policy FROM admin_users WHERE id=$1")
+            .bind(id)
+            .fetch_optional(&self.db)
+            .await?;
+        Ok(row.map(|r| UserInfo {
+            id: r.get("id"),
+            username: r.get("username"),
+            role: r.get("role"),
+            disabled: r.get("disabled"),
+            policy: r.try_get("policy").ok().flatten(),
+        }))
+    }
+
+    pub async fn bucket_exists(&self, name: &str) -> Result<bool, sqlx::Error> {
+        let row = sqlx::query("SELECT 1 FROM buckets WHERE name=$1")
+            .bind(name)
+            .fetch_optional(&self.db)
+            .await?;
+        Ok(row.is_some())
+    }
+
+    pub async fn get_bucket(&self, name: &str) -> Result<Option<BucketInfo>, sqlx::Error> {
+        let row = sqlx::query(
+            "SELECT b.name,b.owner_id,coalesce(u.username,'') AS owner_name,b.versioning, \
+                    b.policy,b.lifecycle,b.created_at,b.quota_bytes,b.quota_objects,b.cors, \
+                    b.website,b.object_lock_days,b.encryption,b.replication,b.notification,b.inventory \
+             FROM buckets b LEFT JOIN admin_users u ON u.id=b.owner_id WHERE b.name=$1",
+        )
+        .bind(name)
+        .fetch_optional(&self.db)
+        .await?;
+        Ok(row.map(|r| BucketInfo {
+            name: r.get("name"),
+            owner_id: r.get("owner_id"),
+            owner_name: r.get("owner_name"),
+            versioning: r.get("versioning"),
+            policy: r.get("policy"),
+            lifecycle: r.get("lifecycle"),
+            created_at: r.get("created_at"),
+            quota_bytes: r.try_get("quota_bytes").ok().flatten(),
+            quota_objects: r.try_get("quota_objects").ok().flatten(),
+            cors: r.try_get("cors").ok().flatten(),
+            website: r.try_get("website").ok().flatten(),
+            object_lock_days: r.try_get("object_lock_days").ok().flatten(),
+            encryption: r.try_get("encryption").unwrap_or(false),
+            replication: r.try_get("replication").ok().flatten(),
+            notification: r.try_get("notification").ok().flatten(),
+            inventory: r.try_get("inventory").ok().flatten(),
+        }))
+    }
+
+    /// Set versioning status (enabled|suspended). Enabling/suspending first
+    /// backfills a "null" version row for every pre-versioning object so its
+    /// current content survives later overwrites/deletes.
+    pub async fn set_versioning(&self, bucket: &str, status: &str) -> anyhow::Result<()> {
+        sqlx::query(
+            "INSERT INTO object_versions(bucket,key,version_id,size,etag,content_type,metadata,storage_path,is_delete_marker,created_at,tags,retain_until,legal_hold,encrypted,storage_class,restore_until,acl) \
+             SELECT bucket,key,'null',size,etag,content_type,metadata,storage_path,false,updated_at,tags,retain_until,legal_hold,encrypted,storage_class,restore_until,acl \
+             FROM objects WHERE bucket=$1 AND version_id IS NULL AND NOT is_delete_marker \
+             ON CONFLICT(bucket,key,version_id) DO NOTHING",
+        )
+        .bind(bucket)
+        .execute(&self.db)
+        .await?;
+        sqlx::query(
+            "UPDATE objects SET version_id='null' WHERE bucket=$1 AND version_id IS NULL AND NOT is_delete_marker",
+        )
+        .bind(bucket)
+        .execute(&self.db)
+        .await?;
+        sqlx::query("UPDATE buckets SET versioning=$1 WHERE name=$2")
+            .bind(status)
+            .bind(bucket)
+            .execute(&self.db)
+            .await?;
+        self.invalidate_aggregates().await;
+        Ok(())
+    }
+
+    // ---- object metadata ----
+    /// Latest live object (delete markers read as absent). Cached.
+    pub async fn get_object_meta(
+        &self,
+        bucket: &str,
+        key: &str,
+    ) -> Result<Option<ObjectMeta>, sqlx::Error> {
+        let cache_key = Self::obj_cache_key(bucket, key);
+        if let Some(cached) = self.cache_get(&cache_key).await {
+            if let Ok(meta) = serde_json::from_str::<ObjectMeta>(&cached) {
+                if !meta.is_delete_marker {
+                    return Ok(Some(meta));
+                }
+            }
+        }
+        let row = self.get_object_row(bucket, key).await?;
+        match row {
+            Some(m) if !m.is_delete_marker => {
+                if let Ok(s) = serde_json::to_string(&m) {
+                    self.cache_set(&cache_key, &s, 60).await;
+                }
+                Ok(Some(m))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Raw latest-pointer row, including delete markers. Not cached.
+    pub async fn get_object_row(
+        &self,
+        bucket: &str,
+        key: &str,
+    ) -> Result<Option<ObjectMeta>, sqlx::Error> {
+        let row = sqlx::query(&format!(
+            "SELECT {} FROM objects WHERE bucket=$1 AND key=$2",
+            OBJECT_COLS
+        ))
+        .bind(bucket)
+        .bind(key)
+        .fetch_optional(&self.db)
+        .await?;
+        Ok(row.as_ref().map(meta_from_row))
+    }
+
+    /// A specific version (delete markers included, flagged). version_id
+    /// "null" also matches a pre-versioning pointer row with no version row.
+    pub async fn get_object_version(
+        &self,
+        bucket: &str,
+        key: &str,
+        version_id: &str,
+    ) -> Result<Option<ObjectMeta>, sqlx::Error> {
+        let row = sqlx::query(
+            &format!("SELECT {} FROM object_versions WHERE bucket=$1 AND key=$2 AND version_id=$3", VERSION_COLS),
+        )
+        .bind(bucket)
+        .bind(key)
+        .bind(version_id)
+        .fetch_optional(&self.db)
+        .await?;
+        if let Some(r) = row {
+            let mut m = meta_from_row(&r);
+            if let Some(ptr) = self.get_object_row(bucket, key).await? {
+                m.is_latest = ptr.version_id.as_deref() == Some(version_id)
+                    || (ptr.version_id.is_none() && version_id == "null");
+            }
+            return Ok(Some(m));
+        }
+        if version_id == "null" {
+            if let Some(mut ptr) = self.get_object_row(bucket, key).await? {
+                if ptr.version_id.is_none() {
+                    ptr.version_id = Some("null".to_string());
+                    ptr.is_latest = true;
+                    return Ok(Some(ptr));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// All versions in a bucket (optionally one key), ordered key ASC then
+    /// newest version first. Pre-versioning objects appear as a synthesized
+    /// "null" version. is_latest is set on each entry.
+    pub async fn list_versions(
+        &self,
+        bucket: &str,
+        key: Option<&str>,
+    ) -> Result<Vec<ObjectMeta>, sqlx::Error> {
+        let rows = sqlx::query(
+            &format!("SELECT {},id FROM object_versions WHERE bucket=$1 AND ($2::text IS NULL OR key=$2) ORDER BY key ASC, id DESC", VERSION_COLS),
+        )
+        .bind(bucket)
+        .bind(key)
+        .fetch_all(&self.db)
+        .await?;
+        let ptrs = sqlx::query(&format!(
+            "SELECT {} FROM objects WHERE bucket=$1 AND ($2::text IS NULL OR key=$2)",
+            OBJECT_COLS
+        ))
+        .bind(bucket)
+        .bind(key)
+        .fetch_all(&self.db)
+        .await?;
+        let mut ptr_map: std::collections::HashMap<String, Option<String>> = Default::default();
+        let mut synth: Vec<ObjectMeta> = Vec::new();
+        for r in &ptrs {
+            let m = meta_from_row(r);
+            ptr_map.insert(m.key.clone(), m.version_id.clone());
+            if m.version_id.is_none() && !m.is_delete_marker {
+                let mut s = m.clone();
+                s.version_id = Some("null".to_string());
+                s.is_latest = true;
+                synth.push(s);
+            }
+        }
+        let mut out: Vec<ObjectMeta> = Vec::new();
+        for r in &rows {
+            let mut m = meta_from_row(r);
+            let vid = m.version_id.clone().unwrap_or_default();
+            m.is_latest = match ptr_map.get(&m.key) {
+                Some(Some(pv)) => *pv == vid,
+                Some(None) => vid == "null",
+                None => false,
+            };
+            out.push(m);
+        }
+        // Synthesized null versions are the oldest for their key: append
+        // after real version rows (stable sort by key keeps that order),
+        // unless a real "null" row already covers the key.
+        for s in synth {
+            if !out.iter().any(|e| e.key == s.key && e.version_id.as_deref() == Some("null")) {
+                out.push(s);
+            }
+        }
+        out.sort_by(|a, b| a.key.cmp(&b.key));
+        Ok(out)
+    }
+
+    async fn upsert_pointer(&self, m: &ObjectMeta) -> anyhow::Result<()> {
+        sqlx::query(
+            "INSERT INTO objects(bucket,key,size,etag,content_type,metadata,storage_path,version_id,is_delete_marker,created_at,updated_at,tags,retain_until,legal_hold,encrypted,storage_class,restore_until,acl) \
+             VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,now(),$10,$11,$12,$13,$14,$15,$16,$17) \
+             ON CONFLICT(bucket,key) DO UPDATE SET size=EXCLUDED.size, etag=EXCLUDED.etag, \
+               content_type=EXCLUDED.content_type, metadata=EXCLUDED.metadata, \
+               storage_path=EXCLUDED.storage_path, version_id=EXCLUDED.version_id, \
+               is_delete_marker=EXCLUDED.is_delete_marker, updated_at=EXCLUDED.updated_at, \
+               tags=EXCLUDED.tags, retain_until=EXCLUDED.retain_until, \
+               legal_hold=EXCLUDED.legal_hold, encrypted=EXCLUDED.encrypted, \
+               storage_class=EXCLUDED.storage_class, restore_until=EXCLUDED.restore_until, acl=EXCLUDED.acl",
+        )
+        .bind(&m.bucket)
+        .bind(&m.key)
+        .bind(m.size)
+        .bind(&m.etag)
+        .bind(&m.content_type)
+        .bind(&m.metadata)
+        .bind(&m.storage_path)
+        .bind(&m.version_id)
+        .bind(m.is_delete_marker)
+        .bind(m.updated_at)
+        .bind(&m.tags)
+        .bind(m.retain_until)
+        .bind(m.legal_hold)
+        .bind(m.encrypted)
+        .bind(&m.storage_class)
+        .bind(m.restore_until)
+        .bind(&m.acl)
+        .execute(&self.db)
+        .await?;
+        Ok(())
+    }
+
+    /// Remove a blob file if no pointer/version row references it any more.
+    pub async fn maybe_delete_file(&self, storage_path: &str) {
+        if storage_path.is_empty() {
+            return;
+        }
+        let refs: i64 = sqlx::query(
+            "SELECT (SELECT count(*) FROM objects WHERE storage_path=$1) + \
+                    (SELECT count(*) FROM object_versions WHERE storage_path=$1) AS c",
+        )
+        .bind(storage_path)
+        .fetch_one(&self.db)
+        .await
+        .map(|r| r.get("c"))
+        .unwrap_or(1);
+        if refs == 0 {
+            let _ = tokio::fs::remove_file(self.object_abs_path(storage_path)).await;
+        }
+    }
+
+    /// Move a fully-written temp file into place and record it as the latest
+    /// object, honoring the bucket's versioning mode:
+    /// - enabled: new uuid version row, previous versions kept;
+    /// - suspended: overwrites the "null" version, other versions kept;
+    /// - disabled: plain overwrite, replaced file removed.
+    pub async fn finalize_object(
+        &self,
+        bucket: &str,
+        key: &str,
+        tmp_path: &Path,
+        size: i64,
+        etag: &str,
+        content_type: &str,
+        metadata: &Value,
+    ) -> anyhow::Result<ObjectMeta> {
+        self.finalize_object_ex(bucket, key, tmp_path, size, etag, content_type, metadata, &FinalizeOpts::default())
+            .await
+    }
+
+    pub async fn finalize_object_ex(
+        &self,
+        bucket: &str,
+        key: &str,
+        tmp_path: &Path,
+        size: i64,
+        etag: &str,
+        content_type: &str,
+        metadata: &Value,
+        opts: &FinalizeOpts,
+    ) -> anyhow::Result<ObjectMeta> {
+        let bucket_info = self.get_bucket(bucket).await?;
+        let versioning = bucket_info
+            .as_ref()
+            .map(|b| b.versioning.clone())
+            .unwrap_or_else(|| "disabled".to_string());
+        let old = self.get_object_row(bucket, key).await?;
+        // Object lock: a locked current version cannot be overwritten.
+        if let Some(old) = &old {
+            if old.is_locked() {
+                let _ = tokio::fs::remove_file(tmp_path).await;
+                anyhow::bail!("object locked: {} is under retention/legal hold", key);
+            }
+        }
+        // Quota: projected live usage after this write.
+        if let Some(b) = &bucket_info {
+            if b.quota_bytes.is_some() || b.quota_objects.is_some() {
+                let row = sqlx::query(
+                    "SELECT coalesce(sum(size),0)::bigint AS bytes, count(*) AS n FROM objects \
+                     WHERE bucket=$1 AND NOT is_delete_marker AND key<>$2",
+                )
+                .bind(bucket).bind(key)
+                .fetch_one(&self.db).await?;
+                let cur_bytes: i64 = row.get("bytes");
+                let cur_n: i64 = row.get("n");
+                if let Some(q) = b.quota_bytes {
+                    if cur_bytes + size > q {
+                        let _ = tokio::fs::remove_file(tmp_path).await;
+                        anyhow::bail!("quota exceeded: bucket {} byte quota {} would be exceeded", bucket, q);
+                    }
+                }
+                if let Some(q) = b.quota_objects {
+                    if cur_n + 1 > q {
+                        let _ = tokio::fs::remove_file(tmp_path).await;
+                        anyhow::bail!("quota exceeded: bucket {} object quota {} would be exceeded", bucket, q);
+                    }
+                }
+            }
+        }
+        // SSE: encrypt the blob at rest when the bucket has encryption on.
+        let encrypt = bucket_info.as_ref().map(|b| b.encryption).unwrap_or(false);
+        let enc_tmp;
+        let tmp_path = if encrypt {
+            enc_tmp = self.encrypt_file_to_temp(tmp_path).await?;
+            let _ = tokio::fs::remove_file(tmp_path).await;
+            &enc_tmp
+        } else {
+            tmp_path
+        };
+        let tags = opts.tags.clone().unwrap_or_else(|| json!({}));
+        let retain_until = opts.retain_until.or_else(|| {
+            bucket_info
+                .as_ref()
+                .and_then(|b| b.object_lock_days)
+                .filter(|d| *d > 0)
+                .map(|d| Utc::now() + chrono::Duration::days(d as i64))
+        });
+        let legal_hold = opts.legal_hold.unwrap_or(false);
+        let storage_class = opts.storage_class.clone()
+            .filter(|v| !v.is_empty())
+            .map(|v| v.to_ascii_uppercase())
+            .unwrap_or_else(|| "STANDARD".to_string());
+        let acl = opts.acl.clone()
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| "private".to_string());
+        let restore_until = opts.restore_until;
+
+        // Preserve a pre-versioning object as the null version first.
+        if versioning != "disabled" {
+            if let Some(old) = &old {
+                if old.version_id.is_none() && !old.is_delete_marker {
+                    sqlx::query(
+                        "INSERT INTO object_versions(bucket,key,version_id,size,etag,content_type,metadata,storage_path,is_delete_marker,created_at,tags,retain_until,legal_hold,encrypted,storage_class,restore_until,acl) \
+                         VALUES($1,$2,'null',$3,$4,$5,$6,$7,false,$8,$9,$10,$11,$12,$13,$14,$15) \
+                         ON CONFLICT(bucket,key,version_id) DO NOTHING",
+                    )
+                    .bind(bucket)
+                    .bind(key)
+                    .bind(old.size)
+                    .bind(&old.etag)
+                    .bind(&old.content_type)
+                    .bind(&old.metadata)
+                    .bind(&old.storage_path)
+                    .bind(old.updated_at)
+                    .bind(&old.tags)
+                    .bind(old.retain_until)
+                    .bind(old.legal_hold)
+                    .bind(old.encrypted)
+                    .bind(&old.storage_class)
+                    .bind(old.restore_until)
+                    .bind(&old.acl)
+                    .execute(&self.db)
+                    .await?;
+                }
+            }
+        }
+
+        let rel = format!("{}/{}/{}.blob", self.storage_prefix(), bucket, uuid::Uuid::new_v4());
+        let abs = self.data_dir.join(&rel);
+        if let Some(parent) = abs.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        if tokio::fs::rename(tmp_path, &abs).await.is_err() {
+            tokio::fs::copy(tmp_path, &abs).await?;
+            let _ = tokio::fs::remove_file(tmp_path).await;
+        }
+
+        let now = Utc::now();
+        let mut meta = ObjectMeta {
+            bucket: bucket.to_string(),
+            key: key.to_string(),
+            size,
+            etag: etag.to_string(),
+            content_type: content_type.to_string(),
+            metadata: metadata.clone(),
+            storage_path: rel.clone(),
+            updated_at: now,
+            version_id: None,
+            is_delete_marker: false,
+            is_latest: true,
+            tags: tags.clone(),
+            retain_until,
+            legal_hold,
+            encrypted: encrypt,
+            storage_class: storage_class.clone(),
+            restore_until,
+            acl: acl.clone(),
+        };
+
+        match versioning.as_str() {
+            "enabled" => {
+                let vid = uuid::Uuid::new_v4().to_string();
+                sqlx::query(
+                    "INSERT INTO object_versions(bucket,key,version_id,size,etag,content_type,metadata,storage_path,is_delete_marker,created_at,tags,retain_until,legal_hold,encrypted,storage_class,restore_until,acl) \
+                     VALUES($1,$2,$3,$4,$5,$6,$7,$8,false,now(),$9,$10,$11,$12,$13,$14,$15)",
+                )
+                .bind(bucket).bind(key).bind(&vid).bind(size).bind(etag)
+                .bind(content_type).bind(metadata).bind(&rel)
+                .bind(&tags).bind(retain_until).bind(legal_hold).bind(encrypt)
+                .bind(&storage_class).bind(restore_until).bind(&acl)
+                .execute(&self.db).await?;
+                meta.version_id = Some(vid);
+                self.upsert_pointer(&meta).await?;
+            }
+            "suspended" => {
+                let old_null_path: Option<String> = sqlx::query(
+                    "SELECT storage_path FROM object_versions WHERE bucket=$1 AND key=$2 AND version_id='null'",
+                )
+                .bind(bucket).bind(key)
+                .fetch_optional(&self.db).await?
+                .map(|r| r.get("storage_path"));
+                sqlx::query(
+                    "INSERT INTO object_versions(bucket,key,version_id,size,etag,content_type,metadata,storage_path,is_delete_marker,created_at,tags,retain_until,legal_hold,encrypted,storage_class,restore_until,acl) \
+                     VALUES($1,$2,'null',$3,$4,$5,$6,$7,false,now(),$8,$9,$10,$11,$12,$13,$14) \
+                     ON CONFLICT(bucket,key,version_id) DO UPDATE SET size=EXCLUDED.size,etag=EXCLUDED.etag, \
+                       content_type=EXCLUDED.content_type,metadata=EXCLUDED.metadata, \
+                       storage_path=EXCLUDED.storage_path,is_delete_marker=false,created_at=now(), \
+                       tags=EXCLUDED.tags,retain_until=EXCLUDED.retain_until, \
+                       legal_hold=EXCLUDED.legal_hold,encrypted=EXCLUDED.encrypted, \
+                       storage_class=EXCLUDED.storage_class,restore_until=EXCLUDED.restore_until,acl=EXCLUDED.acl",
+                )
+                .bind(bucket).bind(key).bind(size).bind(etag)
+                .bind(content_type).bind(metadata).bind(&rel)
+                .bind(&tags).bind(retain_until).bind(legal_hold).bind(encrypt)
+                .bind(&storage_class).bind(restore_until).bind(&acl)
+                .execute(&self.db).await?;
+                meta.version_id = Some("null".to_string());
+                self.upsert_pointer(&meta).await?;
+                if let Some(p) = old_null_path {
+                    if p != rel {
+                        self.maybe_delete_file(&p).await;
+                    }
+                }
+            }
+            _ => {
+                self.upsert_pointer(&meta).await?;
+                if let Some(old) = old {
+                    if old.storage_path != rel {
+                        self.maybe_delete_file(&old.storage_path).await;
+                    }
+                }
+            }
+        }
+        self.invalidate_object(bucket, key).await;
+        if !opts.from_replication {
+            self.after_put_hooks(bucket, &meta).await;
+        }
+        Ok(meta)
+    }
+
+    /// Delete the current object honoring versioning: enabled/suspended
+    /// create a delete marker (suspended: null-version marker replacing any
+    /// null version); disabled removes row+file (and any stray versions).
+    pub async fn delete_object(&self, bucket: &str, key: &str) -> anyhow::Result<DeleteOutcome> {
+        let versioning = self
+            .get_bucket(bucket)
+            .await?
+            .map(|b| b.versioning)
+            .unwrap_or_else(|| "disabled".to_string());
+        let old = self.get_object_row(bucket, key).await?;
+        let existed = old.as_ref().map(|m| !m.is_delete_marker).unwrap_or(false);
+        if let Some(old) = &old {
+            if old.is_locked() {
+                anyhow::bail!("object locked: {} is under retention/legal hold", key);
+            }
+        }
+
+        let outcome = match versioning.as_str() {
+            "enabled" => {
+                if let Some(old) = &old {
+                    if old.is_delete_marker {
+                        DeleteOutcome { existed: false, version_id: old.version_id.clone(), delete_marker: true }
+                    } else {
+                        let vid = uuid::Uuid::new_v4().to_string();
+                        self.insert_marker(bucket, key, &vid).await?;
+                        DeleteOutcome { existed, version_id: Some(vid), delete_marker: true }
+                    }
+                } else {
+                    // AWS creates a delete marker even for a missing key.
+                    let vid = uuid::Uuid::new_v4().to_string();
+                    self.insert_marker(bucket, key, &vid).await?;
+                    DeleteOutcome { existed: false, version_id: Some(vid), delete_marker: true }
+                }
+            }
+            "suspended" => {
+                if let Some(old) = &old {
+                    if old.is_delete_marker && old.version_id.as_deref() == Some("null") {
+                        DeleteOutcome { existed: false, version_id: Some("null".into()), delete_marker: true }
+                    } else {
+                        self.insert_null_marker(bucket, key).await?;
+                        DeleteOutcome { existed, version_id: Some("null".into()), delete_marker: true }
+                    }
+                } else {
+                    self.insert_null_marker(bucket, key).await?;
+                    DeleteOutcome { existed: false, version_id: Some("null".into()), delete_marker: true }
+                }
+            }
+            _ => {
+                self.purge_object(bucket, key).await?;
+                DeleteOutcome { existed, version_id: None, delete_marker: false }
+            }
+        };
+        self.invalidate_object(bucket, key).await;
+        if existed {
+            self.notify_event(bucket, "delete", key, 0, "").await;
+        }
+        Ok(outcome)
+    }
+
+    async fn insert_marker(&self, bucket: &str, key: &str, vid: &str) -> anyhow::Result<()> {
+        sqlx::query(
+            "INSERT INTO object_versions(bucket,key,version_id,size,etag,content_type,metadata,storage_path,is_delete_marker,created_at) \
+             VALUES($1,$2,$3,0,'','application/octet-stream','{}'::jsonb,'',true,now())",
+        )
+        .bind(bucket).bind(key).bind(vid)
+        .execute(&self.db).await?;
+        let marker = ObjectMeta {
+            bucket: bucket.to_string(), key: key.to_string(), size: 0,
+            etag: String::new(), content_type: "application/octet-stream".to_string(),
+            metadata: json!({}), storage_path: String::new(), updated_at: Utc::now(),
+            version_id: Some(vid.to_string()), is_delete_marker: true, is_latest: true,
+            tags: json!({}), retain_until: None, legal_hold: false, encrypted: false,
+            storage_class: "STANDARD".to_string(), restore_until: None, acl: "private".to_string(),
+        };
+        self.upsert_pointer(&marker).await
+    }
+
+    async fn insert_null_marker(&self, bucket: &str, key: &str) -> anyhow::Result<()> {
+        let old_null_path: Option<String> = sqlx::query(
+            "SELECT storage_path FROM object_versions WHERE bucket=$1 AND key=$2 AND version_id='null'",
+        )
+        .bind(bucket).bind(key)
+        .fetch_optional(&self.db).await?
+        .map(|r| r.get("storage_path"));
+        sqlx::query(
+            "INSERT INTO object_versions(bucket,key,version_id,size,etag,content_type,metadata,storage_path,is_delete_marker,created_at) \
+             VALUES($1,$2,'null',0,'','application/octet-stream','{}'::jsonb,'',true,now()) \
+             ON CONFLICT(bucket,key,version_id) DO UPDATE SET size=0,etag='',storage_path='', \
+               is_delete_marker=true,created_at=now()",
+        )
+        .bind(bucket).bind(key)
+        .execute(&self.db).await?;
+        let marker = ObjectMeta {
+            bucket: bucket.to_string(), key: key.to_string(), size: 0,
+            etag: String::new(), content_type: "application/octet-stream".to_string(),
+            metadata: json!({}), storage_path: String::new(), updated_at: Utc::now(),
+            version_id: Some("null".to_string()), is_delete_marker: true, is_latest: true,
+            tags: json!({}), retain_until: None, legal_hold: false, encrypted: false,
+            storage_class: "STANDARD".to_string(), restore_until: None, acl: "private".to_string(),
+        };
+        self.upsert_pointer(&marker).await?;
+        if let Some(p) = old_null_path {
+            self.maybe_delete_file(&p).await;
+        }
+        Ok(())
+    }
+
+    /// Permanently delete one version. If it was the latest, the pointer
+    /// falls back to the next-newest version (which may be a delete marker)
+    /// or disappears when no versions remain.
+    pub async fn delete_version(&self, bucket: &str, key: &str, version_id: &str) -> anyhow::Result<bool> {
+        let row = sqlx::query(
+            "SELECT storage_path, retain_until, legal_hold, is_delete_marker FROM object_versions WHERE bucket=$1 AND key=$2 AND version_id=$3",
+        )
+        .bind(bucket).bind(key).bind(version_id)
+        .fetch_optional(&self.db).await?;
+        if let Some(r) = &row {
+            let retain: Option<DateTime<Utc>> = r.try_get("retain_until").ok().flatten();
+            let hold: bool = r.try_get("legal_hold").unwrap_or(false);
+            let marker: bool = r.try_get("is_delete_marker").unwrap_or(false);
+            if !marker && (hold || retain.map(|t| t > Utc::now()).unwrap_or(false)) {
+                anyhow::bail!("object locked: version {} of {} is under retention/legal hold", version_id, key);
+            }
+        }
+        let Some(row) = row else {
+            // Pre-versioning object addressed as version "null".
+            if version_id == "null" {
+                if let Some(ptr) = self.get_object_row(bucket, key).await? {
+                    if ptr.is_locked() {
+                        anyhow::bail!("object locked: {} is under retention/legal hold", key);
+                    }
+                    if ptr.version_id.is_none() {
+                        sqlx::query("DELETE FROM objects WHERE bucket=$1 AND key=$2")
+                            .bind(bucket).bind(key).execute(&self.db).await?;
+                        self.maybe_delete_file(&ptr.storage_path).await;
+                        self.invalidate_object(bucket, key).await;
+                        return Ok(true);
+                    }
+                }
+            }
+            return Ok(false);
+        };
+        let path: String = row.get("storage_path");
+        sqlx::query("DELETE FROM object_versions WHERE bucket=$1 AND key=$2 AND version_id=$3")
+            .bind(bucket).bind(key).bind(version_id)
+            .execute(&self.db).await?;
+
+        if let Some(ptr) = self.get_object_row(bucket, key).await? {
+            let was_latest = ptr.version_id.as_deref() == Some(version_id)
+                || (ptr.version_id.is_none() && version_id == "null");
+            if was_latest {
+                let next = sqlx::query(
+                    &format!("SELECT {} FROM object_versions WHERE bucket=$1 AND key=$2 ORDER BY id DESC LIMIT 1", VERSION_COLS),
+                )
+                .bind(bucket).bind(key)
+                .fetch_optional(&self.db).await?;
+                match next {
+                    Some(r) => {
+                        let m = meta_from_row(&r);
+                        self.upsert_pointer(&m).await?;
+                    }
+                    None => {
+                        sqlx::query("DELETE FROM objects WHERE bucket=$1 AND key=$2")
+                            .bind(bucket).bind(key).execute(&self.db).await?;
+                    }
+                }
+            }
+        }
+        self.maybe_delete_file(&path).await;
+        self.invalidate_object(bucket, key).await;
+        Ok(true)
+    }
+
+    /// Permanently remove an object: pointer, all versions, all files.
+    pub async fn purge_object(&self, bucket: &str, key: &str) -> anyhow::Result<bool> {
+        let mut paths: Vec<String> = Vec::new();
+        if let Some(ptr) = self.get_object_row(bucket, key).await? {
+            if ptr.is_locked() {
+                anyhow::bail!("object locked: {} is under retention/legal hold", key);
+            }
+            if !ptr.storage_path.is_empty() {
+                paths.push(ptr.storage_path.clone());
+            }
+        }
+        let rows = sqlx::query(
+            "SELECT storage_path, retain_until, legal_hold, is_delete_marker FROM object_versions WHERE bucket=$1 AND key=$2",
+        )
+        .bind(bucket).bind(key).fetch_all(&self.db).await?;
+        for r in &rows {
+            let retain: Option<DateTime<Utc>> = r.try_get("retain_until").ok().flatten();
+            let hold: bool = r.try_get("legal_hold").unwrap_or(false);
+            let marker: bool = r.try_get("is_delete_marker").unwrap_or(false);
+            if !marker && (hold || retain.map(|t| t > Utc::now()).unwrap_or(false)) {
+                anyhow::bail!("object locked: {} is under retention/legal hold", key);
+            }
+        }
+        for r in rows {
+            let p: String = r.get("storage_path");
+            if !p.is_empty() && !paths.contains(&p) {
+                paths.push(p);
+            }
+        }
+        let res = sqlx::query("DELETE FROM objects WHERE bucket=$1 AND key=$2")
+            .bind(bucket).bind(key).execute(&self.db).await?;
+        sqlx::query("DELETE FROM object_versions WHERE bucket=$1 AND key=$2")
+            .bind(bucket).bind(key).execute(&self.db).await?;
+        for p in &paths {
+            self.maybe_delete_file(p).await;
+        }
+        self.invalidate_object(bucket, key).await;
+        Ok(res.rows_affected() > 0)
+    }
+
+    /// Restore a version as the current object (copied through finalize, so
+    /// enabled buckets gain a new version; suspended overwrites null).
+    /// Ok(None) = version not found; Err = version is a delete marker.
+    pub async fn restore_version(&self, bucket: &str, key: &str, version_id: &str) -> anyhow::Result<Option<ObjectMeta>> {
+        let Some(ver) = self.get_object_version(bucket, key, version_id).await? else {
+            return Ok(None);
+        };
+        if ver.is_delete_marker {
+            anyhow::bail!("cannot restore a delete marker");
+        }
+        let (tmp, size, _md5) = self.copy_object_to_temp(&ver).await?;
+        let opts = FinalizeOpts {
+            tags: Some(ver.tags.clone()),
+            storage_class: Some(ver.storage_class.clone()),
+            restore_until: ver.restore_until,
+            acl: Some(ver.acl.clone()),
+            ..Default::default()
+        };
+        let meta = self
+            .finalize_object_ex(bucket, key, &tmp, size, &ver.etag, &ver.content_type, &ver.metadata, &opts)
+            .await?;
+        Ok(Some(meta))
+    }
+
+    /// Rename one key (pointer + all version rows). Destination is purged
+    /// permanently first (overwrite semantics).
+    pub async fn move_object_key(&self, bucket: &str, from: &str, to: &str) -> anyhow::Result<()> {
+        self.purge_object(bucket, to).await?;
+        sqlx::query("UPDATE object_versions SET key=$1 WHERE bucket=$2 AND key=$3")
+            .bind(to).bind(bucket).bind(from).execute(&self.db).await?;
+        sqlx::query("UPDATE objects SET key=$1, updated_at=now() WHERE bucket=$2 AND key=$3")
+            .bind(to).bind(bucket).bind(from).execute(&self.db).await?;
+        self.invalidate_object(bucket, from).await;
+        self.invalidate_object(bucket, to).await;
+        Ok(())
+    }
+
+    /// Recursively delete live objects under a prefix (version semantics per
+    /// object). Returns the number of live objects deleted.
+    pub async fn delete_prefix(&self, bucket: &str, prefix: &str) -> anyhow::Result<i64> {
+        let rows = sqlx::query(
+            "SELECT key FROM objects WHERE bucket=$1 AND key LIKE $2 ESCAPE '\\' AND NOT is_delete_marker ORDER BY key",
+        )
+        .bind(bucket)
+        .bind(format!("{}%", util::like_escape(prefix)))
+        .fetch_all(&self.db).await?;
+        let mut deleted = 0i64;
+        for r in rows {
+            let key: String = r.get("key");
+            // Locked objects are skipped, not fatal to the whole folder.
+            if let Ok(out) = self.delete_object(bucket, &key).await {
+                if out.existed {
+                    deleted += 1;
+                }
+            }
+        }
+        Ok(deleted)
+    }
+
+    /// Rename a folder prefix: pointer + version rows of every key under
+    /// `from` move to `to`. Caller checks destination collisions. Returns
+    /// the number of keys moved (including delete-marker keys).
+    pub async fn rename_prefix(&self, bucket: &str, from: &str, to: &str) -> anyhow::Result<i64> {
+        let rows = sqlx::query(
+            "SELECT key FROM objects WHERE bucket=$1 AND key LIKE $2 ESCAPE '\\' ORDER BY key",
+        )
+        .bind(bucket)
+        .bind(format!("{}%", util::like_escape(from)))
+        .fetch_all(&self.db).await?;
+        let keys: Vec<String> = rows.iter().map(|r| r.get("key")).collect();
+        // substring(key from N) is 1-based; keep everything after `from`.
+        let start = (from.chars().count() + 1) as i32;
+        sqlx::query(
+            "UPDATE object_versions SET key=$1 || substring(key from $2) \
+             WHERE bucket=$3 AND key LIKE $4 ESCAPE '\\'",
+        )
+        .bind(to).bind(start).bind(bucket)
+        .bind(format!("{}%", util::like_escape(from)))
+        .execute(&self.db).await?;
+        sqlx::query(
+            "UPDATE objects SET key=$1 || substring(key from $2), updated_at=now() \
+             WHERE bucket=$3 AND key LIKE $4 ESCAPE '\\'",
+        )
+        .bind(to).bind(start).bind(bucket)
+        .bind(format!("{}%", util::like_escape(from)))
+        .execute(&self.db).await?;
+        for k in &keys {
+            self.invalidate_object(bucket, k).await;
+            self.invalidate_object(bucket, &format!("{}{}", to, &k[from.len()..])).await;
+        }
+        Ok(keys.len() as i64)
+    }
+
+    pub async fn abort_upload(&self, upload_id: &str) {
+        let _ = sqlx::query("DELETE FROM multipart_uploads WHERE upload_id=$1")
+            .bind(upload_id).execute(&self.db).await;
+        let _ = tokio::fs::remove_dir_all(self.upload_tmp_dir(upload_id)).await;
+    }
+
+    /// One lifecycle round: per-bucket rules (object expiration, noncurrent
+    /// version expiration, abort incomplete multipart) plus the global
+    /// MULTIPART_TTL_DAYS cleanup. Returns
+    /// (expired_objects, aborted_multipart, expired_versions).
+    pub async fn run_lifecycle(&self) -> anyhow::Result<(i64, i64, i64)> {
+        let mut expired_objects = 0i64;
+        let mut aborted = 0i64;
+        let mut expired_versions = 0i64;
+
+        let buckets = sqlx::query(
+            "SELECT name, lifecycle FROM buckets WHERE lifecycle IS NOT NULL",
+        )
+        .fetch_all(&self.db).await?;
+        for b in &buckets {
+            let name: String = b.get("name");
+            let lifecycle: Option<Value> = b.get("lifecycle");
+            let Some(lifecycle) = lifecycle else { continue };
+            for rule in parse_lifecycle_rules(&lifecycle) {
+                let like = format!("{}%", util::like_escape(&rule.prefix));
+                if rule.abort_multipart_days > 0.0 {
+                    let rows = sqlx::query(
+                        "SELECT upload_id FROM multipart_uploads WHERE bucket=$1 AND key LIKE $2 ESCAPE '\\' \
+                         AND created_at < now() - make_interval(secs => $3)",
+                    )
+                    .bind(&name).bind(&like).bind(rule.abort_multipart_days * 86400.0)
+                    .fetch_all(&self.db).await?;
+                    for r in rows {
+                        self.abort_upload(&r.get::<String, _>("upload_id")).await;
+                        aborted += 1;
+                    }
+                }
+                // Object expiration: expire_days (age) and expire_date
+                // (calendar date, 00:00 UTC) may coexist; either trigger
+                // expires the object, and a key matched by both is deleted
+                // (and counted) only once. A reached expire_date expires
+                // every matching live object regardless of age, including
+                // objects uploaded after that date.
+                let date_reached = rule
+                    .expire_date
+                    .as_deref()
+                    .and_then(|d| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").ok())
+                    .map(|d| Utc::now().date_naive() >= d)
+                    .unwrap_or(false);
+                if rule.expire_days > 0.0 || date_reached {
+                    let tag_filter: Option<Value> = match (&rule.tag_key, &rule.tag_value) {
+                        (Some(k), Some(v)) => Some(json!({k: v})),
+                        (Some(k), None) => Some(json!({k: ""})),
+                        _ => None,
+                    };
+                    let mut keys: Vec<String> = Vec::new();
+                    if date_reached {
+                        let rows = sqlx::query(
+                            "SELECT key FROM objects WHERE bucket=$1 AND key LIKE $2 ESCAPE '\\' \
+                             AND NOT is_delete_marker AND ($3::jsonb IS NULL OR tags @> $3) ORDER BY key",
+                        )
+                        .bind(&name).bind(&like).bind(&tag_filter)
+                        .fetch_all(&self.db).await?;
+                        keys.extend(rows.iter().map(|r| r.get::<String, _>("key")));
+                    }
+                    if rule.expire_days > 0.0 {
+                        let rows = sqlx::query(
+                            "SELECT key FROM objects WHERE bucket=$1 AND key LIKE $2 ESCAPE '\\' \
+                             AND NOT is_delete_marker AND updated_at < now() - make_interval(secs => $3) \
+                             AND ($4::jsonb IS NULL OR tags @> $4)",
+                        )
+                        .bind(&name).bind(&like).bind(rule.expire_days * 86400.0).bind(&tag_filter)
+                        .fetch_all(&self.db).await?;
+                        for r in rows {
+                            let key: String = r.get("key");
+                            if !keys.contains(&key) {
+                                keys.push(key);
+                            }
+                        }
+                    }
+                    for key in keys {
+                        // Locked objects survive lifecycle expiration.
+                        if let Ok(out) = self.delete_object(&name, &key).await {
+                            if out.existed {
+                                expired_objects += 1;
+                            }
+                        }
+                    }
+                }
+                if rule.transition_days > 0.0 {
+                    // Transition to GLACIER (expiration above already ran,
+                    // so expired objects are markers/gone and excluded).
+                    let tag_filter: Option<Value> = match (&rule.tag_key, &rule.tag_value) {
+                        (Some(k), Some(v)) => Some(json!({k: v})),
+                        (Some(k), None) => Some(json!({k: ""})),
+                        _ => None,
+                    };
+                    let rows = sqlx::query(
+                        "SELECT key FROM objects WHERE bucket=$1 AND key LIKE $2 ESCAPE '\\' \
+                         AND NOT is_delete_marker AND storage_class<>'GLACIER' \
+                         AND updated_at < now() - make_interval(secs => $3) \
+                         AND ($4::jsonb IS NULL OR tags @> $4) ORDER BY key",
+                    )
+                    .bind(&name).bind(&like).bind(rule.transition_days * 86400.0).bind(&tag_filter)
+                    .fetch_all(&self.db).await?;
+                    for r in rows {
+                        let key: String = r.get("key");
+                        let _ = sqlx::query(
+                            "UPDATE objects SET storage_class='GLACIER' WHERE bucket=$1 AND key=$2",
+                        ).bind(&name).bind(&key).execute(&self.db).await;
+                        let _ = sqlx::query(
+                            "UPDATE object_versions SET storage_class='GLACIER' WHERE bucket=$1 AND key=$2 \
+                             AND version_id=(SELECT version_id FROM objects WHERE bucket=$1 AND key=$2)",
+                        ).bind(&name).bind(&key).execute(&self.db).await;
+                        self.invalidate_object(&name, &key).await;
+                    }
+                }
+                if rule.noncurrent_expire_days > 0.0 {
+                    let rows = sqlx::query(
+                        "SELECT v.key, v.version_id FROM object_versions v \
+                         LEFT JOIN objects o ON o.bucket=v.bucket AND o.key=v.key \
+                         WHERE v.bucket=$1 AND v.key LIKE $2 ESCAPE '\\' \
+                           AND v.created_at < now() - make_interval(secs => $3) \
+                           AND (o.key IS NULL OR (o.version_id IS DISTINCT FROM v.version_id \
+                                AND NOT (o.version_id IS NULL AND v.version_id='null'))) \
+                         ORDER BY v.id ASC",
+                    )
+                    .bind(&name).bind(&like).bind(rule.noncurrent_expire_days * 86400.0)
+                    .fetch_all(&self.db).await?;
+                    for r in rows {
+                        let key: String = r.get("key");
+                        let vid: String = r.get("version_id");
+                        if let Ok(true) = self.delete_version(&name, &key, &vid).await {
+                            expired_versions += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Global incomplete-multipart TTL.
+        let ttl_days: f64 = std::env::var("MULTIPART_TTL_DAYS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(7.0);
+        if ttl_days > 0.0 {
+            let rows = sqlx::query(
+                "SELECT upload_id FROM multipart_uploads \
+                 WHERE created_at < now() - make_interval(secs => $1)",
+            )
+            .bind(ttl_days * 86400.0)
+            .fetch_all(&self.db).await?;
+            for r in rows {
+                self.abort_upload(&r.get::<String, _>("upload_id")).await;
+                aborted += 1;
+            }
+        }
+        self.invalidate_aggregates().await;
+        Ok((expired_objects, aborted, expired_versions))
+    }
+}
+
+// ---------- bucket policy ----------
+
+#[derive(Debug, PartialEq)]
+pub enum PolicyDecision {
+    Deny,
+    Allow,
+    None,
+}
+
+/// Glob match where `*` matches any sequence (including `/`).
+pub fn glob_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star, mut mark) = (usize::MAX, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == t[ti] {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = pi;
+            mark = ti;
+            pi += 1;
+        } else if star != usize::MAX {
+            pi = star + 1;
+            mark += 1;
+            ti = mark;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// Glob match for StringLike: `*` matches any sequence, `?` any single char.
+pub fn glob_match_like(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    // DP over (pattern pos, text pos); usernames/patterns are short.
+    let mut dp = vec![vec![false; t.len() + 1]; p.len() + 1];
+    dp[0][0] = true;
+    for i in 1..=p.len() {
+        if p[i - 1] == '*' {
+            dp[i][0] = dp[i - 1][0];
+        }
+    }
+    for i in 1..=p.len() {
+        for j in 1..=t.len() {
+            dp[i][j] = match p[i - 1] {
+                '*' => dp[i - 1][j] || dp[i][j - 1],
+                '?' => dp[i - 1][j - 1],
+                c => c == t[j - 1] && dp[i - 1][j - 1],
+            };
+        }
+    }
+    dp[p.len()][t.len()]
+}
+
+/// Request context that bucket-policy Condition blocks are evaluated
+/// against. `username` is None for anonymous requests (aws:username is
+/// then absent, so StringEquals/StringLike never match — not even "*").
+/// `source_ip` is the TCP peer address (aws:SourceIp); forwarded headers
+/// are only honoured when the operator opts in via TRUST_PROXY_HEADERS
+/// (see s3.rs), so a directly-exposed server cannot be spoofed through
+/// X-Forwarded-For. `secure_transport` is aws:SecureTransport.
+#[derive(Clone, Debug, Default)]
+pub struct PolicyContext {
+    pub username: Option<String>,
+    pub source_ip: Option<std::net::IpAddr>,
+    pub secure_transport: bool,
+}
+
+/// Normalize an IP for comparison: IPv4-mapped IPv6 (::ffff:a.b.c.d)
+/// compares as the IPv4 address, so a dual-stack listener peer matches
+/// IPv4 CIDRs in policies.
+pub fn normalize_ip(ip: std::net::IpAddr) -> std::net::IpAddr {
+    match ip {
+        std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => std::net::IpAddr::V4(v4),
+            None => ip,
+        },
+        v4 => v4,
+    }
+}
+
+/// Parse a policy IP value: a single IP or CIDR (v4 or v6). Returns
+/// (network address as integer bits, prefix length, address bits).
+fn parse_ip_or_cidr(s: &str) -> Result<(u128, u32, u32), String> {
+    let (addr_s, prefix) = match s.split_once('/') {
+        Some((a, p)) => {
+            let prefix: u32 = p
+                .trim()
+                .parse()
+                .map_err(|_| format!("invalid CIDR prefix in \"{}\"", s))?;
+            (a.trim(), Some(prefix))
+        }
+        None => (s.trim(), None),
+    };
+    let ip: std::net::IpAddr = addr_s
+        .parse()
+        .map_err(|_| format!("invalid IP address or CIDR \"{}\"", s))?;
+    let (bits, width): (u128, u32) = match normalize_ip(ip) {
+        std::net::IpAddr::V4(v4) => (u32::from(v4) as u128, 32),
+        std::net::IpAddr::V6(v6) => (u128::from(v6), 128),
+    };
+    let prefix = prefix.unwrap_or(width);
+    if prefix > width {
+        return Err(format!(
+            "CIDR prefix /{} out of range for \"{}\" (max /{})",
+            prefix, s, width
+        ));
+    }
+    Ok((bits, prefix, width))
+}
+
+fn ip_in_cidr(ip: std::net::IpAddr, cidr: &str) -> bool {
+    let Ok((net, prefix, width)) = parse_ip_or_cidr(cidr) else {
+        return false;
+    };
+    let (bits, ip_width): (u128, u32) = match normalize_ip(ip) {
+        std::net::IpAddr::V4(v4) => (u32::from(v4) as u128, 32),
+        std::net::IpAddr::V6(v6) => (u128::from(v6), 128),
+    };
+    if ip_width != width {
+        return false; // v4 peer never matches a v6 range and vice versa
+    }
+    if prefix == 0 {
+        return true;
+    }
+    let shift = width - prefix;
+    (bits >> shift) == (net >> shift)
+}
+
+/// Canonical condition operator (case-insensitive input), or None if the
+/// operator is not supported.
+fn condition_operator(name: &str) -> Option<&'static str> {
+    match name.to_ascii_lowercase().as_str() {
+        "stringequals" => Some("StringEquals"),
+        "stringlike" => Some("StringLike"),
+        "ipaddress" => Some("IpAddress"),
+        "notipaddress" => Some("NotIpAddress"),
+        "bool" => Some("Bool"),
+        _ => None,
+    }
+}
+
+/// The single condition key each operator supports here.
+fn condition_key_for(operator: &str) -> &'static str {
+    match operator {
+        "StringEquals" | "StringLike" => "aws:username",
+        "IpAddress" | "NotIpAddress" => "aws:SourceIp",
+        _ => "aws:SecureTransport",
+    }
+}
+
+const SUPPORTED_CONDITIONS: &str = "supported Condition operators: \
+    StringEquals/StringLike (aws:username), IpAddress/NotIpAddress \
+    (aws:SourceIp, CIDR or single IP), Bool (aws:SecureTransport)";
+
+/// Validate one statement's Condition block. Anything unsupported is a
+/// hard error naming what is not supported — never silently ignored,
+/// which would widen an Allow (or narrow a Deny).
+fn validate_condition(stmt_idx: usize, cond: &Value) -> Result<(), String> {
+    let ops = cond.as_object().ok_or_else(|| {
+        format!(
+            "Statement[{}].Condition must be an object {{operator: {{key: value}}}}; {}",
+            stmt_idx, SUPPORTED_CONDITIONS
+        )
+    })?;
+    if ops.is_empty() {
+        return Err(format!(
+            "Statement[{}].Condition must not be empty; {}",
+            stmt_idx, SUPPORTED_CONDITIONS
+        ));
+    }
+    for (op_name, keys) in ops {
+        let operator = condition_operator(op_name).ok_or_else(|| {
+            format!(
+                "Statement[{}].Condition operator \"{}\" is not supported; {}",
+                stmt_idx, op_name, SUPPORTED_CONDITIONS
+            )
+        })?;
+        let keys = keys.as_object().ok_or_else(|| {
+            format!(
+                "Statement[{}].Condition.{} must be an object {{key: value}}",
+                stmt_idx, op_name
+            )
+        })?;
+        if keys.is_empty() {
+            return Err(format!(
+                "Statement[{}].Condition.{} must not be empty",
+                stmt_idx, op_name
+            ));
+        }
+        let want_key = condition_key_for(operator);
+        for (key, value) in keys {
+            if !key.eq_ignore_ascii_case(want_key) {
+                return Err(format!(
+                    "Statement[{}].Condition.{} key \"{}\" is not supported (only \"{}\" is supported for {})",
+                    stmt_idx, op_name, key, want_key, operator
+                ));
+            }
+            validate_condition_value(stmt_idx, operator, key, value)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_condition_value(
+    stmt_idx: usize,
+    operator: &str,
+    key: &str,
+    value: &Value,
+) -> Result<(), String> {
+    let where_ = format!("Statement[{}].Condition.{}.{}", stmt_idx, operator, key);
+    let items: Vec<&Value> = match value {
+        Value::Array(items) => {
+            if items.is_empty() {
+                return Err(format!("{} must not be an empty array", where_));
+            }
+            items.iter().collect()
+        }
+        single => vec![single],
+    };
+    for item in items {
+        match operator {
+            "Bool" => match item {
+                Value::Bool(_) => {}
+                Value::String(s) if s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("false") => {}
+                _ => {
+                    return Err(format!(
+                        "{} value must be \"true\" or \"false\" (string or boolean), got {}",
+                        where_, item
+                    ))
+                }
+            },
+            "IpAddress" | "NotIpAddress" => {
+                let s = item.as_str().ok_or_else(|| {
+                    format!("{} value must be a CIDR/IP string, got {}", where_, item)
+                })?;
+                parse_ip_or_cidr(s)
+                    .map_err(|e| format!("{}: {}", where_, e))?;
+            }
+            _ => {
+                // StringEquals / StringLike
+                match item.as_str() {
+                    Some(s) if !s.is_empty() => {}
+                    _ => {
+                        return Err(format!(
+                            "{} value must be a non-empty string, got {}",
+                            where_, item
+                        ))
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Evaluate a Condition block: multiple operators / keys are AND, multiple
+/// values for one key are OR (NotIpAddress: the peer must be outside every
+/// listed range). A missing context value (anonymous username, unknown
+/// peer IP) makes that operator false — fail-closed for Allow. Policies
+/// are validated on save, so an unparseable stored Condition (e.g. written
+/// before validation existed) also evaluates to false rather than being
+/// ignored.
+fn condition_matches(cond: &Value, ctx: &PolicyContext) -> bool {
+    let Some(ops) = cond.as_object() else { return false };
+    if ops.is_empty() {
+        return false;
+    }
+    for (op_name, keys) in ops {
+        let Some(operator) = condition_operator(op_name) else { return false };
+        let Some(keys) = keys.as_object() else { return false };
+        if keys.is_empty() {
+            return false;
+        }
+        for (key, value) in keys {
+            if !key.eq_ignore_ascii_case(condition_key_for(operator)) {
+                return false;
+            }
+            let items: Vec<&Value> = match value {
+                Value::Array(items) => items.iter().collect(),
+                single => vec![single],
+            };
+            if items.is_empty() {
+                return false;
+            }
+            let matched = match operator {
+                "StringEquals" => match &ctx.username {
+                    Some(user) => items.iter().any(|v| v.as_str() == Some(user.as_str())),
+                    None => false,
+                },
+                "StringLike" => match &ctx.username {
+                    Some(user) => items
+                        .iter()
+                        .any(|v| v.as_str().map(|p| glob_match_like(p, user)).unwrap_or(false)),
+                    None => false,
+                },
+                "IpAddress" => match ctx.source_ip {
+                    Some(ip) => items
+                        .iter()
+                        .any(|v| v.as_str().map(|c| ip_in_cidr(ip, c)).unwrap_or(false)),
+                    None => false,
+                },
+                "NotIpAddress" => match ctx.source_ip {
+                    Some(ip) => items
+                        .iter()
+                        .all(|v| v.as_str().map(|c| !ip_in_cidr(ip, c)).unwrap_or(false)),
+                    None => false,
+                },
+                // Bool / aws:SecureTransport
+                _ => items.iter().any(|v| {
+                    let want = match v {
+                        Value::Bool(b) => Some(*b),
+                        Value::String(s) if s.eq_ignore_ascii_case("true") => Some(true),
+                        Value::String(s) if s.eq_ignore_ascii_case("false") => Some(false),
+                        _ => None,
+                    };
+                    want == Some(ctx.secure_transport)
+                }),
+            };
+            if !matched {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn string_or_array(v: &Value) -> Option<Vec<String>> {
+    match v {
+        Value::String(s) => Some(vec![s.clone()]),
+        Value::Array(items) => {
+            let mut out = Vec::new();
+            for i in items {
+                out.push(i.as_str()?.to_string());
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+/// Structural validation of a bucket policy document. Condition blocks
+/// are supported for StringEquals/StringLike (aws:username),
+/// IpAddress/NotIpAddress (aws:SourceIp) and Bool (aws:SecureTransport);
+/// any other operator/key/value is rejected rather than silently ignored
+/// (which would widen the grant).
+pub fn validate_policy(v: &Value) -> Result<(), String> {
+    validate_policy_inner(v, true)
+}
+
+/// IAM user policy: same document shape as a bucket policy but Principal
+/// is optional (the policy is attached to the user, so it is implied).
+pub fn validate_user_policy(v: &Value) -> Result<(), String> {
+    validate_policy_inner(v, false)
+}
+
+fn validate_policy_inner(v: &Value, require_principal: bool) -> Result<(), String> {
+    let obj = v.as_object().ok_or("policy must be a JSON object")?;
+    let statements = obj
+        .get("Statement")
+        .and_then(|s| s.as_array())
+        .ok_or("policy.Statement must be an array")?;
+    if statements.is_empty() {
+        return Err("policy.Statement must not be empty".to_string());
+    }
+    for (i, stmt) in statements.iter().enumerate() {
+        let s = stmt
+            .as_object()
+            .ok_or_else(|| format!("Statement[{}] must be an object", i))?;
+        match s.get("Effect").and_then(|e| e.as_str()) {
+            Some("Allow") | Some("Deny") => {}
+            _ => return Err(format!("Statement[{}].Effect must be Allow or Deny", i)),
+        }
+        if let Some(cond) = s.get("Condition") {
+            validate_condition(i, cond)?;
+        }
+        // Principal: "*" | username | {"AWS": "*" | username | [..]}
+        match s.get("Principal") {
+            Some(Value::String(_)) => {}
+            Some(Value::Object(p)) => match p.get("AWS") {
+                Some(v) if string_or_array(v).is_some() => {}
+                _ => return Err(format!("Statement[{}].Principal.AWS must be a string or string array", i)),
+            },
+            None if !require_principal => {}
+            _ => return Err(format!("Statement[{}].Principal is required (string or {{\"AWS\": ...}})", i)),
+        }
+        for field in ["Action", "Resource"] {
+            match s.get(field) {
+                Some(v) => {
+                    let items = string_or_array(v)
+                        .ok_or_else(|| format!("Statement[{}].{} must be a string or string array", i, field))?;
+                    if items.is_empty() || items.iter().any(|x| x.is_empty()) {
+                        return Err(format!("Statement[{}].{} must not be empty", i, field));
+                    }
+                }
+                None => return Err(format!("Statement[{}].{} is required", i, field)),
+            }
+        }
+    }
+    Ok(())
+}
+
+fn principal_matches(principal: &Value, who: Option<&str>) -> bool {
+    let candidates: Vec<String> = match principal {
+        Value::String(s) => vec![s.clone()],
+        Value::Object(p) => p
+            .get("AWS")
+            .and_then(string_or_array)
+            .unwrap_or_default(),
+        _ => vec![],
+    };
+    candidates.iter().any(|c| {
+        if c == "*" {
+            return true;
+        }
+        // Accept a bare username or an IAM-style arn ...:user/<name>.
+        let name = c.rsplit(":user/").next().unwrap_or(c);
+        who.map(|w| w == name).unwrap_or(false)
+    })
+}
+
+/// Evaluate a bucket policy against the request context (username is None
+/// for anonymous requests). Deny wins over Allow. Action matching is
+/// case-insensitive with `*` wildcards (s3:*, s3:Get*, *). Resource
+/// patterns are glob-matched against arn:aws:s3:::bucket[/key] and the
+/// plain bucket[/key] forms. A statement with a Condition only applies
+/// when the condition matches the context.
+pub fn policy_decision(
+    policy: Option<&Value>,
+    ctx: &PolicyContext,
+    action: &str,
+    bucket: &str,
+    key: Option<&str>,
+) -> PolicyDecision {
+    let who = ctx.username.as_deref();
+    let Some(policy) = policy else { return PolicyDecision::None };
+    let Some(statements) = policy.get("Statement").and_then(|s| s.as_array()) else {
+        return PolicyDecision::None;
+    };
+    let candidates: Vec<String> = match key {
+        Some(k) => vec![
+            format!("arn:aws:s3:::{}/{}", bucket, k),
+            format!("{}/{}", bucket, k),
+        ],
+        None => vec![
+            format!("arn:aws:s3:::{}", bucket),
+            format!("arn:aws:s3:::{}/", bucket),
+            bucket.to_string(),
+            format!("{}/", bucket),
+        ],
+    };
+    let action_l = action.to_ascii_lowercase();
+    let mut allowed = false;
+    for stmt in statements {
+        let effect = stmt.get("Effect").and_then(|e| e.as_str()).unwrap_or("");
+        let Some(principal) = stmt.get("Principal") else { continue };
+        if !principal_matches(principal, who) {
+            continue;
+        }
+        let actions = stmt.get("Action").and_then(string_or_array).unwrap_or_default();
+        if !actions
+            .iter()
+            .any(|a| glob_match(&a.to_ascii_lowercase(), &action_l))
+        {
+            continue;
+        }
+        let resources = stmt.get("Resource").and_then(string_or_array).unwrap_or_default();
+        if !resources
+            .iter()
+            .any(|r| candidates.iter().any(|c| glob_match(r, c)))
+        {
+            continue;
+        }
+        if let Some(cond) = stmt.get("Condition") {
+            if !condition_matches(cond, ctx) {
+                continue;
+            }
+        }
+        if effect == "Deny" {
+            return PolicyDecision::Deny;
+        }
+        if effect == "Allow" {
+            allowed = true;
+        }
+    }
+    if allowed {
+        PolicyDecision::Allow
+    } else {
+        PolicyDecision::None
+    }
+}
+
+/// Evaluate an IAM user policy for one action/resource. Deny wins;
+/// Allow only on an explicit matching Allow statement; anything else is
+/// None, which callers treat as implicit deny when a policy exists.
+/// Action matching is case-insensitive with `*`/`?` wildcards; Resource
+/// patterns glob-match arn:aws:s3:::bucket[/key] and bucket[/key] forms.
+pub fn user_policy_decision(
+    policy: Option<&Value>,
+    action: &str,
+    bucket: &str,
+    key: Option<&str>,
+) -> PolicyDecision {
+    let Some(policy) = policy else { return PolicyDecision::None };
+    let Some(statements) = policy.get("Statement").and_then(|s| s.as_array()) else {
+        return PolicyDecision::None;
+    };
+    let candidates: Vec<String> = match key {
+        Some(k) => vec![
+            format!("arn:aws:s3:::{}/{}", bucket, k),
+            format!("{}/{}", bucket, k),
+            // Bucket-level grant also covers its objects when the action
+            // is object-level? No: keep strict, but arn:...:bucket/*
+            // patterns already match the first candidate.
+        ],
+        None => vec![
+            format!("arn:aws:s3:::{}/", bucket).trim_end_matches('/').to_string(),
+            format!("arn:aws:s3:::{}/", bucket),
+            bucket.to_string(),
+            format!("{}/", bucket),
+        ],
+    };
+    let action_l = action.to_ascii_lowercase();
+    let mut allowed = false;
+    for stmt in statements {
+        let effect = stmt.get("Effect").and_then(|e| e.as_str()).unwrap_or("");
+        let actions = stmt.get("Action").and_then(string_or_array).unwrap_or_default();
+        if !actions.iter().any(|a| glob_match_like(&a.to_ascii_lowercase(), &action_l)) {
+            continue;
+        }
+        let resources = stmt.get("Resource").and_then(string_or_array).unwrap_or_default();
+        // For bucket-level actions also accept arn:aws:s3:::bucket/*
+        // style grants as covering the bucket itself (common authoring).
+        let bucket_star = format!("arn:aws:s3:::{}/", bucket) + "*";
+        let resource_ok = resources.iter().any(|r| {
+            candidates.iter().any(|c| glob_match_like(r, c))
+                || (key.is_none() && glob_match_like(r, &bucket_star))
+        });
+        if !resource_ok {
+            continue;
+        }
+        if effect == "Deny" {
+            return PolicyDecision::Deny;
+        }
+        if effect == "Allow" {
+            allowed = true;
+        }
+    }
+    if allowed { PolicyDecision::Allow } else { PolicyDecision::None }
+}
+
+// ---------- lifecycle rules ----------
+
+#[derive(Clone, Debug)]
+pub struct LifecycleRule {
+    pub id: String,
+    pub prefix: String,
+    pub expire_days: f64,
+    /// Calendar expiration date, normalized "YYYY-MM-DD" (UTC). When the
+    /// date is reached (00:00 UTC) matching objects expire, regardless of
+    /// age. May coexist with expire_days; either trigger expires.
+    pub expire_date: Option<String>,
+    pub abort_multipart_days: f64,
+    pub noncurrent_expire_days: f64,
+    /// Age after which live objects transition to GLACIER instead of
+    /// being deleted. Expiration wins: an object matched by an expire
+    /// trigger in the same run is deleted, never transitioned.
+    pub transition_days: f64,
+    pub tag_key: Option<String>,
+    pub tag_value: Option<String>,
+}
+
+/// Normalize an expiration date input to "YYYY-MM-DD". Accepts a plain
+/// date (YYYY-MM-DD) or an ISO 8601 date-time; a date-time must fall on
+/// UTC midnight (the S3 Expiration/Date rule — boto3 sends e.g.
+/// "2027-01-01T00:00:00.000Z"). A naive date-time is read as UTC.
+pub fn normalize_expire_date(raw: &str) -> Result<String, String> {
+    let s = raw.trim();
+    if let Ok(d) = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d") {
+        return Ok(d.format("%Y-%m-%d").to_string());
+    }
+    // RFC 3339 / ISO 8601 with offset or Z.
+    let utc = if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
+        dt.with_timezone(&Utc)
+    } else if let Ok(naive) =
+        chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f")
+    {
+        chrono::DateTime::<Utc>::from_naive_utc_and_offset(naive, Utc)
+    } else {
+        return Err(format!(
+            "expire_date \"{}\" is not a valid date (use YYYY-MM-DD or an ISO 8601 date-time at UTC midnight)",
+            raw
+        ));
+    };
+    if utc.time() != chrono::NaiveTime::default() {
+        return Err(format!(
+            "expire_date \"{}\" must be at UTC midnight (00:00:00Z), like S3 Expiration/Date",
+            raw
+        ));
+    }
+    Ok(utc.format("%Y-%m-%d").to_string())
+}
+
+fn days_value(v: f64) -> Value {
+    if v.fract() == 0.0 && v.abs() < 9e15 {
+        json!(v as i64)
+    } else {
+        json!(v)
+    }
+}
+
+impl LifecycleRule {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "id": self.id,
+            "prefix": self.prefix,
+            "expire_days": days_value(self.expire_days),
+            "expire_date": self.expire_date,
+            "abort_multipart_days": days_value(self.abort_multipart_days),
+            "noncurrent_expire_days": days_value(self.noncurrent_expire_days),
+            "transition_days": days_value(self.transition_days),
+            "tag_key": self.tag_key,
+            "tag_value": self.tag_value,
+        })
+    }
+}
+
+/// Tolerant parse of stored rules JSON (array of rule objects).
+pub fn parse_lifecycle_rules(v: &Value) -> Vec<LifecycleRule> {
+    let Some(items) = v.as_array() else { return vec![] };
+    items
+        .iter()
+        .map(|r| LifecycleRule {
+            id: r.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+            prefix: r.get("prefix").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+            expire_days: r.get("expire_days").and_then(|x| x.as_f64()).unwrap_or(0.0),
+            // Old stored rules have no expire_date; an unparseable stored
+            // value is dropped rather than expiring anything.
+            expire_date: r
+                .get("expire_date")
+                .and_then(|x| x.as_str())
+                .and_then(|s| normalize_expire_date(s).ok()),
+            abort_multipart_days: r
+                .get("abort_multipart_days")
+                .and_then(|x| x.as_f64())
+                .unwrap_or(0.0),
+            noncurrent_expire_days: r
+                .get("noncurrent_expire_days")
+                .and_then(|x| x.as_f64())
+                .unwrap_or(0.0),
+            transition_days: r
+                .get("transition_days")
+                .and_then(|x| x.as_f64())
+                .unwrap_or(0.0),
+            tag_key: r.get("tag_key").and_then(|x| x.as_str()).filter(|s| !s.is_empty()).map(|s| s.to_string()),
+            tag_value: r.get("tag_value").and_then(|x| x.as_str()).map(|s| s.to_string()),
+        })
+        .collect()
+}
+
+/// Validate + normalize a rules array from REST input. Day fields accept
+/// numbers >= 0 (fractions allowed; 0/absent disables that action).
+/// expire_date accepts YYYY-MM-DD or an ISO 8601 date-time at UTC midnight
+/// (null/absent/empty disables it) and may coexist with expire_days.
+pub fn validate_lifecycle_rules(v: &Value) -> Result<Vec<LifecycleRule>, String> {
+    let items = v.as_array().ok_or("rules must be an array")?;
+    let mut out = Vec::new();
+    for (i, r) in items.iter().enumerate() {
+        let obj = r.as_object().ok_or_else(|| format!("rules[{}] must be an object", i))?;
+        let days = |field: &str| -> Result<f64, String> {
+            match obj.get(field) {
+                None | Some(Value::Null) => Ok(0.0),
+                Some(x) => {
+                    let d = x
+                        .as_f64()
+                        .ok_or_else(|| format!("rules[{}].{} must be a number", i, field))?;
+                    if d < 0.0 {
+                        return Err(format!("rules[{}].{} must be >= 0", i, field));
+                    }
+                    Ok(d)
+                }
+            }
+        };
+        let prefix = match obj.get("prefix") {
+            None | Some(Value::Null) => String::new(),
+            Some(x) => x
+                .as_str()
+                .ok_or_else(|| format!("rules[{}].prefix must be a string", i))?
+                .to_string(),
+        };
+        let id = match obj.get("id") {
+            None | Some(Value::Null) => format!("rule-{}", i + 1),
+            Some(x) => {
+                let s = x
+                    .as_str()
+                    .ok_or_else(|| format!("rules[{}].id must be a string", i))?;
+                if s.is_empty() {
+                    format!("rule-{}", i + 1)
+                } else {
+                    s.to_string()
+                }
+            }
+        };
+        let expire_date = match obj.get("expire_date") {
+            None | Some(Value::Null) => None,
+            Some(x) => {
+                let s = x
+                    .as_str()
+                    .ok_or_else(|| format!("rules[{}].expire_date must be a string date", i))?;
+                if s.trim().is_empty() {
+                    None
+                } else {
+                    Some(
+                        normalize_expire_date(s)
+                            .map_err(|e| format!("rules[{}].{}", i, e))?,
+                    )
+                }
+            }
+        };
+        let tag_key = match obj.get("tag_key") {
+            None | Some(Value::Null) => None,
+            Some(x) => x.as_str().filter(|s| !s.trim().is_empty()).map(|s| s.trim().to_string()),
+        };
+        let tag_value = match obj.get("tag_value") {
+            None | Some(Value::Null) => None,
+            Some(x) => Some(x.as_str().ok_or_else(|| format!("rules[{}].tag_value must be a string", i))?.to_string()),
+        };
+        out.push(LifecycleRule {
+            id,
+            prefix,
+            expire_days: days("expire_days")?,
+            expire_date,
+            abort_multipart_days: days("abort_multipart_days")?,
+            noncurrent_expire_days: days("noncurrent_expire_days")?,
+            transition_days: days("transition_days")?,
+            tag_key,
+            tag_value,
+        });
+    }
+    Ok(out)
+}
+
+
+/// Stream a request body to a temp file under DATA_DIR/tmp, hashing MD5 and
+/// counting bytes. Never holds the whole body in memory.
+pub async fn stream_to_temp<S, E>(
+    state: &AppState,
+    mut stream: S,
+) -> anyhow::Result<(PathBuf, i64, String)>
+where
+    S: Stream<Item = Result<Bytes, E>> + Unpin,
+    E: std::fmt::Display,
+{
+    tokio::fs::create_dir_all(state.tmp_dir()).await?;
+    let path = state.tmp_dir().join(format!("put-{}.tmp", util::random_hex(16)));
+    let mut file = tokio::fs::File::create(&path).await?;
+    let mut hasher = Md5::new();
+    let mut size: i64 = 0;
+    let mut limiter = RateLimiter::new(state.upload_rate_bps().await);
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| anyhow::anyhow!("body stream error: {}", e))?;
+        hasher.update(&chunk);
+        size += chunk.len() as i64;
+        file.write_all(&chunk).await?;
+        limiter.wait(chunk.len()).await;
+    }
+    file.flush().await?;
+    drop(file);
+    Ok((path, size, hex::encode(hasher.finalize())))
+}
+
+/// Assemble multipart part files (in order) into one temp file, streaming.
+/// ETag follows S3: md5(concat of binary part-md5s) + "-" + part count.
+pub async fn assemble_parts(
+    state: &AppState,
+    part_paths: &[PathBuf],
+    part_etags: &[String],
+) -> anyhow::Result<(PathBuf, i64, String)> {
+    tokio::fs::create_dir_all(state.tmp_dir()).await?;
+    let path = state.tmp_dir().join(format!("assemble-{}.tmp", util::random_hex(16)));
+    let mut out = tokio::fs::File::create(&path).await?;
+    let mut size: i64 = 0;
+    for p in part_paths {
+        let mut f = tokio::fs::File::open(p).await?;
+        size += tokio::io::copy(&mut f, &mut out).await? as i64;
+    }
+    out.flush().await?;
+    drop(out);
+    let mut concat: Vec<u8> = Vec::new();
+    for e in part_etags {
+        let clean = e.trim_matches('"');
+        if let Ok(bin) = hex::decode(clean) {
+            concat.extend_from_slice(&bin);
+        }
+    }
+    let etag = format!("{}-{}", hex::encode(Md5::digest(&concat)), part_paths.len());
+    Ok((path, size, etag))
+}
+
+/// Streaming file copy to a fresh temp file; returns (path, size, md5 hex).
+pub async fn copy_to_temp(state: &AppState, src: &Path) -> anyhow::Result<(PathBuf, i64, String)> {
+    tokio::fs::create_dir_all(state.tmp_dir()).await?;
+    let path = state.tmp_dir().join(format!("copy-{}.tmp", util::random_hex(16)));
+    let mut input = tokio::fs::File::open(src).await?;
+    let mut out = tokio::fs::File::create(&path).await?;
+    let mut hasher = Md5::new();
+    let mut size: i64 = 0;
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        use tokio::io::AsyncReadExt;
+        let n = input.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        size += n as i64;
+        out.write_all(&buf[..n]).await?;
+    }
+    out.flush().await?;
+    Ok((path, size, hex::encode(hasher.finalize())))
+}
+
+/// Like stream_to_temp, but decodes `aws-chunked` content-encoding
+/// (STREAMING-AWS4-HMAC-SHA256-PAYLOAD) used by aws-cli / some SDKs for
+/// large uploads: "<hex-size>;chunk-signature=...\r\n<data>\r\n" frames
+/// terminated by a 0-size chunk + trailers. Chunk signatures are not
+/// re-verified (the outer SigV4 signature already authenticated the request).
+pub async fn stream_to_temp_aws_chunked<S, E>(
+    state: &AppState,
+    mut stream: S,
+) -> anyhow::Result<(PathBuf, i64, String)>
+where
+    S: Stream<Item = Result<Bytes, E>> + Unpin,
+    E: std::fmt::Display,
+{
+    tokio::fs::create_dir_all(state.tmp_dir()).await?;
+    let path = state.tmp_dir().join(format!("put-{}.tmp", util::random_hex(16)));
+    let mut file = tokio::fs::File::create(&path).await?;
+    let mut hasher = Md5::new();
+    let mut size: i64 = 0;
+    let mut buf: Vec<u8> = Vec::new();
+    let mut eof = false;
+    let mut limiter = RateLimiter::new(state.upload_rate_bps().await);
+
+    // Fill buf until `pred` holds or EOF. Returns false on EOF.
+    macro_rules! fill_until {
+        ($pred:expr) => {{
+            let mut ok = $pred(&buf);
+            while !ok && !eof {
+                match stream.next().await {
+                    Some(Ok(chunk)) => buf.extend_from_slice(&chunk),
+                    Some(Err(e)) => {
+                        return Err(anyhow::anyhow!("body stream error: {}", e));
+                    }
+                    None => eof = true,
+                }
+                ok = $pred(&buf);
+            }
+            ok
+        }};
+    }
+
+    loop {
+        // Chunk-size line.
+        if !fill_until!(|b: &Vec<u8>| b.windows(2).any(|w| w == b"\r\n")) {
+            break; // EOF without terminator: accept what we have
+        }
+        let line_end = buf.windows(2).position(|w| w == b"\r\n").unwrap();
+        let line = String::from_utf8_lossy(&buf[..line_end]).into_owned();
+        buf.drain(..line_end + 2);
+        let size_str = line.split(';').next().unwrap_or("").trim();
+        let chunk_size = usize::from_str_radix(size_str, 16)
+            .map_err(|_| anyhow::anyhow!("invalid aws-chunked size line: {}", line))?;
+        if chunk_size == 0 {
+            break; // trailers (checksums) ignored
+        }
+        // Chunk data + trailing CRLF.
+        fill_until!(|b: &Vec<u8>| b.len() >= chunk_size + 2);
+        if buf.len() < chunk_size {
+            return Err(anyhow::anyhow!("truncated aws-chunked body"));
+        }
+        let data: Vec<u8> = buf.drain(..chunk_size).collect();
+        hasher.update(&data);
+        size += data.len() as i64;
+        file.write_all(&data).await?;
+        limiter.wait(data.len()).await;
+        if buf.len() >= 2 && &buf[..2] == b"\r\n" {
+            buf.drain(..2);
+        }
+    }
+    file.flush().await?;
+    drop(file);
+    Ok((path, size, hex::encode(hasher.finalize())))
+}
+
+/// True when the request body uses aws-chunked streaming encoding.
+pub fn is_aws_chunked(headers: &axum::http::HeaderMap) -> bool {
+    let enc = headers
+        .get("content-encoding")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let sha = headers
+        .get("x-amz-content-sha256")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    enc.contains("aws-chunked") || sha.starts_with("STREAMING-")
+}
+
+// ---------- v3 features: quota/lock hooks, SSE, audit, webhook,
+// replication, usage snapshots, zip streaming, CORS helpers ----------
+
+#[derive(Clone, Default)]
+pub struct FinalizeOpts {
+    pub tags: Option<Value>,
+    pub retain_until: Option<DateTime<Utc>>,
+    pub legal_hold: Option<bool>,
+    pub from_replication: bool,
+    pub storage_class: Option<String>,
+    pub restore_until: Option<DateTime<Utc>>,
+    pub acl: Option<String>,
+}
+
+const SSE_MAGIC: &[u8; 8] = b"OSENC001";
+const SSE_CHUNK: usize = 1024 * 1024;
+
+impl AppState {
+    pub async fn get_setting(&self, key: &str) -> Option<String> {
+        sqlx::query_scalar::<_, String>("SELECT value FROM system_settings WHERE key=$1")
+            .bind(key)
+            .fetch_optional(&self.db)
+            .await
+            .ok()
+            .flatten()
+    }
+
+    pub async fn set_setting(&self, key: &str, value: &str) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "INSERT INTO system_settings(key,value) VALUES($1,$2) \
+             ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value",
+        )
+        .bind(key)
+        .bind(value)
+        .execute(&self.db)
+        .await?;
+        Ok(())
+    }
+
+    /// SSE data key: generated once and persisted in system_settings so
+    /// encrypted blobs stay readable across restarts. Never rotated here.
+    pub async fn ensure_sse_key(&self) -> anyhow::Result<[u8; 32]> {
+        {
+            let cached = *self.sse_key.read().unwrap();
+            if let Some(k) = cached {
+                return Ok(k);
+            }
+        }
+        if let Some(existing) = self.get_setting("sse_key").await {
+            if let Ok(bytes) = hex::decode(existing.trim()) {
+                if bytes.len() == 32 {
+                    let mut k = [0u8; 32];
+                    k.copy_from_slice(&bytes);
+                    *self.sse_key.write().unwrap() = Some(k);
+                    return Ok(k);
+                }
+            }
+        }
+        let candidate = util::random_hex(32);
+        // Insert-if-absent so concurrent first writes converge on one key.
+        let _ = sqlx::query(
+            "INSERT INTO system_settings(key,value) VALUES('sse_key',$1) ON CONFLICT(key) DO NOTHING",
+        )
+        .bind(&candidate)
+        .execute(&self.db)
+        .await;
+        let stored = self
+            .get_setting("sse_key")
+            .await
+            .ok_or_else(|| anyhow::anyhow!("failed to persist SSE key"))?;
+        let bytes = hex::decode(stored.trim())?;
+        anyhow::ensure!(bytes.len() == 32, "stored SSE key has wrong length");
+        let mut k = [0u8; 32];
+        k.copy_from_slice(&bytes);
+        *self.sse_key.write().unwrap() = Some(k);
+        Ok(k)
+    }
+
+    /// Encrypt a plaintext temp file into a new temp file:
+    /// magic(8) || nonce_prefix(8) || per 1MiB chunk: u32be ct_len || ct.
+    /// Chunk nonce = nonce_prefix || u32be counter.
+    pub async fn encrypt_file_to_temp(&self, src: &Path) -> anyhow::Result<PathBuf> {
+        use aes_gcm::aead::{Aead, KeyInit};
+        use tokio::io::AsyncReadExt;
+        let key = self.ensure_sse_key().await?;
+        tokio::fs::create_dir_all(self.tmp_dir()).await?;
+        let path = self.tmp_dir().join(format!("enc-{}.tmp", util::random_hex(16)));
+        let mut input = tokio::fs::File::open(src).await?;
+        let mut out = tokio::fs::File::create(&path).await?;
+        let nonce_prefix: [u8; 8] = rand::random();
+        out.write_all(SSE_MAGIC).await?;
+        out.write_all(&nonce_prefix).await?;
+        let mut counter: u32 = 0;
+        let mut buf = vec![0u8; SSE_CHUNK];
+        loop {
+            let mut filled = 0usize;
+            while filled < SSE_CHUNK {
+                let n = input.read(&mut buf[filled..]).await?;
+                if n == 0 {
+                    break;
+                }
+                filled += n;
+            }
+            if filled == 0 {
+                break;
+            }
+            let mut nonce = [0u8; 12];
+            nonce[..8].copy_from_slice(&nonce_prefix);
+            nonce[8..].copy_from_slice(&counter.to_be_bytes());
+            // Cipher created/dropped synchronously so the future stays Send.
+            let ct = {
+                let cipher = aes_gcm::Aes256Gcm::new(
+                    aes_gcm::Key::<aes_gcm::Aes256Gcm>::from_slice(&key),
+                );
+                cipher
+                    .encrypt(aes_gcm::Nonce::from_slice(&nonce), &buf[..filled])
+                    .map_err(|_| anyhow::anyhow!("SSE encrypt failed"))?
+            };
+            out.write_all(&(ct.len() as u32).to_be_bytes()).await?;
+            out.write_all(&ct).await?;
+            counter += 1;
+            if filled < SSE_CHUNK {
+                break;
+            }
+        }
+        out.flush().await?;
+        Ok(path)
+    }
+
+    /// Plaintext byte stream for an object (decrypting when needed),
+    /// optionally restricted to an inclusive byte range.
+    pub async fn object_body_stream(
+        &self,
+        meta: &ObjectMeta,
+        range: Option<(i64, i64)>,
+    ) -> anyhow::Result<std::pin::Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + Send>>> {
+        use tokio::io::{AsyncReadExt, AsyncSeekExt};
+        let (start, end) = range.unwrap_or((0, meta.size - 1));
+        if meta.size == 0 || end < start {
+            return Ok(Box::pin(futures::stream::empty()));
+        }
+        let mut file = tokio::fs::File::open(self.object_abs_path(&meta.storage_path)).await?;
+        if !meta.encrypted {
+            file.seek(std::io::SeekFrom::Start(start as u64)).await?;
+            let len = (end - start + 1) as u64;
+            return Ok(Box::pin(tokio_util::io::ReaderStream::new(file.take(len))));
+        }
+        // Encrypted: verify header, seek to the chunk containing `start`.
+        let mut header = [0u8; 16];
+        file.read_exact(&mut header).await?;
+        anyhow::ensure!(&header[..8] == SSE_MAGIC, "corrupt encrypted blob (bad magic)");
+        let nonce_prefix: [u8; 8] = header[8..16].try_into().unwrap();
+        let key = self.ensure_sse_key().await?;
+        let first_chunk = (start as usize) / SSE_CHUNK;
+        // Each full chunk on disk: 4-byte len + chunk + 16-byte tag.
+        let chunk_disk = (4 + SSE_CHUNK + 16) as u64;
+        file.seek(std::io::SeekFrom::Start(16 + first_chunk as u64 * chunk_disk)).await?;
+        struct St {
+            file: tokio::fs::File,
+            key: [u8; 32],
+            nonce_prefix: [u8; 8],
+            counter: u32,
+            skip: usize,
+            remaining: i64,
+            done: bool,
+        }
+        let st = St {
+            file,
+            key,
+            nonce_prefix,
+            counter: first_chunk as u32,
+            skip: (start as usize) % SSE_CHUNK,
+            remaining: end - start + 1,
+            done: false,
+        };
+        let stream = futures::stream::unfold(st, |mut st| async move {
+            use aes_gcm::aead::{Aead, KeyInit};
+            use tokio::io::AsyncReadExt;
+            if st.done || st.remaining <= 0 {
+                return None;
+            }
+            let mut len_buf = [0u8; 4];
+            if st.file.read_exact(&mut len_buf).await.is_err() {
+                st.done = true;
+                return Some((Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "truncated encrypted blob")), st));
+            }
+            let ct_len = u32::from_be_bytes(len_buf) as usize;
+            let mut ct = vec![0u8; ct_len];
+            if st.file.read_exact(&mut ct).await.is_err() {
+                st.done = true;
+                return Some((Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "truncated encrypted blob")), st));
+            }
+            let cipher = aes_gcm::Aes256Gcm::new(aes_gcm::Key::<aes_gcm::Aes256Gcm>::from_slice(&st.key));
+            let mut nonce = [0u8; 12];
+            nonce[..8].copy_from_slice(&st.nonce_prefix);
+            nonce[8..].copy_from_slice(&st.counter.to_be_bytes());
+            st.counter += 1;
+            match cipher.decrypt(aes_gcm::Nonce::from_slice(&nonce), ct.as_ref()) {
+                Ok(mut pt) => {
+                    if st.skip > 0 {
+                        let skip = st.skip.min(pt.len());
+                        pt.drain(..skip);
+                        st.skip = 0;
+                    }
+                    if (pt.len() as i64) > st.remaining {
+                        pt.truncate(st.remaining as usize);
+                    }
+                    st.remaining -= pt.len() as i64;
+                    if pt.is_empty() {
+                        st.done = true;
+                        return None;
+                    }
+                    Some((Ok(Bytes::from(pt)), st))
+                }
+                Err(_) => {
+                    st.done = true;
+                    Some((Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "SSE decrypt failed")), st))
+                }
+            }
+        });
+        Ok(Box::pin(stream))
+    }
+
+    /// Copy an object's plaintext to a fresh temp file (decrypt-aware).
+    pub async fn copy_object_to_temp(&self, meta: &ObjectMeta) -> anyhow::Result<(PathBuf, i64, String)> {
+        tokio::fs::create_dir_all(self.tmp_dir()).await?;
+        let path = self.tmp_dir().join(format!("copy-{}.tmp", util::random_hex(16)));
+        let mut out = tokio::fs::File::create(&path).await?;
+        let mut hasher = Md5::new();
+        let mut size: i64 = 0;
+        let mut stream = self.object_body_stream(meta, None).await?;
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk?;
+            hasher.update(&chunk);
+            size += chunk.len() as i64;
+            out.write_all(&chunk).await?;
+        }
+        out.flush().await?;
+        Ok((path, size, hex::encode(hasher.finalize())))
+    }
+
+    /// Audit log insert (fire-and-forget; never blocks the operation).
+    pub fn audit(&self, action: &str, target: &str, detail: &str) {
+        let (actor, ip) = audit_actor_ip();
+        let db = self.db.clone();
+        let (action, target, detail) = (action.to_string(), target.to_string(), detail.to_string());
+        tokio::spawn(async move {
+            let _ = sqlx::query(
+                "INSERT INTO audit_log(actor,action,target,ip,detail) VALUES($1,$2,$3,$4,$5)",
+            )
+            .bind(&actor)
+            .bind(&action)
+            .bind(&target)
+            .bind(&ip)
+            .bind(&detail)
+            .execute(&db)
+            .await;
+        });
+    }
+
+    /// Webhook notification for put/delete (async, failures only logged).
+    pub async fn notify_event(&self, bucket: &str, event: &str, key: &str, size: i64, etag: &str) {
+        let Ok(Some(info)) = self.get_bucket(bucket).await else { return };
+        let Some(cfg) = info.notification else { return };
+        let url = cfg.get("url").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        if url.is_empty() {
+            return;
+        }
+        let events: Vec<String> = cfg
+            .get("events")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|e| e.as_str().map(|s| s.to_string())).collect())
+            .unwrap_or_else(|| vec!["put".to_string(), "delete".to_string()]);
+        if !events.iter().any(|e| e == event) {
+            return;
+        }
+        let payload = json!({
+            "event": event, "bucket": bucket, "key": key,
+            "size": size, "etag": etag, "time": util::iso8601(Utc::now()),
+        });
+        tokio::spawn(async move {
+            let client = match reqwest::Client::builder()
+                .timeout(Duration::from_secs(10))
+                .build()
+            {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("webhook client error: {}", e);
+                    return;
+                }
+            };
+            match client.post(&url).json(&payload).send().await {
+                Ok(resp) if resp.status().is_success() => {}
+                Ok(resp) => eprintln!("webhook {} -> HTTP {}", url, resp.status()),
+                Err(e) => eprintln!("webhook {} failed: {}", url, e),
+            }
+        });
+    }
+
+    /// Post-write hooks: webhook + replication to the target bucket.
+    /// Boxed return breaks the finalize -> replication -> finalize
+    /// recursive async type (which otherwise is !Send / infinite).
+    pub fn after_put_hooks<'a>(
+        &'a self,
+        bucket: &'a str,
+        meta: &'a ObjectMeta,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move { self.after_put_hooks_inner(bucket, meta).await })
+    }
+
+    async fn after_put_hooks_inner(&self, bucket: &str, meta: &ObjectMeta) {
+        self.notify_event(bucket, "put", &meta.key, meta.size, &meta.etag).await;
+        let Ok(Some(info)) = self.get_bucket(bucket).await else { return };
+        let Some(cfg) = info.replication else { return };
+        if cfg.get("enabled").and_then(|v| v.as_bool()) == Some(false) {
+            return;
+        }
+        let target = cfg.get("target_bucket").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let prefix = cfg.get("prefix").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        if target.is_empty() || target == bucket || !meta.key.starts_with(&prefix) {
+            return;
+        }
+        let state = self.clone();
+        let meta = meta.clone();
+        let src_bucket = bucket.to_string();
+        tokio::spawn(async move {
+            let result = async {
+                anyhow::ensure!(
+                    state.bucket_exists(&target).await?,
+                    "replication target bucket {} does not exist",
+                    target
+                );
+                let (tmp, size, _md5) = state.copy_object_to_temp(&meta).await?;
+                let opts = FinalizeOpts {
+                    tags: Some(meta.tags.clone()),
+                    from_replication: true,
+                    storage_class: Some(meta.storage_class.clone()),
+                    restore_until: meta.restore_until,
+                    acl: Some(meta.acl.clone()),
+                    ..Default::default()
+                };
+                // Boxed: breaks the finalize -> replication -> finalize
+                // recursive async type.
+                Box::pin(state.finalize_object_ex(
+                    &target, &meta.key, &tmp, size, &meta.etag, &meta.content_type, &meta.metadata, &opts,
+                ))
+                .await?;
+                Ok::<(), anyhow::Error>(())
+            }
+            .await;
+            if let Err(e) = result {
+                eprintln!("replication {}/{} -> {} failed: {}", src_bucket, meta.key, target, e);
+            }
+        });
+    }
+
+    pub async fn take_usage_snapshot(&self) -> anyhow::Result<()> {
+        sqlx::query(
+            "INSERT INTO usage_snapshots(total_bytes,objects,buckets) SELECT \
+               coalesce((SELECT sum(size) FROM objects WHERE NOT is_delete_marker),0), \
+               (SELECT count(*) FROM objects WHERE NOT is_delete_marker), \
+               (SELECT count(*) FROM buckets)",
+        )
+        .execute(&self.db)
+        .await?;
+        // Per-bucket breakdown for /api/stats/history?bucket= and lens.
+        let _ = sqlx::query(
+            "INSERT INTO usage_bucket_snapshots(bucket,total_bytes,objects) \
+             SELECT b.name, coalesce(sum(o.size),0)::bigint, count(o.key) \
+             FROM buckets b LEFT JOIN objects o ON o.bucket=b.name AND NOT o.is_delete_marker \
+             GROUP BY b.name",
+        )
+        .execute(&self.db)
+        .await;
+        Ok(())
+    }
+}
+
+/// Parse an x-amz-tagging header value ("k1=v1&k2=v2") into a JSON object.
+pub fn parse_tagging_header(raw: &str) -> Value {
+    let mut map = serde_json::Map::new();
+    for pair in raw.split('&').filter(|s| !s.is_empty()) {
+        let (k, v) = match pair.split_once('=') {
+            Some((k, v)) => (k, v),
+            None => (pair, ""),
+        };
+        map.insert(util::percent_decode(k, true), json!(util::percent_decode(v, true)));
+    }
+    Value::Object(map)
+}
+
+pub fn tags_to_header(tags: &Value) -> String {
+    match tags.as_object() {
+        Some(map) => map
+            .iter()
+            .map(|(k, v)| {
+                format!(
+                    "{}={}",
+                    util::aws_uri_encode(k, true),
+                    util::aws_uri_encode(v.as_str().unwrap_or(""), true)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("&"),
+        None => String::new(),
+    }
+}
+
+/// Find the CORS rule matching an Origin (+ optional preflight method).
+/// Returns (allow_origin_value, rule) when matched.
+pub fn cors_match<'a>(cors: Option<&'a Value>, origin: &str, method: Option<&str>) -> Option<(String, &'a Value)> {
+    let rules = cors?.as_array()?;
+    for rule in rules {
+        let origins: Vec<&str> = rule
+            .get("allowed_origins")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|o| o.as_str()).collect())
+            .unwrap_or_default();
+        let origin_ok = origins.iter().any(|o| *o == "*" || *o == origin);
+        if !origin_ok {
+            continue;
+        }
+        if let Some(m) = method {
+            let methods: Vec<&str> = rule
+                .get("allowed_methods")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|o| o.as_str()).collect())
+                .unwrap_or_default();
+            if !methods.iter().any(|x| x.eq_ignore_ascii_case(m)) {
+                continue;
+            }
+        }
+        let allow = if origins.iter().any(|o| *o == "*") {
+            "*".to_string()
+        } else {
+            origin.to_string()
+        };
+        return Some((allow, rule));
+    }
+    None
+}
+
+fn crc32(data: &[u8], mut crc: u32) -> u32 {
+    const TABLE: [u32; 256] = {
+        let mut table = [0u32; 256];
+        let mut i = 0;
+        while i < 256 {
+            let mut c = i as u32;
+            let mut k = 0;
+            while k < 8 {
+                c = if c & 1 != 0 { 0xEDB88320 ^ (c >> 1) } else { c >> 1 };
+                k += 1;
+            }
+            table[i] = c;
+            i += 1;
+        }
+        table
+    };
+    crc = !crc;
+    for &b in data {
+        crc = TABLE[((crc ^ b as u32) & 0xff) as usize] ^ (crc >> 8);
+    }
+    !crc
+}
+
+
+// ---------- v4: rate limiting, ZIP64, S3 Select, disk usage ----------
+
+impl AppState {
+    pub async fn setting_f64(&self, key: &str, default: f64) -> f64 {
+        self.get_setting(key).await
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .unwrap_or(default)
+    }
+    pub async fn setting_i64(&self, key: &str, default: i64) -> i64 {
+        self.get_setting(key).await
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .unwrap_or(default)
+    }
+    /// Upload cap in bytes/sec (setting upload_rate_mbps, MiB/s; 0 = off).
+    pub async fn upload_rate_bps(&self) -> f64 {
+        let mbps = self.setting_f64("upload_rate_mbps", 0.0).await;
+        if mbps > 0.0 { mbps * 1024.0 * 1024.0 } else { 0.0 }
+    }
+    pub async fn download_rate_bps(&self) -> f64 {
+        let mbps = self.setting_f64("download_rate_mbps", 0.0).await;
+        if mbps > 0.0 { mbps * 1024.0 * 1024.0 } else { 0.0 }
+    }
+}
+
+/// Per-connection token-bucket style limiter: bytes are accounted against
+/// elapsed time since the first byte; the caller sleeps when ahead.
+pub struct RateLimiter {
+    rate_bps: f64,
+    start: Option<std::time::Instant>,
+    bytes: u64,
+}
+
+impl RateLimiter {
+    pub fn new(rate_bps: f64) -> Self {
+        RateLimiter { rate_bps, start: None, bytes: 0 }
+    }
+    pub async fn wait(&mut self, n: usize) {
+        if self.rate_bps <= 0.0 || n == 0 {
+            return;
+        }
+        let start = *self.start.get_or_insert_with(std::time::Instant::now);
+        self.bytes += n as u64;
+        let target = Duration::from_secs_f64(self.bytes as f64 / self.rate_bps);
+        let elapsed = start.elapsed();
+        if target > elapsed {
+            tokio::time::sleep(target - elapsed).await;
+        }
+    }
+}
+
+pub type ByteStream =
+    std::pin::Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + Send>>;
+
+/// Wrap a download stream with the configured per-connection rate cap,
+/// splitting large chunks so pacing stays smooth.
+pub async fn throttled_download_stream(state: &AppState, stream: ByteStream) -> ByteStream {
+    let rate = state.download_rate_bps().await;
+    if rate <= 0.0 {
+        return stream;
+    }
+    struct St {
+        stream: ByteStream,
+        queue: std::collections::VecDeque<Bytes>,
+        limiter: RateLimiter,
+        done: bool,
+    }
+    let st = St { stream, queue: Default::default(), limiter: RateLimiter::new(rate), done: false };
+    Box::pin(futures::stream::unfold(st, |mut st| async move {
+        loop {
+            if let Some(piece) = st.queue.pop_front() {
+                st.limiter.wait(piece.len()).await;
+                return Some((Ok(piece), st));
+            }
+            if st.done {
+                return None;
+            }
+            match st.stream.next().await {
+                Some(Ok(bytes)) => {
+                    let mut offset = 0;
+                    while offset < bytes.len() {
+                        let end = (offset + 64 * 1024).min(bytes.len());
+                        st.queue.push_back(bytes.slice(offset..end));
+                        offset = end;
+                    }
+                    if bytes.is_empty() {
+                        continue;
+                    }
+                }
+                Some(Err(e)) => {
+                    st.done = true;
+                    return Some((Err(e), st));
+                }
+                None => {
+                    st.done = true;
+                    return None;
+                }
+            }
+        }
+    }))
+}
+
+/// Filesystem usage of the volume holding `path` via statvfs.
+/// Returns (used_percent, used_bytes, total_bytes).
+pub fn disk_usage(path: &Path) -> Option<(f64, u64, u64)> {
+    use std::os::unix::ffi::OsStrExt;
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
+    if rc != 0 {
+        return None;
+    }
+    let block = stat.f_frsize as u64;
+    let total = stat.f_blocks as u64 * block;
+    let avail = stat.f_bavail as u64 * block;
+    let free = stat.f_bfree as u64 * block;
+    if total == 0 {
+        return None;
+    }
+    let used = total.saturating_sub(free);
+    // Percent like df: used / (used + available).
+    let denom = used + avail;
+    let pct = if denom > 0 { used as f64 * 100.0 / denom as f64 } else { 0.0 };
+    Some((pct, used, total))
+}
+
+// ---------- ZIP (store method, data descriptors, ZIP64 when needed) ----------
+
+pub enum ZipEntryData {
+    Object(ObjectMeta),
+    Bytes(Vec<u8>),
+}
+
+impl ZipEntryData {
+    fn size(&self) -> u64 {
+        match self {
+            ZipEntryData::Object(m) => m.size.max(0) as u64,
+            ZipEntryData::Bytes(b) => b.len() as u64,
+        }
+    }
+}
+
+const ZIP64_LIMIT: u64 = 0xFFFF_FFF0;
+
+async fn write_zip<W: tokio::io::AsyncWrite + Unpin>(
+    state: &AppState,
+    entries: &[(String, ZipEntryData)],
+    writer: &mut W,
+) -> std::io::Result<()> {
+    let mut central: Vec<u8> = Vec::new();
+    let mut offset: u64 = 0;
+    for (name, data) in entries {
+        let name = name.replace('\\', "/");
+        let name = name.trim_start_matches('/').replace("../", "");
+        let name_bytes = name.as_bytes();
+        let local_offset = offset;
+        let size = data.size();
+        let zip64 = size >= ZIP64_LIMIT || local_offset >= ZIP64_LIMIT;
+        let version: u16 = if zip64 { 45 } else { 20 };
+        let mut header = Vec::with_capacity(30 + name_bytes.len() + 20);
+        header.extend_from_slice(&0x04034b50u32.to_le_bytes());
+        header.extend_from_slice(&version.to_le_bytes());
+        header.extend_from_slice(&0x0808u16.to_le_bytes()); // UTF-8 + data descriptor
+        header.extend_from_slice(&0u16.to_le_bytes()); // store
+        header.extend_from_slice(&0u16.to_le_bytes()); // time
+        header.extend_from_slice(&0x21u16.to_le_bytes()); // date 1980-01-01
+        header.extend_from_slice(&0u32.to_le_bytes()); // crc (descriptor)
+        if zip64 {
+            header.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+            header.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        } else {
+            header.extend_from_slice(&0u32.to_le_bytes());
+            header.extend_from_slice(&0u32.to_le_bytes());
+        }
+        header.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        if zip64 {
+            // ZIP64 extra: uncompressed size, compressed size.
+            header.extend_from_slice(&20u16.to_le_bytes());
+            header.extend_from_slice(&0x0001u16.to_le_bytes());
+            header.extend_from_slice(&16u16.to_le_bytes());
+            header.extend_from_slice(&size.to_le_bytes());
+            header.extend_from_slice(&size.to_le_bytes());
+        } else {
+            header.extend_from_slice(&0u16.to_le_bytes());
+        }
+        header.extend_from_slice(name_bytes);
+        writer.write_all(&header).await?;
+        offset += header.len() as u64;
+
+        let mut crc: u32 = 0;
+        let mut written: u64 = 0;
+        match data {
+            ZipEntryData::Bytes(bytes) => {
+                crc = crc32(bytes, crc);
+                written = bytes.len() as u64;
+                writer.write_all(bytes).await?;
+            }
+            ZipEntryData::Object(meta) => match state.object_body_stream(meta, None).await {
+                Ok(mut stream) => {
+                    while let Some(chunk) = stream.next().await {
+                        match chunk {
+                            Ok(bytes) => {
+                                crc = crc32(&bytes, crc);
+                                written += bytes.len() as u64;
+                                writer.write_all(&bytes).await?;
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                }
+                Err(e) => eprintln!("zip: cannot read {}/{}: {}", meta.bucket, meta.key, e),
+            },
+        }
+        offset += written;
+
+        let mut desc = Vec::with_capacity(24);
+        desc.extend_from_slice(&0x08074b50u32.to_le_bytes());
+        desc.extend_from_slice(&crc.to_le_bytes());
+        if zip64 || written >= ZIP64_LIMIT {
+            desc.extend_from_slice(&written.to_le_bytes());
+            desc.extend_from_slice(&written.to_le_bytes());
+        } else {
+            desc.extend_from_slice(&(written as u32).to_le_bytes());
+            desc.extend_from_slice(&(written as u32).to_le_bytes());
+        }
+        writer.write_all(&desc).await?;
+        offset += desc.len() as u64;
+
+        // Central directory entry; ZIP64 extra carries, in order, the
+        // fields saturated to 0xFFFFFFFF (uncompressed, compressed, offset).
+        let need_size64 = written >= ZIP64_LIMIT;
+        let need_offset64 = local_offset >= ZIP64_LIMIT;
+        let cen_zip64 = need_size64 || need_offset64;
+        let mut extra: Vec<u8> = Vec::new();
+        if cen_zip64 {
+            let mut body: Vec<u8> = Vec::new();
+            if need_size64 {
+                body.extend_from_slice(&written.to_le_bytes());
+                body.extend_from_slice(&written.to_le_bytes());
+            }
+            if need_offset64 {
+                body.extend_from_slice(&local_offset.to_le_bytes());
+            }
+            extra.extend_from_slice(&0x0001u16.to_le_bytes());
+            extra.extend_from_slice(&(body.len() as u16).to_le_bytes());
+            extra.extend_from_slice(&body);
+        }
+        let mut cen = Vec::with_capacity(46 + name_bytes.len() + extra.len());
+        cen.extend_from_slice(&0x02014b50u32.to_le_bytes());
+        cen.extend_from_slice(&(if cen_zip64 { 45u16 } else { 20u16 }).to_le_bytes());
+        cen.extend_from_slice(&(if cen_zip64 { 45u16 } else { 20u16 }).to_le_bytes());
+        cen.extend_from_slice(&0x0808u16.to_le_bytes());
+        cen.extend_from_slice(&0u16.to_le_bytes());
+        cen.extend_from_slice(&0u16.to_le_bytes());
+        cen.extend_from_slice(&0x21u16.to_le_bytes());
+        cen.extend_from_slice(&crc.to_le_bytes());
+        if need_size64 {
+            cen.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+            cen.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        } else {
+            cen.extend_from_slice(&(written as u32).to_le_bytes());
+            cen.extend_from_slice(&(written as u32).to_le_bytes());
+        }
+        cen.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        cen.extend_from_slice(&(extra.len() as u16).to_le_bytes());
+        cen.extend_from_slice(&0u16.to_le_bytes()); // comment
+        cen.extend_from_slice(&0u16.to_le_bytes()); // disk
+        cen.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
+        cen.extend_from_slice(&0u32.to_le_bytes()); // external attrs
+        if need_offset64 {
+            cen.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        } else {
+            cen.extend_from_slice(&(local_offset as u32).to_le_bytes());
+        }
+        cen.extend_from_slice(name_bytes);
+        cen.extend_from_slice(&extra);
+        central.extend_from_slice(&cen);
+    }
+    let central_offset = offset;
+    writer.write_all(&central).await?;
+    let count = entries.len() as u64;
+    let central_size = central.len() as u64;
+    let need_zip64_eocd =
+        count >= 0xFFFF || central_size >= ZIP64_LIMIT || central_offset >= ZIP64_LIMIT;
+    if need_zip64_eocd {
+        let zip64_eocd_offset = central_offset + central_size;
+        let mut z = Vec::with_capacity(56);
+        z.extend_from_slice(&0x06064b50u32.to_le_bytes());
+        z.extend_from_slice(&44u64.to_le_bytes()); // size of record after this field
+        z.extend_from_slice(&45u16.to_le_bytes()); // version made by
+        z.extend_from_slice(&45u16.to_le_bytes()); // version needed
+        z.extend_from_slice(&0u32.to_le_bytes()); // disk
+        z.extend_from_slice(&0u32.to_le_bytes()); // central disk
+        z.extend_from_slice(&count.to_le_bytes());
+        z.extend_from_slice(&count.to_le_bytes());
+        z.extend_from_slice(&central_size.to_le_bytes());
+        z.extend_from_slice(&central_offset.to_le_bytes());
+        writer.write_all(&z).await?;
+        let mut loc = Vec::with_capacity(20);
+        loc.extend_from_slice(&0x07064b50u32.to_le_bytes());
+        loc.extend_from_slice(&0u32.to_le_bytes());
+        loc.extend_from_slice(&zip64_eocd_offset.to_le_bytes());
+        loc.extend_from_slice(&1u32.to_le_bytes()); // total disks
+        writer.write_all(&loc).await?;
+    }
+    let mut end = Vec::with_capacity(22);
+    end.extend_from_slice(&0x06054b50u32.to_le_bytes());
+    end.extend_from_slice(&0u16.to_le_bytes());
+    end.extend_from_slice(&0u16.to_le_bytes());
+    let sat16 = |v: u64| if v >= 0xFFFF { 0xFFFFu16 } else { v as u16 };
+    let sat32 = |v: u64| if v >= ZIP64_LIMIT { 0xFFFF_FFFFu32 } else { v as u32 };
+    end.extend_from_slice(&sat16(count).to_le_bytes());
+    end.extend_from_slice(&sat16(count).to_le_bytes());
+    end.extend_from_slice(&sat32(central_size).to_le_bytes());
+    end.extend_from_slice(&sat32(central_offset).to_le_bytes());
+    end.extend_from_slice(&0u16.to_le_bytes());
+    writer.write_all(&end).await?;
+    writer.flush().await?;
+    Ok(())
+}
+
+/// Stream a zip archive of object entries through a duplex pipe.
+pub fn zip_stream(
+    state: AppState,
+    entries: Vec<(String, ObjectMeta)>,
+) -> ByteStream {
+    let entries: Vec<(String, ZipEntryData)> =
+        entries.into_iter().map(|(n, m)| (n, ZipEntryData::Object(m))).collect();
+    zip_stream_mixed(state, entries)
+}
+
+pub fn zip_stream_mixed(state: AppState, entries: Vec<(String, ZipEntryData)>) -> ByteStream {
+    let (mut writer, reader) = tokio::io::duplex(64 * 1024);
+    tokio::spawn(async move {
+        let _ = write_zip(&state, &entries, &mut writer).await;
+        let _ = writer.shutdown().await;
+    });
+    Box::pin(tokio_util::io::ReaderStream::new(reader))
+}
+
+/// Write a zip archive to a temp file; returns (path, size, md5 hex).
+pub async fn zip_to_temp(
+    state: &AppState,
+    entries: Vec<(String, ZipEntryData)>,
+) -> anyhow::Result<(PathBuf, i64, String)> {
+    tokio::fs::create_dir_all(state.tmp_dir()).await?;
+    let path = state.tmp_dir().join(format!("zip-{}.tmp", util::random_hex(16)));
+    {
+        let mut file = tokio::fs::File::create(&path).await?;
+        write_zip(state, &entries, &mut file).await?;
+    }
+    // Hash the finished file for the object ETag.
+    use tokio::io::AsyncReadExt;
+    let mut file = tokio::fs::File::open(&path).await?;
+    let mut hasher = Md5::new();
+    let mut size: i64 = 0;
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        let n = file.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        size += n as i64;
+    }
+    Ok((path, size, hex::encode(hasher.finalize())))
+}
+
+// ---------- S3 Select (basic SQL over CSV / JSON) ----------
+
+pub struct SelectResult {
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<Value>>,
+    pub truncated: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum SqlTok {
+    Ident(String),
+    Str(String),
+    Num(f64),
+    Star,
+    Comma,
+    Op(String),
+}
+
+fn sql_tokenize(sql: &str) -> Result<Vec<SqlTok>, String> {
+    let chars: Vec<char> = sql.chars().collect();
+    let mut i = 0;
+    let mut out = Vec::new();
+    while i < chars.len() {
+        let c = chars[i];
+        if c.is_whitespace() || c == ';' {
+            i += 1;
+        } else if c == '*' {
+            out.push(SqlTok::Star);
+            i += 1;
+        } else if c == ',' {
+            out.push(SqlTok::Comma);
+            i += 1;
+        } else if c == '\'' {
+            let mut s = String::new();
+            i += 1;
+            loop {
+                if i >= chars.len() {
+                    return Err("unterminated string literal".to_string());
+                }
+                if chars[i] == '\'' {
+                    if i + 1 < chars.len() && chars[i + 1] == '\'' {
+                        s.push('\'');
+                        i += 2;
+                    } else {
+                        i += 1;
+                        break;
+                    }
+                } else {
+                    s.push(chars[i]);
+                    i += 1;
+                }
+            }
+            out.push(SqlTok::Str(s));
+        } else if c == '"' || c == '`' {
+            let quote = c;
+            let mut s = String::new();
+            i += 1;
+            while i < chars.len() && chars[i] != quote {
+                s.push(chars[i]);
+                i += 1;
+            }
+            if i >= chars.len() {
+                return Err("unterminated quoted identifier".to_string());
+            }
+            i += 1;
+            out.push(SqlTok::Ident(s));
+        } else if c == '=' {
+            out.push(SqlTok::Op("=".to_string()));
+            i += 1;
+        } else if c == '!' && i + 1 < chars.len() && chars[i + 1] == '=' {
+            out.push(SqlTok::Op("!=".to_string()));
+            i += 2;
+        } else if c == '<' && i + 1 < chars.len() && chars[i + 1] == '>' {
+            out.push(SqlTok::Op("!=".to_string()));
+            i += 2;
+        } else if (c == '>' || c == '<') && i + 1 < chars.len() && chars[i + 1] == '=' {
+            out.push(SqlTok::Op(format!("{}=", c)));
+            i += 2;
+        } else if c == '>' || c == '<' {
+            out.push(SqlTok::Op(c.to_string()));
+            i += 1;
+        } else if c.is_ascii_digit()
+            || (c == '-' && i + 1 < chars.len() && chars[i + 1].is_ascii_digit())
+            || (c == '.' && i + 1 < chars.len() && chars[i + 1].is_ascii_digit())
+        {
+            let start = i;
+            if chars[i] == '-' {
+                i += 1;
+            }
+            while i < chars.len()
+                && (chars[i].is_ascii_digit() || chars[i] == '.' || chars[i] == 'e' || chars[i] == 'E'
+                    || ((chars[i] == '-' || chars[i] == '+')
+                        && i > start
+                        && (chars[i - 1] == 'e' || chars[i - 1] == 'E')))
+            {
+                i += 1;
+            }
+            let raw: String = chars[start..i].iter().collect();
+            let n: f64 = raw.parse().map_err(|_| format!("invalid number {}", raw))?;
+            out.push(SqlTok::Num(n));
+        } else if c.is_alphanumeric() || c == '_' || c == '.' || c == '$' {
+            let start = i;
+            while i < chars.len()
+                && (chars[i].is_alphanumeric() || matches!(chars[i], '_' | '.' | '$' | '-'))
+            {
+                i += 1;
+            }
+            out.push(SqlTok::Ident(chars[start..i].iter().collect()));
+        } else {
+            return Err(format!("unexpected character '{}' in SQL", c));
+        }
+    }
+    Ok(out)
+}
+
+fn parse_csv(text: &str) -> Vec<Vec<String>> {
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut row: Vec<String> = Vec::new();
+    let mut field = String::new();
+    let mut chars = text.chars().peekable();
+    let mut in_quotes = false;
+    let mut field_started = false;
+    while let Some(c) = chars.next() {
+        if in_quotes {
+            if c == '"' {
+                if chars.peek() == Some(&'"') {
+                    field.push('"');
+                    chars.next();
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                field.push(c);
+            }
+        } else if c == '"' && !field_started {
+            in_quotes = true;
+            field_started = true;
+        } else if c == ',' {
+            row.push(std::mem::take(&mut field));
+            field_started = false;
+        } else if c == '\r' {
+            if chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            row.push(std::mem::take(&mut field));
+            field_started = false;
+            rows.push(std::mem::take(&mut row));
+        } else if c == '\n' {
+            row.push(std::mem::take(&mut field));
+            field_started = false;
+            rows.push(std::mem::take(&mut row));
+        } else {
+            field.push(c);
+            field_started = true;
+        }
+    }
+    if field_started || !field.is_empty() || !row.is_empty() {
+        row.push(field);
+        rows.push(row);
+    }
+    rows.into_iter().filter(|r| !(r.len() == 1 && r[0].is_empty())).collect()
+}
+
+fn like_match(pattern: &str, text: &str) -> bool {
+    // SQL LIKE: % any sequence, _ any single char (case-sensitive).
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let mut dp = vec![vec![false; t.len() + 1]; p.len() + 1];
+    dp[0][0] = true;
+    for i in 1..=p.len() {
+        if p[i - 1] == '%' {
+            dp[i][0] = dp[i - 1][0];
+        }
+    }
+    for i in 1..=p.len() {
+        for j in 1..=t.len() {
+            dp[i][j] = match p[i - 1] {
+                '%' => dp[i - 1][j] || dp[i][j - 1],
+                '_' => dp[i - 1][j - 1],
+                c => c == t[j - 1] && dp[i - 1][j - 1],
+            };
+        }
+    }
+    dp[p.len()][t.len()]
+}
+
+fn value_as_f64(v: &Value) -> Option<f64> {
+    match v {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => s.trim().parse::<f64>().ok(),
+        Value::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
+        _ => None,
+    }
+}
+
+fn value_as_string(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Null => String::new(),
+        other => other.to_string(),
+    }
+}
+
+fn compare_values(cell: &Value, op: &str, literal: &Value) -> bool {
+    if op == "LIKE" {
+        return like_match(&value_as_string(literal), &value_as_string(cell));
+    }
+    let ord = match (value_as_f64(cell), value_as_f64(literal)) {
+        (Some(a), Some(b)) => a.partial_cmp(&b),
+        _ => Some(value_as_string(cell).cmp(&value_as_string(literal))),
+    };
+    let Some(ord) = ord else { return false };
+    use std::cmp::Ordering::*;
+    match op {
+        "=" => ord == Equal,
+        "!=" => ord != Equal,
+        ">" => ord == Greater,
+        "<" => ord == Less,
+        ">=" => ord != Less,
+        "<=" => ord != Greater,
+        _ => false,
+    }
+}
+
+/// Execute the basic S3 Select grammar:
+/// SELECT col,...|* FROM s3object [WHERE col op literal [AND ...]] [LIMIT n]
+/// over CSV (first row = header) or JSON (array of objects / NDJSON).
+/// At most 1000 rows are returned; `truncated` flags further matches.
+pub fn execute_select(data: &[u8], key: &str, content_type: &str, sql: &str) -> Result<SelectResult, String> {
+    let toks = sql_tokenize(sql)?;
+    let mut pos = 0usize;
+    let peek = |toks: &Vec<SqlTok>, pos: usize| toks.get(pos).cloned();
+    let expect_kw = |toks: &Vec<SqlTok>, pos: &mut usize, kw: &str| -> Result<(), String> {
+        match toks.get(*pos) {
+            Some(SqlTok::Ident(s)) if s.eq_ignore_ascii_case(kw) => {
+                *pos += 1;
+                Ok(())
+            }
+            _ => Err(format!("expected {} in SQL", kw)),
+        }
+    };
+    expect_kw(&toks, &mut pos, "SELECT")?;
+    let mut select_star = false;
+    let mut select_cols: Vec<String> = Vec::new();
+    loop {
+        match peek(&toks, pos) {
+            Some(SqlTok::Star) => {
+                select_star = true;
+                pos += 1;
+            }
+            Some(SqlTok::Ident(name)) => {
+                // Strip table qualifier: s.col / s3object.col -> col.
+                let col = name.rsplit('.').next().unwrap_or(&name).to_string();
+                select_cols.push(col);
+                pos += 1;
+                // Optional [AS] alias.
+                if let Some(SqlTok::Ident(a)) = peek(&toks, pos) {
+                    if a.eq_ignore_ascii_case("AS") {
+                        pos += 1;
+                        if matches!(peek(&toks, pos), Some(SqlTok::Ident(_))) {
+                            pos += 1;
+                        }
+                    }
+                }
+            }
+            _ => return Err("expected column list after SELECT".to_string()),
+        }
+        if peek(&toks, pos) == Some(SqlTok::Comma) {
+            pos += 1;
+            continue;
+        }
+        break;
+    }
+    expect_kw(&toks, &mut pos, "FROM")?;
+    match peek(&toks, pos) {
+        Some(SqlTok::Ident(name)) if name.eq_ignore_ascii_case("s3object") => pos += 1,
+        _ => return Err("FROM must be s3object".to_string()),
+    }
+    // Optional table alias.
+    if let Some(SqlTok::Ident(a)) = peek(&toks, pos) {
+        if !a.eq_ignore_ascii_case("WHERE") && !a.eq_ignore_ascii_case("LIMIT") {
+            pos += 1;
+        }
+    }
+    let mut conditions: Vec<(String, String, Value)> = Vec::new();
+    if matches!(peek(&toks, pos), Some(SqlTok::Ident(ref s)) if s.eq_ignore_ascii_case("WHERE")) {
+        pos += 1;
+        loop {
+            let col = match peek(&toks, pos) {
+                Some(SqlTok::Ident(name)) => {
+                    pos += 1;
+                    name.rsplit('.').next().unwrap_or(&name).to_string()
+                }
+                _ => return Err("expected column in WHERE".to_string()),
+            };
+            let op = match peek(&toks, pos) {
+                Some(SqlTok::Op(o)) => {
+                    pos += 1;
+                    o
+                }
+                Some(SqlTok::Ident(s)) if s.eq_ignore_ascii_case("LIKE") => {
+                    pos += 1;
+                    "LIKE".to_string()
+                }
+                _ => return Err("expected operator (= != > < >= <= LIKE) in WHERE".to_string()),
+            };
+            let literal = match peek(&toks, pos) {
+                Some(SqlTok::Str(s)) => {
+                    pos += 1;
+                    json!(s)
+                }
+                Some(SqlTok::Num(n)) => {
+                    pos += 1;
+                    json!(n)
+                }
+                Some(SqlTok::Ident(s)) if s.eq_ignore_ascii_case("true") => {
+                    pos += 1;
+                    json!(true)
+                }
+                Some(SqlTok::Ident(s)) if s.eq_ignore_ascii_case("false") => {
+                    pos += 1;
+                    json!(false)
+                }
+                Some(SqlTok::Ident(s)) if s.eq_ignore_ascii_case("null") => {
+                    pos += 1;
+                    Value::Null
+                }
+                _ => return Err("expected literal in WHERE".to_string()),
+            };
+            conditions.push((col, op, literal));
+            if matches!(peek(&toks, pos), Some(SqlTok::Ident(ref s)) if s.eq_ignore_ascii_case("AND")) {
+                pos += 1;
+                continue;
+            }
+            break;
+        }
+    }
+    let mut limit: usize = 1000;
+    if matches!(peek(&toks, pos), Some(SqlTok::Ident(ref s)) if s.eq_ignore_ascii_case("LIMIT")) {
+        pos += 1;
+        match peek(&toks, pos) {
+            Some(SqlTok::Num(n)) if n >= 0.0 => {
+                limit = (n as usize).min(1000);
+                pos += 1;
+            }
+            _ => return Err("LIMIT must be a non-negative number".to_string()),
+        }
+    }
+    if pos != toks.len() {
+        return Err("unsupported trailing SQL (only SELECT/FROM s3object/WHERE AND/LIMIT)".to_string());
+    }
+
+    // Load rows as (columns, Vec<Vec<Value>>).
+    let text = String::from_utf8_lossy(data).into_owned();
+    let lower_key = key.to_ascii_lowercase();
+    let is_json = lower_key.ends_with(".json")
+        || lower_key.ends_with(".ndjson")
+        || content_type.contains("json")
+        || text.trim_start().starts_with('[')
+        || text.trim_start().starts_with('{');
+    let (columns, records): (Vec<String>, Vec<Vec<Value>>) = if is_json {
+        let trimmed = text.trim();
+        let objects: Vec<Value> = if trimmed.starts_with('[') {
+            match serde_json::from_str::<Value>(trimmed) {
+                Ok(Value::Array(items)) => items,
+                Ok(_) => return Err("JSON object is not an array".to_string()),
+                Err(e) => return Err(format!("invalid JSON: {}", e)),
+            }
+        } else {
+            let mut out = Vec::new();
+            for line in trimmed.lines().filter(|l| !l.trim().is_empty()) {
+                out.push(
+                    serde_json::from_str::<Value>(line)
+                        .map_err(|e| format!("invalid NDJSON line: {}", e))?,
+                );
+            }
+            out
+        };
+        let mut cols: Vec<String> = Vec::new();
+        for obj in &objects {
+            if let Some(map) = obj.as_object() {
+                for k in map.keys() {
+                    if !cols.contains(k) {
+                        cols.push(k.clone());
+                    }
+                }
+            }
+        }
+        if cols.is_empty() && !objects.is_empty() {
+            return Err("JSON rows must be objects".to_string());
+        }
+        let records = objects
+            .iter()
+            .map(|obj| {
+                cols.iter()
+                    .map(|c| obj.get(c).cloned().unwrap_or(Value::Null))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        (cols, records)
+    } else {
+        let mut rows = parse_csv(&text);
+        if rows.is_empty() {
+            return Ok(SelectResult { columns: vec![], rows: vec![], truncated: false });
+        }
+        let header = rows.remove(0);
+        let records = rows
+            .into_iter()
+            .map(|r| {
+                header
+                    .iter()
+                    .enumerate()
+                    .map(|(i, _)| json!(r.get(i).cloned().unwrap_or_default()))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        (header, records)
+    };
+
+    let col_index = |name: &str| -> Result<usize, String> {
+        columns
+            .iter()
+            .position(|c| c == name)
+            .or_else(|| columns.iter().position(|c| c.eq_ignore_ascii_case(name)))
+            .ok_or_else(|| format!("unknown column: {}", name))
+    };
+    let out_idx: Vec<usize> = if select_star {
+        (0..columns.len()).collect()
+    } else {
+        select_cols.iter().map(|c| col_index(c)).collect::<Result<_, _>>()?
+    };
+    let out_columns: Vec<String> = out_idx.iter().map(|i| columns[*i].clone()).collect();
+    let cond_idx: Vec<(usize, String, Value)> = conditions
+        .iter()
+        .map(|(c, op, lit)| Ok((col_index(c)?, op.clone(), lit.clone())))
+        .collect::<Result<_, String>>()?;
+
+    let mut rows: Vec<Vec<Value>> = Vec::new();
+    let mut truncated = false;
+    for record in &records {
+        let matched = cond_idx
+            .iter()
+            .all(|(idx, op, lit)| compare_values(&record[*idx], op, lit));
+        if !matched {
+            continue;
+        }
+        if rows.len() >= limit {
+            truncated = true;
+            break;
+        }
+        rows.push(out_idx.iter().map(|i| record[*i].clone()).collect());
+    }
+    Ok(SelectResult { columns: out_columns, rows, truncated })
+}
+
+/// CSV field escaping (RFC 4180 style).
+pub fn csv_escape(s: &str) -> String {
+    if s.contains(',') || s.contains('"') || s.contains('\n') || s.contains('\r') {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_string()
+    }
+}

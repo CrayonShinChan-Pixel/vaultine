@@ -1,0 +1,18416 @@
+use crate::auth;
+use crate::store::{self, AppState, BucketInfo, UserInfo};
+use crate::util;
+use axum::body::Body;
+use axum::extract::{Extension, FromRequest, Multipart, Path, Query, Request, State};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use sqlx::Row;
+use std::collections::BTreeMap;
+
+pub fn ok(data: Value) -> Response {
+    Json(json!({"code": 0, "message": "ok", "data": data})).into_response()
+}
+pub fn err(status: StatusCode, message: &str) -> Response {
+    (
+        status,
+        Json(json!({"code": status.as_u16(), "message": message, "data": null})),
+    )
+        .into_response()
+}
+fn db_err(e: sqlx::Error) -> Response {
+    err(StatusCode::INTERNAL_SERVER_ERROR, &format!("database error: {}", e))
+}
+fn any_err(e: anyhow::Error) -> Response {
+    let msg = format!("{}", e);
+    if msg.starts_with("quota exceeded") || msg.starts_with("object locked")
+        || msg.starts_with("InvalidObjectState") {
+        err(StatusCode::FORBIDDEN, &msg)
+    } else {
+        err(StatusCode::INTERNAL_SERVER_ERROR, &msg)
+    }
+}
+
+fn bearer(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(|s| s.trim().to_string())
+}
+
+/// Bucket authorization for REST: admin sees all; a user only their own
+/// buckets. Non-owner access returns 404 (same as a missing bucket) so
+/// other users' bucket names cannot be probed.
+async fn authorize_bucket(
+    state: &AppState,
+    user: &UserInfo,
+    name: &str,
+) -> Result<BucketInfo, Response> {
+    match state.get_bucket(name).await {
+        Ok(Some(b)) => {
+            if user.is_admin() || b.owner_id == Some(user.id) {
+                Ok(b)
+            } else {
+                Err(err(StatusCode::NOT_FOUND, "bucket not found"))
+            }
+        }
+        Ok(None) => Err(err(StatusCode::NOT_FOUND, "bucket not found")),
+        Err(e) => Err(db_err(e)),
+    }
+}
+
+fn require_admin(user: &UserInfo) -> Result<(), Response> {
+    if user.is_admin() {
+        Ok(())
+    } else {
+        Err(err(StatusCode::FORBIDDEN, "admin role required"))
+    }
+}
+
+/// IAM user-policy check (REST): admins and users without a policy are
+/// unrestricted (ownership still applies); with a policy, an explicit
+/// Deny or the absence of a matching Allow (implicit deny) refuses.
+fn policy_allows(user: &UserInfo, action: &str, bucket: &str, key: Option<&str>) -> bool {
+    if user.is_admin() || user.policy.is_none() {
+        return true;
+    }
+    store::user_policy_decision(user.policy.as_ref(), action, bucket, key)
+        == store::PolicyDecision::Allow
+}
+
+fn check_iam(user: &UserInfo, action: &str, bucket: &str, key: Option<&str>) -> Result<(), Response> {
+    if policy_allows(user, action, bucket, key) {
+        Ok(())
+    } else {
+        Err(err(
+            StatusCode::FORBIDDEN,
+            &format!("Access Denied by IAM user policy: {} on {}", action, bucket),
+        ))
+    }
+}
+
+async fn authorize_bucket_action(
+    state: &AppState,
+    user: &UserInfo,
+    name: &str,
+    action: &str,
+    key: Option<&str>,
+) -> Result<BucketInfo, Response> {
+    let info = authorize_bucket(state, user, name).await?;
+    check_iam(user, action, name, key)?;
+    Ok(info)
+}
+
+fn glacier_err(meta: &store::ObjectMeta) -> Response {
+    err(
+        StatusCode::FORBIDDEN,
+        &format!(
+            "InvalidObjectState: object {} is in GLACIER storage class and has not been restored",
+            meta.key
+        ),
+    )
+}
+
+// ---------- auth ----------
+
+#[derive(Deserialize)]
+pub struct LoginReq {
+    username: String,
+    password: String,
+    totp_code: Option<String>,
+}
+
+pub async fn login(
+    State(state): State<AppState>,
+    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>,
+    Json(req): Json<LoginReq>,
+) -> Response {
+    let ip = store::normalize_ip(peer.ip()).to_string();
+    let attempt_key = format!("{}|{}", req.username, ip);
+    // Lockout: 5 consecutive failures (same account+IP) lock for 15 minutes.
+    if let Ok(Some(row)) = sqlx::query(
+        "SELECT locked_until FROM login_attempts WHERE key=$1 AND locked_until > now()",
+    )
+    .bind(&attempt_key)
+    .fetch_optional(&state.db)
+    .await
+    {
+        let until: chrono::DateTime<chrono::Utc> = row.get("locked_until");
+        return err(
+            StatusCode::TOO_MANY_REQUESTS,
+            &format!("too many failed attempts, locked until {}", util::iso8601(until)),
+        );
+    }
+    async fn record_failure(state: &AppState, key: &str) {
+        let _ = sqlx::query(
+            "INSERT INTO login_attempts(key,fails,locked_until,updated_at) VALUES($1,1,NULL,now()) \
+             ON CONFLICT(key) DO UPDATE SET \
+               fails = CASE WHEN login_attempts.locked_until IS NOT NULL AND login_attempts.locked_until <= now() THEN 1 ELSE login_attempts.fails + 1 END, \
+               locked_until = CASE WHEN (CASE WHEN login_attempts.locked_until IS NOT NULL AND login_attempts.locked_until <= now() THEN 1 ELSE login_attempts.fails + 1 END) >= 5 THEN now() + interval '15 minutes' ELSE NULL END, \
+               updated_at = now()",
+        )
+        .bind(key)
+        .execute(&state.db)
+        .await;
+    }
+    let row = sqlx::query("SELECT id, username, password_hash, role, disabled, totp_secret, totp_enabled FROM admin_users WHERE username=$1")
+        .bind(&req.username)
+        .fetch_optional(&state.db)
+        .await;
+    let row = match row {
+        Ok(Some(r)) => r,
+        Ok(None) => {
+            record_failure(&state, &attempt_key).await;
+            let (u, i) = (req.username.clone(), ip.clone());
+            store::with_audit_ctx(u.clone(), i, async { state.audit("login_failed", &u, "unknown user"); }).await;
+            return err(StatusCode::UNAUTHORIZED, "invalid username or password");
+        }
+        Err(e) => return db_err(e),
+    };
+    let hash: String = row.get("password_hash");
+    if !util::verify_password(&req.password, &hash) {
+        record_failure(&state, &attempt_key).await;
+        let (u, i) = (req.username.clone(), ip.clone());
+        store::with_audit_ctx(u.clone(), i, async { state.audit("login_failed", &u, "bad password"); }).await;
+        return err(StatusCode::UNAUTHORIZED, "invalid username or password");
+    }
+    if row.get::<bool, _>("disabled") {
+        return err(StatusCode::FORBIDDEN, "account is disabled");
+    }
+    if row.get::<bool, _>("totp_enabled") {
+        let secret: Option<String> = row.get("totp_secret");
+        let code_ok = match (&secret, &req.totp_code) {
+            (Some(secret), Some(code)) => auth::totp_verify(secret, code),
+            _ => false,
+        };
+        if !code_ok {
+            if req.totp_code.is_some() {
+                record_failure(&state, &attempt_key).await;
+            }
+            return err(StatusCode::UNAUTHORIZED, "totp_required: two-factor code required or invalid");
+        }
+    }
+    let _ = sqlx::query("DELETE FROM login_attempts WHERE key=$1")
+        .bind(&attempt_key)
+        .execute(&state.db)
+        .await;
+    let user_id: i32 = row.get("id");
+    let username: String = row.get("username");
+    let role: String = row.get("role");
+    match auth::create_session(&state, user_id).await {
+        Ok(token) => {
+            let (u, i) = (username.clone(), ip);
+            store::with_audit_ctx(u.clone(), i, async { state.audit("login", &u, ""); }).await;
+            ok(json!({"token": token, "user": {"id": user_id, "username": username, "role": role}}))
+        }
+        Err(e) => any_err(e),
+    }
+}
+
+pub async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Some(token) = bearer(&headers) {
+        auth::delete_session(&state, &token).await;
+    }
+    ok(json!({}))
+}
+
+pub async fn me(State(state): State<AppState>, Extension(user): Extension<UserInfo>) -> Response {
+    let totp_enabled: bool = sqlx::query_scalar("SELECT totp_enabled FROM admin_users WHERE id=$1")
+        .bind(user.id)
+        .fetch_optional(&state.db)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or(false);
+    ok(json!({"id": user.id, "username": user.username, "role": user.role, "totp_enabled": totp_enabled}))
+}
+
+#[derive(Deserialize)]
+pub struct ChangePasswordReq {
+    old_password: String,
+    new_password: String,
+}
+
+pub async fn change_password(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    headers: HeaderMap,
+    Json(req): Json<ChangePasswordReq>,
+) -> Response {
+    if req.new_password.len() < 6 {
+        return err(StatusCode::BAD_REQUEST, "new password must be at least 6 characters");
+    }
+    let row = sqlx::query("SELECT password_hash FROM admin_users WHERE id=$1")
+        .bind(user.id)
+        .fetch_optional(&state.db)
+        .await;
+    let hash: String = match row {
+        Ok(Some(r)) => r.get("password_hash"),
+        Ok(None) => return err(StatusCode::UNAUTHORIZED, "user not found"),
+        Err(e) => return db_err(e),
+    };
+    if !util::verify_password(&req.old_password, &hash) {
+        return err(StatusCode::BAD_REQUEST, "old password is incorrect");
+    }
+    let new_hash = util::hash_password(&req.new_password);
+    if let Err(e) = sqlx::query("UPDATE admin_users SET password_hash=$1 WHERE id=$2")
+        .bind(&new_hash)
+        .bind(user.id)
+        .execute(&state.db)
+        .await
+    {
+        return db_err(e);
+    }
+    // Invalidate other sessions (keep the current one).
+    state.audit("change_password", &user.username, "");
+    let current = bearer(&headers).unwrap_or_default();
+    let _ = sqlx::query("DELETE FROM sessions WHERE user_id=$1 AND token<>$2")
+        .bind(user.id)
+        .bind(&current)
+        .execute(&state.db)
+        .await;
+    ok(json!({}))
+}
+
+// ---------- stats / buckets ----------
+
+pub async fn stats(State(state): State<AppState>, Extension(user): Extension<UserInfo>) -> Response {
+    // Scoped: admin sees everything, a user only their own buckets/keys.
+    let row = sqlx::query(
+        "SELECT (SELECT count(*) FROM buckets WHERE $1 OR owner_id=$2) AS buckets, \
+                (SELECT count(*) FROM objects o JOIN buckets b ON b.name=o.bucket \
+                  WHERE ($1 OR b.owner_id=$2) AND NOT o.is_delete_marker) AS objects, \
+                (SELECT coalesce(sum(o.size),0)::bigint FROM objects o JOIN buckets b ON b.name=o.bucket \
+                  WHERE ($1 OR b.owner_id=$2) AND NOT o.is_delete_marker) AS total_bytes, \
+                (SELECT count(*) FROM access_keys WHERE $1 OR user_id=$2) AS access_keys",
+    )
+    .bind(user.is_admin())
+    .bind(user.id)
+    .fetch_one(&state.db)
+    .await;
+    match row {
+        Ok(r) => ok(json!({
+            "buckets": r.get::<i64,_>("buckets"),
+            "objects": r.get::<i64,_>("objects"),
+            "total_bytes": r.get::<i64,_>("total_bytes"),
+            "access_keys": r.get::<i64,_>("access_keys"),
+        })),
+        Err(e) => db_err(e),
+    }
+}
+
+pub async fn list_buckets(State(state): State<AppState>, Extension(user): Extension<UserInfo>) -> Response {
+    let rows = sqlx::query(
+        "SELECT b.name, b.created_at, b.versioning, coalesce(u.username,'') AS owner, \
+                b.quota_bytes, b.quota_objects, b.encryption, \
+                count(o.key) AS object_count, coalesce(sum(o.size),0)::bigint AS total_bytes \
+         FROM buckets b \
+         LEFT JOIN admin_users u ON u.id=b.owner_id \
+         LEFT JOIN objects o ON o.bucket=b.name AND NOT o.is_delete_marker \
+         WHERE $1 OR b.owner_id=$2 \
+         GROUP BY b.name, b.created_at, b.versioning, u.username, b.quota_bytes, b.quota_objects, b.encryption ORDER BY b.name",
+    )
+    .bind(user.is_admin())
+    .bind(user.id)
+    .fetch_all(&state.db)
+    .await;
+    match rows {
+        Ok(rows) => ok(Value::Array(
+            rows.iter()
+                .filter(|r| policy_allows(&user, "s3:ListBucket", &r.get::<String, _>("name"), None))
+                .map(|r| {
+                    json!({
+                        "name": r.get::<String,_>("name"),
+                        "created_at": util::iso8601(r.get("created_at")),
+                        "object_count": r.get::<i64,_>("object_count"),
+                        "total_bytes": r.get::<i64,_>("total_bytes"),
+                        "owner": r.get::<String,_>("owner"),
+                        "versioning": r.get::<String,_>("versioning"),
+                        "quota_bytes": r.try_get::<Option<i64>,_>("quota_bytes").ok().flatten(),
+                        "quota_objects": r.try_get::<Option<i64>,_>("quota_objects").ok().flatten(),
+                        "encryption": r.try_get::<bool,_>("encryption").unwrap_or(false),
+                    })
+                })
+                .collect(),
+        )),
+        Err(e) => db_err(e),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct CreateBucketReq {
+    name: String,
+}
+
+pub async fn create_bucket(State(state): State<AppState>, Extension(user): Extension<UserInfo>, Json(req): Json<CreateBucketReq>) -> Response {
+    if let Err(resp) = check_iam(&user, "s3:CreateBucket", &req.name, None) {
+        return resp;
+    }
+    if !util::valid_bucket_name(&req.name) {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "invalid bucket name: 3-63 chars, lowercase letters/digits/hyphen/dot, start/end alphanumeric (api/assets/health are reserved)",
+        );
+    }
+    match sqlx::query("INSERT INTO buckets(name,owner_id) VALUES($1,$2)")
+        .bind(&req.name)
+        .bind(user.id)
+        .execute(&state.db)
+        .await
+    {
+        Ok(_) => {
+            state.invalidate_aggregates().await;
+            state.audit("bucket_create", &req.name, "");
+            ok(json!({"name": req.name}))
+        }
+        Err(sqlx::Error::Database(db)) if db.code().as_deref() == Some("23505") => {
+            err(StatusCode::CONFLICT, "bucket already exists")
+        }
+        Err(e) => db_err(e),
+    }
+}
+
+pub async fn delete_bucket(State(state): State<AppState>, Extension(user): Extension<UserInfo>, Path(name): Path<String>) -> Response {
+    if let Err(resp) = authorize_bucket_action(&state, &user, &name, "s3:DeleteBucket", None).await {
+        return resp;
+    }
+    let count: i64 = match sqlx::query(
+        "SELECT (SELECT count(*) FROM objects WHERE bucket=$1) + \
+                (SELECT count(*) FROM object_versions WHERE bucket=$1) AS c",
+    )
+        .bind(&name)
+        .fetch_one(&state.db)
+        .await
+    {
+        Ok(r) => r.get("c"),
+        Err(e) => return db_err(e),
+    };
+    if count > 0 {
+        return err(StatusCode::CONFLICT, "bucket is not empty");
+    }
+    // Clean pending multipart uploads for this bucket.
+    if let Ok(rows) = sqlx::query("SELECT upload_id FROM multipart_uploads WHERE bucket=$1")
+        .bind(&name)
+        .fetch_all(&state.db)
+        .await
+    {
+        for r in rows {
+            let id: String = r.get("upload_id");
+            let _ = tokio::fs::remove_dir_all(state.upload_tmp_dir(&id)).await;
+        }
+    }
+    let _ = sqlx::query("DELETE FROM multipart_uploads WHERE bucket=$1")
+        .bind(&name)
+        .execute(&state.db)
+        .await;
+    match sqlx::query("DELETE FROM buckets WHERE name=$1")
+        .bind(&name)
+        .execute(&state.db)
+        .await
+    {
+        Ok(_) => {
+            state.audit("bucket_delete", &name, "");
+            let _ = tokio::fs::remove_dir_all(std::path::Path::new(&state.storage_prefix()).join(&name)).await;
+        let _ = tokio::fs::remove_dir_all(state.data_dir.join("objects").join(&name)).await;
+            state.invalidate_aggregates().await;
+            ok(json!({}))
+        }
+        Err(e) => db_err(e),
+    }
+}
+
+// ---------- objects ----------
+
+#[derive(Deserialize)]
+pub struct ListObjectsQuery {
+    prefix: Option<String>,
+    search: Option<String>,
+}
+
+pub async fn list_objects(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Path(name): Path<String>,
+    Query(q): Query<ListObjectsQuery>,
+) -> Response {
+    if let Err(resp) = authorize_bucket_action(&state, &user, &name, "s3:ListBucket", None).await {
+        return resp;
+    }
+    let prefix = q.prefix.unwrap_or_default();
+    let search = q.search.unwrap_or_default();
+    let rows = if !search.is_empty() {
+        sqlx::query(
+            "SELECT key,size,etag,content_type,updated_at,storage_class,restore_until,acl FROM objects \
+             WHERE bucket=$1 AND NOT is_delete_marker AND key ILIKE $2 ESCAPE '\\' ORDER BY key LIMIT 1000",
+        )
+        .bind(&name)
+        .bind(format!("%{}%", util::like_escape(&search)))
+        .fetch_all(&state.db)
+        .await
+    } else {
+        sqlx::query(
+            "SELECT key,size,etag,content_type,updated_at,storage_class,restore_until,acl FROM objects \
+             WHERE bucket=$1 AND NOT is_delete_marker AND key LIKE $2 ESCAPE '\\' ORDER BY key",
+        )
+        .bind(&name)
+        .bind(format!("{}%", util::like_escape(&prefix)))
+        .fetch_all(&state.db)
+        .await
+    };
+    let rows = match rows {
+        Ok(r) => r,
+        Err(e) => return db_err(e),
+    };
+    let mut folders: BTreeMap<String, Value> = BTreeMap::new();
+    let mut objects: Vec<Value> = Vec::new();
+    for r in &rows {
+        let key: String = r.get("key");
+        if search.is_empty() {
+            let rest = &key[prefix.len()..];
+            if rest.is_empty() {
+                continue; // the folder placeholder itself
+            }
+            if let Some(idx) = rest.find('/') {
+                let folder_name = &rest[..idx];
+                let folder_prefix = format!("{}{}/", prefix, folder_name);
+                folders.entry(folder_prefix.clone()).or_insert_with(|| {
+                    json!({"name": folder_name, "prefix": folder_prefix})
+                });
+                continue;
+            }
+        }
+        let obj_name = key.rsplit('/').next().unwrap_or(&key).to_string();
+        objects.push(json!({
+            "key": key,
+            "name": obj_name,
+            "size": r.get::<i64,_>("size"),
+            "etag": r.get::<String,_>("etag"),
+            "content_type": r.get::<String,_>("content_type"),
+            "last_modified": util::iso8601(r.get("updated_at")),
+            "storage_class": r.try_get::<Option<String>,_>("storage_class").ok().flatten().unwrap_or_else(|| "STANDARD".to_string()),
+            "restore_until": r.try_get::<Option<chrono::DateTime<chrono::Utc>>,_>("restore_until").ok().flatten().map(util::iso8601),
+            "acl": r.try_get::<Option<String>,_>("acl").ok().flatten().unwrap_or_else(|| "private".to_string()),
+        }));
+    }
+    ok(json!({
+        "prefix": prefix,
+        "folders": folders.into_values().collect::<Vec<_>>(),
+        "objects": objects,
+    }))
+}
+
+#[derive(Deserialize)]
+pub struct FolderReq {
+    prefix: String,
+}
+
+pub async fn create_folder(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Path(name): Path<String>,
+    Json(req): Json<FolderReq>,
+) -> Response {
+    if let Err(resp) = authorize_bucket_action(&state, &user, &name, "s3:PutObject", Some(&format!("{}/", req.prefix.trim_matches('/')))).await {
+        return resp;
+    }
+    let mut prefix = req.prefix.trim_start_matches('/').to_string();
+    if prefix.is_empty() {
+        return err(StatusCode::BAD_REQUEST, "prefix is required");
+    }
+    if !prefix.ends_with('/') {
+        prefix.push('/');
+    }
+    match state.get_object_meta(&name, &prefix).await {
+        Ok(Some(_)) => return ok(json!({})), // already exists, keep it
+        Ok(None) => {}
+        Err(e) => return db_err(e),
+    }
+    let empty = futures::stream::empty::<Result<axum::body::Bytes, std::io::Error>>();
+    let (tmp, size, etag) = match store::stream_to_temp(&state, empty).await {
+        Ok(v) => v,
+        Err(e) => return any_err(e),
+    };
+    match state
+        .finalize_object(&name, &prefix, &tmp, size, &etag, "application/x-directory", &json!({}))
+        .await
+    {
+        Ok(_) => {
+            state.audit("folder_create", &format!("{}/{}", name, prefix), "");
+            ok(json!({}))
+        }
+        Err(e) => any_err(e),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct KeyQuery {
+    key: Option<String>,
+    version_id: Option<String>,
+    limit: Option<i64>,
+    offset: Option<i64>,
+}
+
+pub async fn object_info(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Path(name): Path<String>,
+    Query(q): Query<KeyQuery>,
+) -> Response {
+    let Some(key) = q.key.filter(|k| !k.is_empty()) else {
+        return err(StatusCode::BAD_REQUEST, "key is required");
+    };
+    if let Err(resp) = authorize_bucket_action(&state, &user, &name, "s3:GetObject", Some(&key)).await {
+        return resp;
+    }
+    match state.get_object_meta(&name, &key).await {
+        Ok(Some(m)) => ok(json!({
+            "key": m.key, "size": m.size, "etag": m.etag,
+            "content_type": m.content_type,
+            "last_modified": util::iso8601(m.updated_at),
+            "metadata": m.metadata,
+            "version_id": m.version_id,
+            "tags": m.tags,
+            "retain_until": m.retain_until.map(util::iso8601),
+            "legal_hold": m.legal_hold,
+            "encrypted": m.encrypted,
+            "storage_class": m.storage_class,
+            "restore_until": m.restore_until.map(util::iso8601),
+            "acl": m.acl,
+        })),
+        Ok(None) => err(StatusCode::NOT_FOUND, "object not found"),
+        Err(e) => db_err(e),
+    }
+}
+
+pub fn parse_range_header(value: &str, size: i64) -> Option<(i64, i64)> {
+    let spec = value.strip_prefix("bytes=")?.split(',').next()?.trim();
+    let (start_s, end_s) = spec.split_once('-')?;
+    if start_s.is_empty() {
+        let suffix: i64 = end_s.parse().ok()?;
+        if suffix <= 0 || size == 0 {
+            return None;
+        }
+        Some(((size - suffix).max(0), size - 1))
+    } else {
+        let start: i64 = start_s.parse().ok()?;
+        if start >= size {
+            return None;
+        }
+        let end: i64 = if end_s.is_empty() {
+            size - 1
+        } else {
+            end_s.parse::<i64>().ok()?.min(size - 1)
+        };
+        if end < start {
+            return None;
+        }
+        Some((start, end))
+    }
+}
+
+/// Stream an object inline or as attachment, honoring Range (decrypt-aware).
+pub async fn serve_object(
+    state: &AppState,
+    meta: &store::ObjectMeta,
+    headers: &HeaderMap,
+    inline: bool,
+) -> Response {
+    if meta.is_glacier_locked() {
+        return glacier_err(meta);
+    }
+    let filename = meta.key.rsplit('/').next().unwrap_or(&meta.key);
+    let disposition = format!(
+        "{}; filename*=UTF-8''{}",
+        if inline { "inline" } else { "attachment" },
+        util::aws_uri_encode(filename, true)
+    );
+    let range = headers
+        .get(header::RANGE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| parse_range_header(v, meta.size));
+    if headers.contains_key(header::RANGE) && range.is_none() && meta.size > 0 {
+        return Response::builder()
+            .status(StatusCode::RANGE_NOT_SATISFIABLE)
+            .header(header::CONTENT_RANGE, format!("bytes */{}", meta.size))
+            .body(Body::empty())
+            .unwrap();
+    }
+    let stream = match state.object_body_stream(meta, range).await {
+        Ok(s) => store::throttled_download_stream(state, s).await,
+        Err(e) => return any_err(e),
+    };
+    let (status, len) = match range {
+        Some((a, b)) => (StatusCode::PARTIAL_CONTENT, b - a + 1),
+        None => (StatusCode::OK, meta.size),
+    };
+    let mut builder = Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, &meta.content_type)
+        .header(header::CONTENT_LENGTH, len)
+        .header(header::CONTENT_DISPOSITION, disposition)
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::ETAG, format!("\"{}\"", meta.etag));
+    if let Some((a, b)) = range {
+        builder = builder.header(header::CONTENT_RANGE, format!("bytes {}-{}/{}", a, b, meta.size));
+    }
+    builder.body(Body::from_stream(stream)).unwrap()
+}
+
+pub async fn download(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Path(name): Path<String>,
+    Query(q): Query<KeyQuery>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(key) = q.key.filter(|k| !k.is_empty()) else {
+        return err(StatusCode::BAD_REQUEST, "key is required");
+    };
+    if let Err(resp) = authorize_bucket_action(&state, &user, &name, "s3:GetObject", Some(&key)).await {
+        return resp;
+    }
+    let meta = match &q.version_id {
+        Some(vid) => match state.get_object_version(&name, &key, vid).await {
+            Ok(Some(m)) if !m.is_delete_marker => m,
+            Ok(_) => return err(StatusCode::NOT_FOUND, "object version not found"),
+            Err(e) => return db_err(e),
+        },
+        None => match state.get_object_meta(&name, &key).await {
+            Ok(Some(m)) => m,
+            Ok(None) => return err(StatusCode::NOT_FOUND, "object not found"),
+            Err(e) => return db_err(e),
+        },
+    };
+    serve_object(&state, &meta, &headers, false).await
+}
+
+pub async fn upload(State(state): State<AppState>, Extension(user): Extension<UserInfo>, Path(name): Path<String>, req: Request) -> Response {
+    if let Err(resp) = authorize_bucket(&state, &user, &name).await {
+        return resp;
+    }
+    let query_key = req
+        .uri()
+        .query()
+        .and_then(|q| {
+            q.split('&').find_map(|pair| {
+                pair.split_once('=').and_then(|(k, v)| {
+                    if k == "key" {
+                        Some(util::percent_decode(v, true))
+                    } else {
+                        None
+                    }
+                })
+            })
+        })
+        .filter(|k| !k.is_empty());
+    let content_type_header = req
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+
+    let (key, content_type, tmp, size, etag) = if content_type_header.starts_with("multipart/form-data") {
+        let mut multipart = match Multipart::from_request(req, &state).await {
+            Ok(m) => m,
+            Err(e) => return err(StatusCode::BAD_REQUEST, &format!("multipart: {}", e)),
+        };
+        let mut found = None;
+        loop {
+            match multipart.next_field().await {
+                Ok(Some(field)) => {
+                    if field.name() == Some("file") {
+                        let filename = field.file_name().map(|s| s.to_string());
+                        let ct = field
+                            .content_type()
+                            .map(|s| s.to_string())
+                            .unwrap_or_else(|| "application/octet-stream".to_string());
+                        let stream = futures::stream::try_unfold(field, |mut f| async move {
+                            match f.chunk().await {
+                                Ok(Some(bytes)) => Ok(Some((bytes, f))),
+                                Ok(None) => Ok(None),
+                                Err(e) => Err(e),
+                            }
+                        });
+                        match store::stream_to_temp(&state, Box::pin(stream)).await {
+                            Ok((tmp, size, etag)) => {
+                                found = Some((filename, ct, tmp, size, etag));
+                                break;
+                            }
+                            Err(e) => return any_err(e),
+                        }
+                    }
+                }
+                Ok(None) => break,
+                Err(e) => return err(StatusCode::BAD_REQUEST, &format!("multipart: {}", e)),
+            }
+        }
+        match found {
+            Some((filename, ct, tmp, size, etag)) => {
+                let key = query_key.or(filename).unwrap_or_default();
+                (key, ct, tmp, size, etag)
+            }
+            None => return err(StatusCode::BAD_REQUEST, "multipart field 'file' is required"),
+        }
+    } else {
+        let ct = if content_type_header.is_empty() {
+            "application/octet-stream".to_string()
+        } else {
+            content_type_header.clone()
+        };
+        let stream = req.into_body().into_data_stream();
+        match store::stream_to_temp(&state, stream).await {
+            Ok((tmp, size, etag)) => (query_key.unwrap_or_default(), ct, tmp, size, etag),
+            Err(e) => return any_err(e),
+        }
+    };
+
+    if key.is_empty() {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return err(StatusCode::BAD_REQUEST, "key is required (query ?key= or multipart filename)");
+    }
+    if let Err(resp) = check_iam(&user, "s3:PutObject", &name, Some(&key)) {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return resp;
+    }
+    match state.finalize_object(&name, &key, &tmp, size, &etag, &content_type, &json!({})).await {
+        Ok(m) => {
+            state.audit("object_put", &format!("{}/{}", name, m.key), &format!("{} bytes", m.size));
+            ok(json!({"key": m.key, "size": m.size, "etag": m.etag}))
+        }
+        Err(e) => any_err(e),
+    }
+}
+
+pub async fn delete_object(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Path(name): Path<String>,
+    Query(q): Query<KeyQuery>,
+) -> Response {
+    let Some(key) = q.key.filter(|k| !k.is_empty()) else {
+        return err(StatusCode::BAD_REQUEST, "key is required");
+    };
+    if let Err(resp) = authorize_bucket_action(&state, &user, &name, "s3:DeleteObject", Some(&key)).await {
+        return resp;
+    }
+    match state.delete_object(&name, &key).await {
+        Ok(out) if out.existed => {
+            state.audit("object_delete", &format!("{}/{}", name, key), "");
+            ok(json!({}))
+        }
+        Ok(_) => err(StatusCode::NOT_FOUND, "object not found"),
+        Err(e) => any_err(e),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct MoveCopyReq {
+    from: String,
+    to: String,
+}
+
+pub async fn move_object(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Path(name): Path<String>,
+    Json(req): Json<MoveCopyReq>,
+) -> Response {
+    if req.from.is_empty() || req.to.is_empty() {
+        return err(StatusCode::BAD_REQUEST, "from and to are required");
+    }
+    if let Err(resp) = authorize_bucket_action(&state, &user, &name, "s3:DeleteObject", Some(&req.from)).await {
+        return resp;
+    }
+    if let Err(resp) = check_iam(&user, "s3:PutObject", &name, Some(&req.to)) {
+        return resp;
+    }
+    if req.from == req.to {
+        return ok(json!({}));
+    }
+    match state.get_object_meta(&name, &req.from).await {
+        Ok(Some(_)) => {}
+        Ok(None) => return err(StatusCode::NOT_FOUND, "source object not found"),
+        Err(e) => return db_err(e),
+    }
+    // Pointer + all version rows move; an existing destination (including
+    // its versions) is purged permanently first.
+    match state.move_object_key(&name, &req.from, &req.to).await {
+        Ok(()) => {
+            state.audit("object_move", &format!("{}/{}", name, req.from), &req.to);
+            ok(json!({}))
+        }
+        Err(e) => any_err(e),
+    }
+}
+
+pub async fn copy_object(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Path(name): Path<String>,
+    Json(req): Json<MoveCopyReq>,
+) -> Response {
+    if req.from.is_empty() || req.to.is_empty() {
+        return err(StatusCode::BAD_REQUEST, "from and to are required");
+    }
+    if let Err(resp) = authorize_bucket_action(&state, &user, &name, "s3:GetObject", Some(&req.from)).await {
+        return resp;
+    }
+    if let Err(resp) = check_iam(&user, "s3:PutObject", &name, Some(&req.to)) {
+        return resp;
+    }
+    let meta = match state.get_object_meta(&name, &req.from).await {
+        Ok(Some(m)) => m,
+        Ok(None) => return err(StatusCode::NOT_FOUND, "source object not found"),
+        Err(e) => return db_err(e),
+    };
+    if meta.is_glacier_locked() {
+        return glacier_err(&meta);
+    }
+    let (tmp, size, _md5) = match state.copy_object_to_temp(&meta).await {
+        Ok(v) => v,
+        Err(e) => return any_err(e),
+    };
+    let opts = store::FinalizeOpts {
+        tags: Some(meta.tags.clone()),
+        storage_class: Some(meta.storage_class.clone()),
+        restore_until: meta.restore_until,
+        acl: Some(meta.acl.clone()),
+        ..Default::default()
+    };
+    match state
+        .finalize_object_ex(&name, &req.to, &tmp, size, &meta.etag, &meta.content_type, &meta.metadata, &opts)
+        .await
+    {
+        Ok(_) => {
+            state.audit("object_copy", &format!("{}/{}", name, req.from), &req.to);
+            ok(json!({}))
+        }
+        Err(e) => any_err(e),
+    }
+}
+
+// ---------- REST multipart ----------
+
+#[derive(Deserialize)]
+pub struct MultipartInitReq {
+    key: String,
+    content_type: Option<String>,
+    storage_class: Option<String>,
+    acl: Option<String>,
+}
+
+pub async fn multipart_init(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Path(name): Path<String>,
+    Json(req): Json<MultipartInitReq>,
+) -> Response {
+    if let Err(resp) = authorize_bucket_action(&state, &user, &name, "s3:PutObject", Some(&req.key)).await {
+        return resp;
+    }
+    if req.key.is_empty() {
+        return err(StatusCode::BAD_REQUEST, "key is required");
+    }
+    let storage_class = match req.storage_class.as_deref() {
+        None => "STANDARD".to_string(),
+        Some(v) if v.eq_ignore_ascii_case("STANDARD") => "STANDARD".to_string(),
+        Some(v) if v.eq_ignore_ascii_case("GLACIER") => "GLACIER".to_string(),
+        Some(_) => return err(StatusCode::BAD_REQUEST, "storage_class must be STANDARD or GLACIER"),
+    };
+    let acl = match req.acl.as_deref() {
+        None => "private".to_string(),
+        Some(v @ ("private" | "public-read" | "public-read-write")) => v.to_string(),
+        Some(_) => return err(StatusCode::BAD_REQUEST, "acl must be private, public-read or public-read-write"),
+    };
+    let upload_id = uuid::Uuid::new_v4().to_string();
+    let ct = req.content_type.unwrap_or_else(|| "application/octet-stream".to_string());
+    match sqlx::query(
+        "INSERT INTO multipart_uploads(upload_id,bucket,key,content_type,metadata,user_id,storage_class,acl) VALUES($1,$2,$3,$4,'{}',$5,$6,$7)",
+    )
+    .bind(&upload_id)
+    .bind(&name)
+    .bind(&req.key)
+    .bind(&ct)
+    .bind(user.id)
+    .bind(&storage_class)
+    .bind(&acl)
+    .execute(&state.db)
+    .await
+    {
+        Ok(_) => ok(json!({"upload_id": upload_id})),
+        Err(e) => db_err(e),
+    }
+}
+
+async fn get_upload(
+    state: &AppState,
+    bucket: &str,
+    upload_id: &str,
+) -> Result<Option<(String, String, Value, String, String)>, sqlx::Error> {
+    let row = sqlx::query(
+        "SELECT key, content_type, metadata, storage_class, acl FROM multipart_uploads WHERE upload_id=$1 AND bucket=$2",
+    )
+    .bind(upload_id)
+    .bind(bucket)
+    .fetch_optional(&state.db)
+    .await?;
+    Ok(row.map(|r| (
+        r.get("key"),
+        r.get("content_type"),
+        r.get("metadata"),
+        r.try_get::<Option<String>, _>("storage_class").ok().flatten().unwrap_or_else(|| "STANDARD".to_string()),
+        r.try_get::<Option<String>, _>("acl").ok().flatten().unwrap_or_else(|| "private".to_string()),
+    )))
+}
+
+pub async fn multipart_put_part(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Path((name, upload_id, part_number)): Path<(String, String, i32)>,
+    req: Request,
+) -> Response {
+    if !(1..=10000).contains(&part_number) {
+        return err(StatusCode::BAD_REQUEST, "part number must be 1-10000");
+    }
+    if let Err(resp) = authorize_bucket(&state, &user, &name).await {
+        return resp;
+    }
+    match get_upload(&state, &name, &upload_id).await {
+        Ok(Some((key, _, _, _, _))) => {
+            if let Err(resp) = check_iam(&user, "s3:PutObject", &name, Some(&key)) {
+                return resp;
+            }
+        }
+        Ok(None) => return err(StatusCode::NOT_FOUND, "upload not found"),
+        Err(e) => return db_err(e),
+    }
+    let stream = req.into_body().into_data_stream();
+    let (tmp, size, etag) = match store::stream_to_temp(&state, stream).await {
+        Ok(v) => v,
+        Err(e) => return any_err(e),
+    };
+    let dir = state.upload_tmp_dir(&upload_id);
+    if let Err(e) = tokio::fs::create_dir_all(&dir).await {
+        return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("mkdir: {}", e));
+    }
+    let part_path = dir.join(format!("{}.part", part_number));
+    if tokio::fs::rename(&tmp, &part_path).await.is_err() {
+        if let Err(e) = tokio::fs::copy(&tmp, &part_path).await {
+            return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("store part: {}", e));
+        }
+        let _ = tokio::fs::remove_file(&tmp).await;
+    }
+    let rel = format!("tmp/uploads/{}/{}.part", upload_id, part_number);
+    match sqlx::query(
+        "INSERT INTO multipart_parts(upload_id,part_number,etag,size,storage_path) VALUES($1,$2,$3,$4,$5) \
+         ON CONFLICT(upload_id,part_number) DO UPDATE SET etag=EXCLUDED.etag,size=EXCLUDED.size,storage_path=EXCLUDED.storage_path",
+    )
+    .bind(&upload_id)
+    .bind(part_number)
+    .bind(&etag)
+    .bind(size)
+    .bind(&rel)
+    .execute(&state.db)
+    .await
+    {
+        Ok(_) => ok(json!({"part_number": part_number, "etag": etag, "size": size})),
+        Err(e) => db_err(e),
+    }
+}
+
+pub async fn multipart_list_parts(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Path((name, upload_id)): Path<(String, String)>,
+) -> Response {
+    if let Err(resp) = authorize_bucket(&state, &user, &name).await {
+        return resp;
+    }
+    match get_upload(&state, &name, &upload_id).await {
+        Ok(Some((key, _, _, _, _))) => {
+            if let Err(resp) = check_iam(&user, "s3:GetObject", &name, Some(&key)) {
+                return resp;
+            }
+        }
+        Ok(None) => return err(StatusCode::NOT_FOUND, "upload not found"),
+        Err(e) => return db_err(e),
+    }
+    match sqlx::query(
+        "SELECT part_number,etag,size FROM multipart_parts WHERE upload_id=$1 ORDER BY part_number",
+    )
+    .bind(&upload_id)
+    .fetch_all(&state.db)
+    .await
+    {
+        Ok(rows) => ok(Value::Array(
+            rows.iter()
+                .map(|r| {
+                    json!({
+                        "part_number": r.get::<i32,_>("part_number"),
+                        "etag": r.get::<String,_>("etag"),
+                        "size": r.get::<i64,_>("size"),
+                    })
+                })
+                .collect(),
+        )),
+        Err(e) => db_err(e),
+    }
+}
+
+pub async fn multipart_complete(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Path((name, upload_id)): Path<(String, String)>,
+) -> Response {
+    if let Err(resp) = authorize_bucket(&state, &user, &name).await {
+        return resp;
+    }
+    let (key, content_type, metadata, storage_class, acl) = match get_upload(&state, &name, &upload_id).await {
+        Ok(Some(v)) => v,
+        Ok(None) => return err(StatusCode::NOT_FOUND, "upload not found"),
+        Err(e) => return db_err(e),
+    };
+    let rows = match sqlx::query(
+        "SELECT part_number,etag,storage_path FROM multipart_parts WHERE upload_id=$1 ORDER BY part_number",
+    )
+    .bind(&upload_id)
+    .fetch_all(&state.db)
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => return db_err(e),
+    };
+    if rows.is_empty() {
+        return err(StatusCode::BAD_REQUEST, "no parts uploaded");
+    }
+    let part_paths: Vec<_> = rows
+        .iter()
+        .map(|r| state.data_dir.join(r.get::<String, _>("storage_path")))
+        .collect();
+    let part_etags: Vec<String> = rows.iter().map(|r| r.get("etag")).collect();
+    let (tmp, size, etag) = match store::assemble_parts(&state, &part_paths, &part_etags).await {
+        Ok(v) => v,
+        Err(e) => return any_err(e),
+    };
+    if let Err(resp) = check_iam(&user, "s3:PutObject", &name, Some(&key)) {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return resp;
+    }
+    let opts = store::FinalizeOpts {
+        storage_class: Some(storage_class),
+        acl: Some(acl),
+        ..Default::default()
+    };
+    let result = state
+        .finalize_object_ex(&name, &key, &tmp, size, &etag, &content_type, &metadata, &opts)
+        .await;
+    let _ = sqlx::query("DELETE FROM multipart_uploads WHERE upload_id=$1")
+        .bind(&upload_id)
+        .execute(&state.db)
+        .await;
+    let _ = tokio::fs::remove_dir_all(state.upload_tmp_dir(&upload_id)).await;
+    match result {
+        Ok(m) => {
+            state.audit("object_put", &format!("{}/{}", name, m.key), "multipart");
+            ok(json!({"key": m.key, "size": m.size, "etag": m.etag}))
+        }
+        Err(e) => any_err(e),
+    }
+}
+
+pub async fn multipart_abort(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Path((name, upload_id)): Path<(String, String)>,
+) -> Response {
+    if let Err(resp) = authorize_bucket(&state, &user, &name).await {
+        return resp;
+    }
+    match get_upload(&state, &name, &upload_id).await {
+        Ok(Some((key, _, _, _, _))) => {
+            if let Err(resp) = check_iam(&user, "s3:AbortMultipartUpload", &name, Some(&key)) {
+                return resp;
+            }
+        }
+        Ok(None) => return err(StatusCode::NOT_FOUND, "upload not found"),
+        Err(e) => return db_err(e),
+    }
+    let _ = sqlx::query("DELETE FROM multipart_uploads WHERE upload_id=$1")
+        .bind(&upload_id)
+        .execute(&state.db)
+        .await;
+    let _ = tokio::fs::remove_dir_all(state.upload_tmp_dir(&upload_id)).await;
+    ok(json!({}))
+}
+
+// ---------- access keys ----------
+
+pub async fn list_access_keys(State(state): State<AppState>, Extension(user): Extension<UserInfo>) -> Response {
+    match sqlx::query(
+        "SELECT k.id,k.access_key,k.description,k.created_at,k.last_used_at,k.permission,k.buckets, \
+                coalesce(u.username,'') AS owner \
+         FROM access_keys k LEFT JOIN admin_users u ON u.id=k.user_id \
+         WHERE $1 OR k.user_id=$2 ORDER BY k.id",
+    )
+    .bind(user.is_admin())
+    .bind(user.id)
+    .fetch_all(&state.db)
+    .await
+    {
+        Ok(rows) => ok(Value::Array(
+            rows.iter()
+                .map(|r| {
+                    let last: Option<chrono::DateTime<chrono::Utc>> = r.get("last_used_at");
+                    let buckets: Option<Value> = r.get("buckets");
+                    json!({
+                        "id": r.get::<i32,_>("id"),
+                        "access_key": r.get::<String,_>("access_key"),
+                        "description": r.get::<String,_>("description"),
+                        "created_at": util::iso8601(r.get("created_at")),
+                        "last_used_at": last.map(util::iso8601),
+                        "permission": r.get::<String,_>("permission"),
+                        "buckets": buckets,
+                        "owner": r.get::<String,_>("owner"),
+                    })
+                })
+                .collect(),
+        )),
+        Err(e) => db_err(e),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct CreateAccessKeyReq {
+    description: Option<String>,
+    permission: Option<String>,
+    buckets: Option<Value>,
+}
+
+pub async fn create_access_key(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Json(req): Json<CreateAccessKeyReq>,
+) -> Response {
+    let permission = req.permission.unwrap_or_else(|| "full".to_string());
+    if !["full", "readonly", "readwrite"].contains(&permission.as_str()) {
+        return err(StatusCode::BAD_REQUEST, "permission must be full, readonly or readwrite");
+    }
+    // buckets scope: null = all buckets; only meaningful for readonly/readwrite.
+    let buckets_json: Option<Value> = if permission == "full" {
+        None
+    } else {
+        match req.buckets {
+            None | Some(Value::Null) => None,
+            Some(Value::Array(items)) => {
+                let mut names: Vec<String> = Vec::new();
+                for item in &items {
+                    let Some(name) = item.as_str() else {
+                        return err(StatusCode::BAD_REQUEST, "buckets must be an array of bucket names");
+                    };
+                    // Bucket must exist and belong to the creator (admin: any).
+                    match state.get_bucket(name).await {
+                        Ok(Some(b)) => {
+                            if !user.is_admin() && b.owner_id != Some(user.id) {
+                                return err(
+                                    StatusCode::BAD_REQUEST,
+                                    &format!("bucket {} does not belong to you", name),
+                                );
+                            }
+                        }
+                        Ok(None) => {
+                            return err(StatusCode::BAD_REQUEST, &format!("bucket {} does not exist", name))
+                        }
+                        Err(e) => return db_err(e),
+                    }
+                    names.push(name.to_string());
+                }
+                Some(json!(names))
+            }
+            Some(_) => return err(StatusCode::BAD_REQUEST, "buckets must be an array of bucket names or null"),
+        }
+    };
+    const AK_CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    const SECRET_CHARS: &[u8] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789/+";
+    let gen = |len: usize, chars: &[u8]| -> String {
+        use rand::RngCore;
+        let mut buf = vec![0u8; len];
+        rand::thread_rng().fill_bytes(&mut buf);
+        buf.iter().map(|b| chars[(*b as usize) % chars.len()] as char).collect()
+    };
+    let access_key = gen(20, AK_CHARS);
+    let secret_key = gen(40, SECRET_CHARS);
+    let encrypted = auth::encrypt_secret(&state.master_key, &secret_key);
+    let description = req.description.unwrap_or_default();
+    match sqlx::query(
+        "INSERT INTO access_keys(access_key,secret_encrypted,description,user_id,permission,buckets) \
+         VALUES($1,$2,$3,$4,$5,$6) RETURNING id",
+    )
+    .bind(&access_key)
+    .bind(&encrypted)
+    .bind(&description)
+    .bind(user.id)
+    .bind(&permission)
+    .bind(&buckets_json)
+    .fetch_one(&state.db)
+    .await
+    {
+        Ok(r) => {
+            state.invalidate_aggregates().await;
+            state.audit("access_key_create", &access_key, &permission);
+            ok(json!({
+                "id": r.get::<i32,_>("id"),
+                "access_key": access_key,
+                "secret_key": secret_key,
+            }))
+        }
+        Err(e) => db_err(e),
+    }
+}
+
+pub async fn delete_access_key(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Path(id): Path<i32>,
+) -> Response {
+    match sqlx::query("DELETE FROM access_keys WHERE id=$1 AND ($2 OR user_id=$3)")
+        .bind(id)
+        .bind(user.is_admin())
+        .bind(user.id)
+        .execute(&state.db)
+        .await
+    {
+        Ok(r) if r.rows_affected() > 0 => {
+            state.invalidate_aggregates().await;
+            state.audit("access_key_delete", &id.to_string(), "");
+            ok(json!({}))
+        }
+        Ok(_) => err(StatusCode::NOT_FOUND, "access key not found"),
+        Err(e) => db_err(e),
+    }
+}
+
+// ---------- user management (admin only) ----------
+
+pub async fn list_users(State(state): State<AppState>, Extension(user): Extension<UserInfo>) -> Response {
+    if let Err(resp) = require_admin(&user) {
+        return resp;
+    }
+    match sqlx::query(
+        "SELECT u.id,u.username,u.role,u.disabled,u.created_at,u.policy, \
+                (SELECT count(*) FROM buckets b WHERE b.owner_id=u.id) AS bucket_count \
+         FROM admin_users u ORDER BY u.id",
+    )
+    .fetch_all(&state.db)
+    .await
+    {
+        Ok(rows) => ok(Value::Array(
+            rows.iter()
+                .map(|r| {
+                    json!({
+                        "id": r.get::<i32,_>("id"),
+                        "username": r.get::<String,_>("username"),
+                        "role": r.get::<String,_>("role"),
+                        "disabled": r.get::<bool,_>("disabled"),
+                        "bucket_count": r.get::<i64,_>("bucket_count"),
+                        "policy": r.try_get::<Option<Value>,_>("policy").ok().flatten(),
+                        "created_at": util::iso8601(r.get("created_at")),
+                    })
+                })
+                .collect(),
+        )),
+        Err(e) => db_err(e),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct CreateUserReq {
+    username: String,
+    password: String,
+    role: Option<String>,
+}
+
+fn valid_username(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+}
+
+pub async fn create_user(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Json(req): Json<CreateUserReq>,
+) -> Response {
+    if let Err(resp) = require_admin(&user) {
+        return resp;
+    }
+    if !valid_username(&req.username) {
+        return err(StatusCode::BAD_REQUEST, "invalid username: letters/digits/_-. up to 64 chars");
+    }
+    if req.password.len() < 6 {
+        return err(StatusCode::BAD_REQUEST, "password must be at least 6 characters");
+    }
+    let role = req.role.unwrap_or_else(|| "user".to_string());
+    if !["admin", "user"].contains(&role.as_str()) {
+        return err(StatusCode::BAD_REQUEST, "role must be admin or user");
+    }
+    let hash = util::hash_password(&req.password);
+    match sqlx::query(
+        "INSERT INTO admin_users(username,password_hash,role) VALUES($1,$2,$3) RETURNING id",
+    )
+    .bind(&req.username)
+    .bind(&hash)
+    .bind(&role)
+    .fetch_one(&state.db)
+    .await
+    {
+        Ok(r) => {
+            state.audit("user_create", &req.username, &role);
+            ok(json!({"id": r.get::<i32,_>("id"), "username": req.username, "role": role}))
+        }
+        Err(sqlx::Error::Database(db)) if db.code().as_deref() == Some("23505") => {
+            err(StatusCode::CONFLICT, "username already exists")
+        }
+        Err(e) => db_err(e),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct PatchUserReq {
+    role: Option<String>,
+    disabled: Option<bool>,
+}
+
+pub async fn patch_user(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Path(id): Path<i32>,
+    Json(req): Json<PatchUserReq>,
+) -> Response {
+    if let Err(resp) = require_admin(&user) {
+        return resp;
+    }
+    if let Some(role) = &req.role {
+        if !["admin", "user"].contains(&role.as_str()) {
+            return err(StatusCode::BAD_REQUEST, "role must be admin or user");
+        }
+    }
+    let target = match state.get_user(id).await {
+        Ok(Some(u)) => u,
+        Ok(None) => return err(StatusCode::NOT_FOUND, "user not found"),
+        Err(e) => return db_err(e),
+    };
+    let demoting = target.is_admin() && req.role.as_deref() == Some("user");
+    let disabling = req.disabled == Some(true) && !target.disabled;
+    if disabling && id == user.id {
+        return err(StatusCode::BAD_REQUEST, "cannot disable yourself");
+    }
+    if (demoting || disabling) && target.is_admin() {
+        // Never leave the system without an enabled admin.
+        let others: i64 = match sqlx::query(
+            "SELECT count(*) AS c FROM admin_users WHERE role='admin' AND NOT disabled AND id<>$1",
+        )
+        .bind(id)
+        .fetch_one(&state.db)
+        .await
+        {
+            Ok(r) => r.get("c"),
+            Err(e) => return db_err(e),
+        };
+        if others == 0 {
+            return err(StatusCode::CONFLICT, "cannot demote or disable the last admin");
+        }
+    }
+    if let Some(role) = &req.role {
+        if let Err(e) = sqlx::query("UPDATE admin_users SET role=$1 WHERE id=$2")
+            .bind(role)
+            .bind(id)
+            .execute(&state.db)
+            .await
+        {
+            return db_err(e);
+        }
+    }
+    if let Some(disabled) = req.disabled {
+        if let Err(e) = sqlx::query("UPDATE admin_users SET disabled=$1 WHERE id=$2")
+            .bind(disabled)
+            .bind(id)
+            .execute(&state.db)
+            .await
+        {
+            return db_err(e);
+        }
+        if disabled {
+            // Existing sessions die immediately.
+            let _ = sqlx::query("DELETE FROM sessions WHERE user_id=$1")
+                .bind(id)
+                .execute(&state.db)
+                .await;
+        }
+    }
+    state.audit("user_patch", &target.username, &format!("role={:?} disabled={:?}", req.role, req.disabled));
+    ok(json!({}))
+}
+
+#[derive(Deserialize)]
+pub struct ResetPasswordReq {
+    new_password: Option<String>,
+}
+
+pub async fn reset_user_password(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Path(id): Path<i32>,
+    body: Option<Json<ResetPasswordReq>>,
+) -> Response {
+    if let Err(resp) = require_admin(&user) {
+        return resp;
+    }
+    let target_name = match state.get_user(id).await {
+        Ok(Some(u)) => u.username,
+        Ok(None) => return err(StatusCode::NOT_FOUND, "user not found"),
+        Err(e) => return db_err(e),
+    };
+    let password = match body.and_then(|Json(b)| b.new_password).filter(|p| !p.is_empty()) {
+        Some(p) => {
+            if p.len() < 6 {
+                return err(StatusCode::BAD_REQUEST, "password must be at least 6 characters");
+            }
+            p
+        }
+        None => util::random_password(),
+    };
+    let hash = util::hash_password(&password);
+    if let Err(e) = sqlx::query("UPDATE admin_users SET password_hash=$1 WHERE id=$2")
+        .bind(&hash)
+        .bind(id)
+        .execute(&state.db)
+        .await
+    {
+        return db_err(e);
+    }
+    let _ = sqlx::query("DELETE FROM sessions WHERE user_id=$1")
+        .bind(id)
+        .execute(&state.db)
+        .await;
+    state.audit("user_reset_password", &target_name, "");
+    ok(json!({"password": password}))
+}
+
+pub async fn delete_user(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Path(id): Path<i32>,
+) -> Response {
+    if let Err(resp) = require_admin(&user) {
+        return resp;
+    }
+    if id == user.id {
+        return err(StatusCode::BAD_REQUEST, "cannot delete yourself");
+    }
+    let target = match state.get_user(id).await {
+        Ok(Some(u)) => u,
+        Ok(None) => return err(StatusCode::NOT_FOUND, "user not found"),
+        Err(e) => return db_err(e),
+    };
+    if target.is_admin() {
+        let others: i64 = match sqlx::query(
+            "SELECT count(*) AS c FROM admin_users WHERE role='admin' AND id<>$1",
+        )
+        .bind(id)
+        .fetch_one(&state.db)
+        .await
+        {
+            Ok(r) => r.get("c"),
+            Err(e) => return db_err(e),
+        };
+        if others == 0 {
+            return err(StatusCode::CONFLICT, "cannot delete the last admin");
+        }
+    }
+    let buckets: i64 = match sqlx::query("SELECT count(*) AS c FROM buckets WHERE owner_id=$1")
+        .bind(id)
+        .fetch_one(&state.db)
+        .await
+    {
+        Ok(r) => r.get("c"),
+        Err(e) => return db_err(e),
+    };
+    if buckets > 0 {
+        return err(StatusCode::CONFLICT, "user still owns buckets");
+    }
+    // Sessions and access keys cascade; multipart uploads keep user_id NULL.
+    match sqlx::query("DELETE FROM admin_users WHERE id=$1")
+        .bind(id)
+        .execute(&state.db)
+        .await
+    {
+        Ok(_) => {
+            state.audit("user_delete", &target.username, "");
+            ok(json!({}))
+        }
+        Err(e) => db_err(e),
+    }
+}
+
+// ---------- bucket versioning / policy / lifecycle (REST) ----------
+
+pub async fn get_versioning(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Path(name): Path<String>,
+) -> Response {
+    match authorize_bucket(&state, &user, &name).await {
+        Ok(b) => ok(json!({"status": b.versioning})),
+        Err(resp) => resp,
+    }
+}
+
+#[derive(Deserialize)]
+pub struct VersioningReq {
+    status: String,
+}
+
+pub async fn put_versioning(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Path(name): Path<String>,
+    Json(req): Json<VersioningReq>,
+) -> Response {
+    let bucket = match authorize_bucket_action(&state, &user, &name, "s3:PutBucketVersioning", None).await {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    match req.status.as_str() {
+        "enabled" | "suspended" => match state.set_versioning(&name, &req.status).await {
+            Ok(()) => {
+                state.audit("bucket_versioning_put", &name, &req.status);
+                ok(json!({}))
+            }
+            Err(e) => any_err(e),
+        },
+        // Versioning can never be turned back off once enabled (S3 rule);
+        // accepting "disabled" as a no-op only while it is still disabled.
+        "disabled" if bucket.versioning == "disabled" => ok(json!({})),
+        _ => err(
+            StatusCode::BAD_REQUEST,
+            "status must be enabled or suspended (versioning cannot be disabled once enabled)",
+        ),
+    }
+}
+
+pub async fn get_policy(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Path(name): Path<String>,
+) -> Response {
+    match authorize_bucket(&state, &user, &name).await {
+        Ok(b) => ok(json!({"policy": b.policy})),
+        Err(resp) => resp,
+    }
+}
+
+#[derive(Deserialize)]
+pub struct PolicyReq {
+    policy: Value,
+}
+
+pub async fn put_policy(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Path(name): Path<String>,
+    Json(req): Json<PolicyReq>,
+) -> Response {
+    if let Err(resp) = authorize_bucket_action(&state, &user, &name, "s3:PutBucketPolicy", None).await {
+        return resp;
+    }
+    if let Err(msg) = store::validate_policy(&req.policy) {
+        return err(StatusCode::BAD_REQUEST, &format!("invalid policy: {}", msg));
+    }
+    match sqlx::query("UPDATE buckets SET policy=$1 WHERE name=$2")
+        .bind(&req.policy)
+        .bind(&name)
+        .execute(&state.db)
+        .await
+    {
+        Ok(_) => {
+            state.audit("bucket_policy_put", &name, "");
+            ok(json!({}))
+        }
+        Err(e) => db_err(e),
+    }
+}
+
+pub async fn delete_policy(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Path(name): Path<String>,
+) -> Response {
+    if let Err(resp) = authorize_bucket_action(&state, &user, &name, "s3:DeleteBucketPolicy", None).await {
+        return resp;
+    }
+    match sqlx::query("UPDATE buckets SET policy=NULL WHERE name=$1")
+        .bind(&name)
+        .execute(&state.db)
+        .await
+    {
+        Ok(_) => {
+            state.audit("bucket_policy_delete", &name, "");
+            ok(json!({}))
+        }
+        Err(e) => db_err(e),
+    }
+}
+
+pub async fn get_lifecycle(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Path(name): Path<String>,
+) -> Response {
+    match authorize_bucket(&state, &user, &name).await {
+        Ok(b) => {
+            let rules: Vec<Value> = b
+                .lifecycle
+                .as_ref()
+                .map(|v| {
+                    store::parse_lifecycle_rules(v)
+                        .iter()
+                        .map(|r| r.to_json())
+                        .collect()
+                })
+                .unwrap_or_default();
+            ok(json!({"rules": rules}))
+        }
+        Err(resp) => resp,
+    }
+}
+
+#[derive(Deserialize)]
+pub struct LifecycleReq {
+    rules: Value,
+}
+
+pub async fn put_lifecycle(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Path(name): Path<String>,
+    Json(req): Json<LifecycleReq>,
+) -> Response {
+    if let Err(resp) = authorize_bucket_action(&state, &user, &name, "s3:PutLifecycleConfiguration", None).await {
+        return resp;
+    }
+    let rules = match store::validate_lifecycle_rules(&req.rules) {
+        Ok(r) => r,
+        Err(msg) => return err(StatusCode::BAD_REQUEST, &format!("invalid lifecycle rules: {}", msg)),
+    };
+    let stored = if rules.is_empty() {
+        None
+    } else {
+        Some(Value::Array(rules.iter().map(|r| r.to_json()).collect()))
+    };
+    match sqlx::query("UPDATE buckets SET lifecycle=$1 WHERE name=$2")
+        .bind(&stored)
+        .bind(&name)
+        .execute(&state.db)
+        .await
+    {
+        Ok(_) => {
+            state.audit("bucket_lifecycle_put", &name, "");
+            ok(json!({}))
+        }
+        Err(e) => db_err(e),
+    }
+}
+
+pub async fn delete_lifecycle(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Path(name): Path<String>,
+) -> Response {
+    if let Err(resp) = authorize_bucket_action(&state, &user, &name, "s3:PutLifecycleConfiguration", None).await {
+        return resp;
+    }
+    match sqlx::query("UPDATE buckets SET lifecycle=NULL WHERE name=$1")
+        .bind(&name)
+        .execute(&state.db)
+        .await
+    {
+        Ok(_) => {
+            state.audit("bucket_lifecycle_delete", &name, "");
+            ok(json!({}))
+        }
+        Err(e) => db_err(e),
+    }
+}
+
+pub async fn run_lifecycle(State(state): State<AppState>, Extension(user): Extension<UserInfo>) -> Response {
+    if let Err(resp) = require_admin(&user) {
+        return resp;
+    }
+    match state.run_lifecycle().await {
+        Ok((expired_objects, aborted_multipart, expired_versions)) => ok(json!({
+            "expired_objects": expired_objects,
+            "aborted_multipart": aborted_multipart,
+            "expired_versions": expired_versions,
+        })),
+        Err(e) => any_err(e),
+    }
+}
+
+// ---------- object versions (REST) ----------
+
+pub async fn list_versions(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Path(name): Path<String>,
+    Query(q): Query<KeyQuery>,
+) -> Response {
+    if let Err(resp) = authorize_bucket_action(&state, &user, &name, "s3:ListBucketVersions", None).await {
+        return resp;
+    }
+    let key = q.key.filter(|k| !k.is_empty());
+    match state.list_versions(&name, key.as_deref()).await {
+        Ok(versions) => {
+            let items: Vec<Value> = versions
+                .iter()
+                .map(|v| {
+                    json!({
+                        "key": v.key,
+                        "version_id": v.version_id,
+                        "size": v.size,
+                        "etag": v.etag,
+                        "last_modified": util::iso8601(v.updated_at),
+                        "is_latest": v.is_latest,
+                        "is_delete_marker": v.is_delete_marker,
+                        "storage_class": v.storage_class,
+                        "restore_until": v.restore_until.map(util::iso8601),
+                        "acl": v.acl,
+                    })
+                })
+                .collect();
+            // Paginated shape only when limit is given; plain array otherwise.
+            match q.limit {
+                Some(limit) => {
+                    let limit = limit.clamp(1, 200) as usize;
+                    let offset = q.offset.unwrap_or(0).max(0) as usize;
+                    let total = items.len();
+                    let page: Vec<Value> =
+                        items.into_iter().skip(offset).take(limit).collect();
+                    ok(json!({ "items": page, "total": total, "limit": limit, "offset": offset }))
+                }
+                None => ok(Value::Array(items)),
+            }
+        }
+        Err(e) => db_err(e),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct RestoreVersionReq {
+    key: String,
+    version_id: String,
+}
+
+pub async fn restore_version(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Path(name): Path<String>,
+    Json(req): Json<RestoreVersionReq>,
+) -> Response {
+    if req.key.is_empty() || req.version_id.is_empty() {
+        return err(StatusCode::BAD_REQUEST, "key and version_id are required");
+    }
+    if let Err(resp) = authorize_bucket_action(&state, &user, &name, "s3:PutObject", Some(&req.key)).await {
+        return resp;
+    }
+    match state.restore_version(&name, &req.key, &req.version_id).await {
+        Ok(Some(m)) => {
+            state.audit("object_version_restore", &format!("{}/{}", name, req.key), &req.version_id);
+            ok(json!({"key": m.key, "size": m.size, "etag": m.etag}))
+        }
+        Ok(None) => err(StatusCode::NOT_FOUND, "object version not found"),
+        Err(e) => err(StatusCode::BAD_REQUEST, &format!("{}", e)),
+    }
+}
+
+pub async fn delete_version(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Path(name): Path<String>,
+    Query(q): Query<KeyQuery>,
+) -> Response {
+    let (Some(key), Some(version_id)) = (
+        q.key.filter(|k| !k.is_empty()),
+        q.version_id.filter(|v| !v.is_empty()),
+    ) else {
+        return err(StatusCode::BAD_REQUEST, "key and version_id are required");
+    };
+    if let Err(resp) = authorize_bucket_action(&state, &user, &name, "s3:DeleteObjectVersion", Some(&key)).await {
+        return resp;
+    }
+    match state.delete_version(&name, &key, &version_id).await {
+        Ok(true) => {
+            state.audit("object_version_delete", &format!("{}/{}", name, key), &version_id);
+            ok(json!({}))
+        }
+        Ok(false) => err(StatusCode::NOT_FOUND, "object version not found"),
+        Err(e) => any_err(e),
+    }
+}
+
+// ---------- folder delete / rename (REST) ----------
+
+fn normalize_prefix(raw: &str) -> Option<String> {
+    let mut p = raw.trim_start_matches('/').to_string();
+    if p.is_empty() {
+        return None;
+    }
+    if !p.ends_with('/') {
+        p.push('/');
+    }
+    Some(p)
+}
+
+#[derive(Deserialize)]
+pub struct FolderQuery {
+    prefix: Option<String>,
+}
+
+pub async fn delete_folder(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Path(name): Path<String>,
+    Query(q): Query<FolderQuery>,
+) -> Response {
+    let Some(prefix) = q.prefix.as_deref().and_then(normalize_prefix) else {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "prefix is required and must not be empty (refusing to delete the whole bucket)",
+        );
+    };
+    if let Err(resp) = authorize_bucket_action(&state, &user, &name, "s3:DeleteObject", Some(&prefix)).await {
+        return resp;
+    }
+    match state.delete_prefix(&name, &prefix).await {
+        Ok(deleted) => {
+            state.audit("folder_delete", &format!("{}/{}", name, prefix), &format!("{} objects", deleted));
+            ok(json!({"deleted": deleted}))
+        }
+        Err(e) => any_err(e),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct RenameFolderReq {
+    from: String,
+    to: String,
+}
+
+pub async fn rename_folder(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Path(name): Path<String>,
+    Json(req): Json<RenameFolderReq>,
+) -> Response {
+    let (Some(from), Some(to)) = (normalize_prefix(&req.from), normalize_prefix(&req.to)) else {
+        return err(StatusCode::BAD_REQUEST, "from and to prefixes are required and must not be empty");
+    };
+    if from == to {
+        return err(StatusCode::BAD_REQUEST, "from and to are the same");
+    }
+    if to.starts_with(&from) {
+        return err(StatusCode::BAD_REQUEST, "cannot rename a folder into itself");
+    }
+    if let Err(resp) = authorize_bucket_action(&state, &user, &name, "s3:DeleteObject", Some(&from)).await {
+        return resp;
+    }
+    if let Err(resp) = check_iam(&user, "s3:PutObject", &name, Some(&to)) {
+        return resp;
+    }
+    // Refuse to overwrite existing destination keys.
+    let collisions: i64 = match sqlx::query(
+        "SELECT count(*) AS c FROM objects WHERE bucket=$1 AND key LIKE $2 ESCAPE '\\'",
+    )
+    .bind(&name)
+    .bind(format!("{}%", util::like_escape(&to)))
+    .fetch_one(&state.db)
+    .await
+    {
+        Ok(r) => r.get("c"),
+        Err(e) => return db_err(e),
+    };
+    if collisions > 0 {
+        return err(StatusCode::CONFLICT, "destination folder already contains objects");
+    }
+    match state.rename_prefix(&name, &from, &to).await {
+        Ok(moved) => {
+            state.audit("folder_rename", &format!("{}/{}", name, from), &to);
+            ok(json!({"moved": moved}))
+        }
+        Err(e) => any_err(e),
+    }
+}
+
+
+// ---------- system settings ----------
+
+async fn multipart_part_size_mb(state: &AppState) -> i64 {
+    sqlx::query_scalar::<_, String>(
+        "SELECT value FROM system_settings WHERE key='multipart_part_size_mb'",
+    )
+    .fetch_optional(&state.db)
+    .await
+    .ok()
+    .flatten()
+    .and_then(|v| v.parse::<i64>().ok())
+    .filter(|v| (1..=1024).contains(v))
+    .unwrap_or(8)
+}
+
+pub async fn settings_json(state: &AppState) -> Value {
+    let oidc_secret = state.get_setting("oidc_client_secret").await.unwrap_or_default();
+    json!({
+        "storage_prefix": state.storage_prefix(),
+        "multipart_part_size_mb": multipart_part_size_mb(state).await,
+        "virtual_host_domain": state.virtual_host_domain(),
+        "backup_interval_hours": state.setting_i64("backup_interval_hours", 0).await,
+        "backup_target_bucket": state.get_setting("backup_target_bucket").await.unwrap_or_default(),
+        "backup_keep": state.setting_i64("backup_keep", 7).await,
+        "alert_webhook_url": state.get_setting("alert_webhook_url").await.unwrap_or_default(),
+        "alert_disk_pct": state.setting_f64("alert_disk_pct", 90.0).await,
+        "alert_quota_pct": state.setting_f64("alert_quota_pct", 90.0).await,
+        "oidc_issuer": state.get_setting("oidc_issuer").await.unwrap_or_default(),
+        "oidc_client_id": state.get_setting("oidc_client_id").await.unwrap_or_default(),
+        "oidc_has_secret": !oidc_secret.is_empty(),
+        "oidc_redirect_uri": state.get_setting("oidc_redirect_uri").await.unwrap_or_default(),
+        "upload_rate_mbps": state.setting_f64("upload_rate_mbps", 0.0).await,
+        "download_rate_mbps": state.setting_f64("download_rate_mbps", 0.0).await,
+    })
+}
+
+pub async fn get_settings(State(state): State<AppState>) -> Response {
+    ok(settings_json(&state).await)
+}
+
+#[derive(Deserialize)]
+pub struct SettingsReq {
+    storage_prefix: Option<String>,
+    multipart_part_size_mb: Option<i64>,
+    virtual_host_domain: Option<String>,
+    backup_interval_hours: Option<i64>,
+    backup_target_bucket: Option<String>,
+    backup_keep: Option<i64>,
+    alert_webhook_url: Option<String>,
+    alert_disk_pct: Option<f64>,
+    alert_quota_pct: Option<f64>,
+    oidc_issuer: Option<String>,
+    oidc_client_id: Option<String>,
+    oidc_client_secret: Option<String>,
+    oidc_redirect_uri: Option<String>,
+    upload_rate_mbps: Option<f64>,
+    download_rate_mbps: Option<f64>,
+}
+
+pub async fn put_settings(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Json(req): Json<SettingsReq>,
+) -> Response {
+    if let Err(r) = require_admin(&user) {
+        return r;
+    }
+    if let Some(raw) = &req.storage_prefix {
+        let prefix = raw.trim().trim_end_matches('/').to_string();
+        if !store::valid_storage_prefix(&prefix) {
+            return err(
+                StatusCode::BAD_REQUEST,
+                "storage_prefix must be an absolute path like /data/obj",
+            );
+        }
+        if let Err(e) = tokio::fs::create_dir_all(&prefix).await {
+            return any_err(e.into());
+        }
+        if let Err(e) = state.set_setting("storage_prefix", &prefix).await {
+            return db_err(e);
+        }
+        *state.storage_prefix.write().unwrap() = prefix;
+    }
+    if let Some(mb) = req.multipart_part_size_mb {
+        if !(1..=1024).contains(&mb) {
+            return err(
+                StatusCode::BAD_REQUEST,
+                "multipart_part_size_mb must be between 1 and 1024",
+            );
+        }
+        if let Err(e) = state.set_setting("multipart_part_size_mb", &mb.to_string()).await {
+            return db_err(e);
+        }
+    }
+    if let Some(domain) = &req.virtual_host_domain {
+        let domain = domain.trim().trim_start_matches('.').trim_end_matches('.').to_ascii_lowercase();
+        let valid = domain.is_empty()
+            || (domain.len() <= 253
+                && domain.contains('.')
+                && domain.split('.').all(|seg| {
+                    !seg.is_empty() && seg.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+                }));
+        if !valid {
+            return err(StatusCode::BAD_REQUEST, "virtual_host_domain must be a domain like s3.example.com or empty");
+        }
+        if let Err(e) = state.set_setting("virtual_host_domain", &domain).await {
+            return db_err(e);
+        }
+        *state.virtual_host_domain.write().unwrap() = domain;
+    }
+    // v4 settings: absent = unchanged; empty string clears string fields.
+    macro_rules! set_num {
+        ($field:expr, $key:expr, $min:expr, $max:expr) => {
+            if let Some(v) = $field {
+                if !($min..=$max).contains(&v) {
+                    return err(StatusCode::BAD_REQUEST, concat!($key, " out of range"));
+                }
+                if let Err(e) = state.set_setting($key, &v.to_string()).await {
+                    return db_err(e);
+                }
+            }
+        };
+    }
+    set_num!(req.backup_interval_hours, "backup_interval_hours", 0, 8760);
+    set_num!(req.backup_keep, "backup_keep", 0, 1000);
+    set_num!(req.alert_disk_pct, "alert_disk_pct", 0.0, 100.0);
+    set_num!(req.alert_quota_pct, "alert_quota_pct", 0.0, 100.0);
+    set_num!(req.upload_rate_mbps, "upload_rate_mbps", 0.0, 100000.0);
+    set_num!(req.download_rate_mbps, "download_rate_mbps", 0.0, 100000.0);
+    if let Some(bucket) = &req.backup_target_bucket {
+        let bucket = bucket.trim().to_string();
+        if !bucket.is_empty() && !util::valid_bucket_name(&bucket) {
+            return err(StatusCode::BAD_REQUEST, "backup_target_bucket must be a valid bucket name or empty");
+        }
+        if let Err(e) = state.set_setting("backup_target_bucket", &bucket).await {
+            return db_err(e);
+        }
+    }
+    if let Some(url) = &req.alert_webhook_url {
+        let url = url.trim().to_string();
+        if !url.is_empty() && !(url.starts_with("http://") || url.starts_with("https://")) {
+            return err(StatusCode::BAD_REQUEST, "alert_webhook_url must start with http:// or https:// or be empty");
+        }
+        if let Err(e) = state.set_setting("alert_webhook_url", &url).await {
+            return db_err(e);
+        }
+    }
+    for (value, key) in [
+        (&req.oidc_issuer, "oidc_issuer"),
+        (&req.oidc_client_id, "oidc_client_id"),
+        (&req.oidc_redirect_uri, "oidc_redirect_uri"),
+    ] {
+        if let Some(v) = value {
+            let v = v.trim().to_string();
+            if (key == "oidc_issuer" || key == "oidc_redirect_uri")
+                && !v.is_empty()
+                && !(v.starts_with("http://") || v.starts_with("https://"))
+            {
+                return err(StatusCode::BAD_REQUEST, &format!("{} must start with http:// or https:// or be empty", key));
+            }
+            if let Err(e) = state.set_setting(key, &v).await {
+                return db_err(e);
+            }
+        }
+    }
+    if let Some(secret) = &req.oidc_client_secret {
+        // Stored encrypted with the master key; empty clears it. The
+        // plaintext is never returned by GET (oidc_has_secret only).
+        let stored = if secret.is_empty() {
+            String::new()
+        } else {
+            auth::encrypt_secret(&state.master_key, secret)
+        };
+        if let Err(e) = state.set_setting("oidc_client_secret", &stored).await {
+            return db_err(e);
+        }
+    }
+    state.audit("settings_update", "system", "");
+    ok(settings_json(&state).await)
+}
+
+
+// ---------- v3 features (REST) ----------
+
+pub async fn preview(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Path(name): Path<String>,
+    Query(q): Query<KeyQuery>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(key) = q.key.filter(|k| !k.is_empty()) else {
+        return err(StatusCode::BAD_REQUEST, "key is required");
+    };
+    if let Err(resp) = authorize_bucket_action(&state, &user, &name, "s3:GetObject", Some(&key)).await {
+        return resp;
+    }
+    match state.get_object_meta(&name, &key).await {
+        Ok(Some(m)) => serve_object(&state, &m, &headers, true).await,
+        Ok(None) => err(StatusCode::NOT_FOUND, "object not found"),
+        Err(e) => db_err(e),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct BatchKeysReq {
+    keys: Vec<String>,
+}
+
+pub async fn batch_delete(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Path(name): Path<String>,
+    Json(req): Json<BatchKeysReq>,
+) -> Response {
+    if let Err(resp) = authorize_bucket(&state, &user, &name).await {
+        return resp;
+    }
+    if req.keys.is_empty() || req.keys.len() > 1000 {
+        return err(StatusCode::BAD_REQUEST, "keys must contain 1-1000 entries");
+    }
+    let mut deleted: Vec<String> = Vec::new();
+    let mut errors: Vec<Value> = Vec::new();
+    for key in &req.keys {
+        if !policy_allows(&user, "s3:DeleteObject", &name, Some(key)) {
+            errors.push(json!({"key": key, "error": "Access Denied by IAM user policy"}));
+            continue;
+        }
+        match state.delete_object(&name, key).await {
+            Ok(out) if out.existed => deleted.push(key.clone()),
+            Ok(_) => errors.push(json!({"key": key, "error": "object not found"})),
+            Err(e) => errors.push(json!({"key": key, "error": format!("{}", e)})),
+        }
+    }
+    state.audit("object_batch_delete", &name, &format!("{} deleted, {} errors", deleted.len(), errors.len()));
+    ok(json!({"deleted": deleted, "errors": errors}))
+}
+
+async fn zip_response(
+    state: &AppState,
+    bucket: &str,
+    keys: &[String],
+    filename: &str,
+) -> Response {
+    let named: Vec<(String, String)> =
+        keys.iter().map(|k| (k.clone(), k.clone())).collect();
+    zip_response_named(state, bucket, &named, filename).await
+}
+
+/// named: (zip entry name, object key). Folder placeholders and
+/// GLACIER-locked objects are skipped.
+async fn zip_response_named(
+    state: &AppState,
+    bucket: &str,
+    named: &[(String, String)],
+    filename: &str,
+) -> Response {
+    let mut entries: Vec<(String, store::ObjectMeta)> = Vec::new();
+    for (entry_name, key) in named {
+        if let Ok(Some(m)) = state.get_object_meta(bucket, key).await {
+            if !(m.key.ends_with('/') && m.size == 0) && !m.is_glacier_locked() {
+                entries.push((entry_name.clone(), m));
+            }
+        }
+    }
+    let stream = store::throttled_download_stream(
+        state,
+        store::zip_stream(state.clone(), entries),
+    )
+    .await;
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/zip")
+        .header(
+            header::CONTENT_DISPOSITION,
+            format!("attachment; filename*=UTF-8''{}", util::aws_uri_encode(filename, true)),
+        )
+        .body(Body::from_stream(stream))
+        .unwrap()
+}
+
+pub async fn batch_download(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Path(name): Path<String>,
+    Json(req): Json<BatchKeysReq>,
+) -> Response {
+    if let Err(resp) = authorize_bucket(&state, &user, &name).await {
+        return resp;
+    }
+    if req.keys.is_empty() || req.keys.len() > 1000 {
+        return err(StatusCode::BAD_REQUEST, "keys must contain 1-1000 entries");
+    }
+    for key in &req.keys {
+        if let Err(resp) = check_iam(&user, "s3:GetObject", &name, Some(key)) {
+            return resp;
+        }
+    }
+    zip_response(&state, &name, &req.keys, &format!("{}-objects.zip", name)).await
+}
+
+pub async fn bucket_backup(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Path(name): Path<String>,
+) -> Response {
+    if let Err(resp) = authorize_bucket_action(&state, &user, &name, "s3:ListBucket", None).await {
+        return resp;
+    }
+    let rows = sqlx::query(
+        "SELECT key FROM objects WHERE bucket=$1 AND NOT is_delete_marker ORDER BY key",
+    )
+    .bind(&name)
+    .fetch_all(&state.db)
+    .await;
+    let keys: Vec<String> = match rows {
+        Ok(rows) => rows.iter().map(|r| r.get("key")).collect(),
+        Err(e) => return db_err(e),
+    };
+    state.audit("bucket_backup", &name, &format!("{} objects", keys.len()));
+    zip_response(&state, &name, &keys, &format!("{}-backup.zip", name)).await
+}
+
+// ----- presigned GET links (HMAC-signed, no access key needed) -----
+
+fn presign_signature(state: &AppState, bucket: &str, key: &str, exp: i64) -> String {
+    use hmac::Mac;
+    let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(&state.master_key)
+        .expect("hmac key");
+    mac.update(format!("presign\n{}\n{}\n{}", bucket, key, exp).as_bytes());
+    hex::encode(mac.finalize().into_bytes())
+}
+
+#[derive(Deserialize)]
+pub struct PresignReq {
+    key: String,
+    expires_secs: Option<i64>,
+}
+
+pub async fn presign(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Path(name): Path<String>,
+    Json(req): Json<PresignReq>,
+) -> Response {
+    if req.key.is_empty() {
+        return err(StatusCode::BAD_REQUEST, "key is required");
+    }
+    if let Err(resp) = authorize_bucket_action(&state, &user, &name, "s3:GetObject", Some(&req.key)).await {
+        return resp;
+    }
+    match state.get_object_meta(&name, &req.key).await {
+        Ok(Some(_)) => {}
+        Ok(None) => return err(StatusCode::NOT_FOUND, "object not found"),
+        Err(e) => return db_err(e),
+    }
+    let expires = req.expires_secs.unwrap_or(3600).clamp(60, 7 * 24 * 3600);
+    let exp = chrono::Utc::now().timestamp() + expires;
+    let expires_at = chrono::DateTime::<chrono::Utc>::from_timestamp(exp, 0)
+        .unwrap_or_else(chrono::Utc::now);
+    let link_id: i64 = match sqlx::query_scalar(
+        "INSERT INTO presigned_links(bucket,key,expires_at,created_by) VALUES($1,$2,$3,$4) RETURNING id",
+    )
+    .bind(&name)
+    .bind(&req.key)
+    .bind(expires_at)
+    .bind(&user.username)
+    .fetch_one(&state.db)
+    .await
+    {
+        Ok(id) => id,
+        Err(e) => return db_err(e),
+    };
+    let sig = presign_signature(&state, &name, &req.key, exp);
+    let encoded_key = req
+        .key
+        .split('/')
+        .map(|seg| util::aws_uri_encode(seg, true))
+        .collect::<Vec<_>>()
+        .join("/");
+    state.audit("presign_create", &format!("{}/{}", name, req.key), &format!("{}s", expires));
+    ok(json!({
+        "url": format!("/presigned/{}/{}?exp={}&sig={}&lid={}", name, encoded_key, exp, sig, link_id),
+        "expires_at": exp,
+        "expires_secs": expires,
+        "id": link_id,
+    }))
+}
+
+#[derive(Deserialize)]
+pub struct PresignedQuery {
+    exp: Option<i64>,
+    sig: Option<String>,
+    lid: Option<i64>,
+}
+
+pub async fn presigned_serve(
+    State(state): State<AppState>,
+    Path((bucket, key)): Path<(String, String)>,
+    Query(q): Query<PresignedQuery>,
+    headers: HeaderMap,
+) -> Response {
+    let (Some(exp), Some(sig)) = (q.exp, q.sig) else {
+        return err(StatusCode::FORBIDDEN, "missing exp/sig");
+    };
+    if exp < chrono::Utc::now().timestamp() {
+        return err(StatusCode::FORBIDDEN, "presigned link expired");
+    }
+    let expected = presign_signature(&state, &bucket, &key, exp);
+    if !util::constant_time_eq(expected.as_bytes(), sig.as_bytes()) {
+        return err(StatusCode::FORBIDDEN, "invalid signature");
+    }
+    // Links issued after v4 carry lid and are checked against the DB so
+    // they can be revoked; legacy links without lid stay signature-only.
+    if let Some(lid) = q.lid {
+        let row = sqlx::query(
+            "SELECT revoked, expires_at FROM presigned_links WHERE id=$1 AND bucket=$2 AND key=$3",
+        )
+        .bind(lid)
+        .bind(&bucket)
+        .bind(&key)
+        .fetch_optional(&state.db)
+        .await;
+        match row {
+            Ok(Some(r)) => {
+                let revoked: bool = r.get("revoked");
+                let expires_at: chrono::DateTime<chrono::Utc> = r.get("expires_at");
+                if revoked {
+                    return err(StatusCode::FORBIDDEN, "presigned link has been revoked");
+                }
+                if expires_at <= chrono::Utc::now() {
+                    return err(StatusCode::FORBIDDEN, "presigned link expired");
+                }
+            }
+            Ok(None) => return err(StatusCode::FORBIDDEN, "presigned link not found"),
+            Err(e) => return db_err(e),
+        }
+    }
+    match state.get_object_meta(&bucket, &key).await {
+        Ok(Some(m)) => serve_object(&state, &m, &headers, true).await,
+        Ok(None) => err(StatusCode::NOT_FOUND, "object not found"),
+        Err(e) => db_err(e),
+    }
+}
+
+// ----- static website hosting (public) -----
+
+pub async fn website_serve(
+    State(state): State<AppState>,
+    Path(params): Path<std::collections::HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    let bucket = params.get("bucket").cloned().unwrap_or_default();
+    let path = params.get("path").cloned().unwrap_or_default();
+    let info = match state.get_bucket(&bucket).await {
+        Ok(Some(b)) => b,
+        _ => return err(StatusCode::NOT_FOUND, "not found"),
+    };
+    let Some(site) = info.website.clone() else {
+        return err(StatusCode::NOT_FOUND, "website hosting is not enabled for this bucket");
+    };
+    if site.get("enabled").and_then(|v| v.as_bool()) == Some(false) {
+        return err(StatusCode::NOT_FOUND, "website hosting is not enabled for this bucket");
+    }
+    let index = site.get("index").and_then(|v| v.as_str()).unwrap_or("index.html").to_string();
+    let error_doc = site.get("error").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let mut key = path.trim_start_matches('/').to_string();
+    if key.is_empty() || key.ends_with('/') {
+        key = format!("{}{}", key, index);
+    }
+    match state.get_object_meta(&bucket, &key).await {
+        Ok(Some(m)) => {
+            let mut resp = serve_object(&state, &m, &headers, true).await;
+            apply_cors_headers(&info, &headers, &mut resp);
+            resp
+        }
+        _ => {
+            // Directory without trailing slash: try <path>/<index>.
+            if !path.is_empty() && !path.ends_with('/') {
+                let alt = format!("{}/{}", key, index);
+                if let Ok(Some(m)) = state.get_object_meta(&bucket, &alt).await {
+                    let mut resp = serve_object(&state, &m, &headers, true).await;
+                    apply_cors_headers(&info, &headers, &mut resp);
+                    return resp;
+                }
+            }
+            if !error_doc.is_empty() {
+                if let Ok(Some(m)) = state.get_object_meta(&bucket, &error_doc).await {
+                    let mut resp = serve_object(&state, &m, &headers, true).await;
+                    *resp.status_mut() = StatusCode::NOT_FOUND;
+                    return resp;
+                }
+            }
+            err(StatusCode::NOT_FOUND, "not found")
+        }
+    }
+}
+
+pub fn apply_cors_headers(info: &BucketInfo, req_headers: &HeaderMap, resp: &mut Response) {
+    let Some(origin) = req_headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) else {
+        return;
+    };
+    if let Some((allow, rule)) = store::cors_match(info.cors.as_ref(), origin, None) {
+        let h = resp.headers_mut();
+        if let Ok(v) = allow.parse() {
+            h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, v);
+        }
+        h.insert(header::VARY, "Origin".parse().unwrap());
+        if let Some(expose) = rule.get("expose_headers").and_then(|v| v.as_array()) {
+            let joined = expose.iter().filter_map(|e| e.as_str()).collect::<Vec<_>>().join(", ");
+            if !joined.is_empty() {
+                if let Ok(v) = joined.parse() {
+                    h.insert(header::ACCESS_CONTROL_EXPOSE_HEADERS, v);
+                }
+            }
+        }
+    }
+}
+
+// ----- object tags -----
+
+#[derive(Deserialize)]
+pub struct TagsReq {
+    key: String,
+    tags: Value,
+}
+
+fn validate_tags(tags: &Value) -> Result<Value, String> {
+    let obj = tags.as_object().ok_or("tags must be an object of string values")?;
+    if obj.len() > 10 {
+        return Err("at most 10 tags per object".to_string());
+    }
+    let mut map = serde_json::Map::new();
+    for (k, v) in obj {
+        if k.is_empty() || k.len() > 128 {
+            return Err("tag key must be 1-128 chars".to_string());
+        }
+        let v = v.as_str().ok_or("tag values must be strings")?;
+        if v.len() > 256 {
+            return Err("tag value must be at most 256 chars".to_string());
+        }
+        map.insert(k.clone(), json!(v));
+    }
+    Ok(Value::Object(map))
+}
+
+pub async fn get_tags(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Path(name): Path<String>,
+    Query(q): Query<KeyQuery>,
+) -> Response {
+    let Some(key) = q.key.filter(|k| !k.is_empty()) else {
+        return err(StatusCode::BAD_REQUEST, "key is required");
+    };
+    if let Err(resp) = authorize_bucket_action(&state, &user, &name, "s3:GetObjectTagging", Some(&key)).await {
+        return resp;
+    }
+    let meta = match &q.version_id {
+        Some(vid) => state.get_object_version(&name, &key, vid).await,
+        None => state.get_object_meta(&name, &key).await,
+    };
+    match meta {
+        Ok(Some(m)) => ok(json!({"key": key, "tags": m.tags})),
+        Ok(None) => err(StatusCode::NOT_FOUND, "object not found"),
+        Err(e) => db_err(e),
+    }
+}
+
+pub async fn put_tags(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Path(name): Path<String>,
+    Json(req): Json<TagsReq>,
+) -> Response {
+    if req.key.is_empty() {
+        return err(StatusCode::BAD_REQUEST, "key is required");
+    }
+    if let Err(resp) = authorize_bucket_action(&state, &user, &name, "s3:PutObjectTagging", Some(&req.key)).await {
+        return resp;
+    }
+    let tags = match validate_tags(&req.tags) {
+        Ok(t) => t,
+        Err(msg) => return err(StatusCode::BAD_REQUEST, &msg),
+    };
+    match state.get_object_row(&name, &req.key).await {
+        Ok(Some(m)) if !m.is_delete_marker => {}
+        Ok(_) => return err(StatusCode::NOT_FOUND, "object not found"),
+        Err(e) => return db_err(e),
+    }
+    if let Err(e) = sqlx::query("UPDATE objects SET tags=$1 WHERE bucket=$2 AND key=$3")
+        .bind(&tags).bind(&name).bind(&req.key).execute(&state.db).await
+    {
+        return db_err(e);
+    }
+    let _ = sqlx::query(
+        "UPDATE object_versions SET tags=$1 WHERE bucket=$2 AND key=$3 \
+         AND version_id=(SELECT version_id FROM objects WHERE bucket=$2 AND key=$3)",
+    )
+    .bind(&tags).bind(&name).bind(&req.key).execute(&state.db).await;
+    state.invalidate_object(&name, &req.key).await;
+    state.audit("object_tags_put", &format!("{}/{}", name, req.key), "");
+    ok(json!({"key": req.key, "tags": tags}))
+}
+
+pub async fn delete_tags(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Path(name): Path<String>,
+    Query(q): Query<KeyQuery>,
+) -> Response {
+    let Some(key) = q.key.filter(|k| !k.is_empty()) else {
+        return err(StatusCode::BAD_REQUEST, "key is required");
+    };
+    if let Err(resp) = authorize_bucket_action(&state, &user, &name, "s3:DeleteObjectTagging", Some(&key)).await {
+        return resp;
+    }
+    if let Err(e) = sqlx::query("UPDATE objects SET tags='{}'::jsonb WHERE bucket=$1 AND key=$2")
+        .bind(&name).bind(&key).execute(&state.db).await
+    {
+        return db_err(e);
+    }
+    state.invalidate_object(&name, &key).await;
+    state.audit("object_tags_delete", &format!("{}/{}", name, key), "");
+    ok(json!({}))
+}
+
+// ----- bucket config (quota/cors/website/lock/encryption/replication/notification) -----
+
+pub async fn get_bucket_config(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Path(name): Path<String>,
+) -> Response {
+    let b = match authorize_bucket(&state, &user, &name).await {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    let usage = sqlx::query(
+        "SELECT coalesce(sum(size),0)::bigint AS bytes, count(*) AS n FROM objects \
+         WHERE bucket=$1 AND NOT is_delete_marker",
+    )
+    .bind(&name)
+    .fetch_one(&state.db)
+    .await;
+    let (used_bytes, used_objects) = match usage {
+        Ok(r) => (r.get::<i64, _>("bytes"), r.get::<i64, _>("n")),
+        Err(_) => (0, 0),
+    };
+    ok(json!({
+        "quota_bytes": b.quota_bytes,
+        "quota_objects": b.quota_objects,
+        "used_bytes": used_bytes,
+        "used_objects": used_objects,
+        "cors": b.cors,
+        "website": b.website,
+        "object_lock_days": b.object_lock_days,
+        "encryption": b.encryption,
+        "replication": b.replication,
+        "notification": b.notification,
+        "inventory": b.inventory,
+    }))
+}
+
+
+/// Distinguish "field absent" (None) from "field: null" (Some(None)).
+fn double_option<'de, D, T>(de: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    Ok(Some(Option::deserialize(de)?))
+}
+use serde::Deserialize as _DeserializeTrait;
+
+#[derive(Deserialize)]
+pub struct BucketConfigReq {
+    #[serde(default, deserialize_with = "double_option")]
+    quota_bytes: Option<Option<i64>>,
+    #[serde(default, deserialize_with = "double_option")]
+    quota_objects: Option<Option<i64>>,
+    #[serde(default, deserialize_with = "double_option")]
+    cors: Option<Option<Value>>,
+    #[serde(default, deserialize_with = "double_option")]
+    website: Option<Option<Value>>,
+    #[serde(default, deserialize_with = "double_option")]
+    object_lock_days: Option<Option<i32>>,
+    encryption: Option<bool>,
+    #[serde(default, deserialize_with = "double_option")]
+    replication: Option<Option<Value>>,
+    #[serde(default, deserialize_with = "double_option")]
+    notification: Option<Option<Value>>,
+    #[serde(default, deserialize_with = "double_option")]
+    inventory: Option<Option<Value>>,
+}
+
+fn validate_cors(v: &Value) -> Result<Value, String> {
+    let rules = v.as_array().ok_or("cors must be an array of rules")?;
+    let mut out = Vec::new();
+    for (i, r) in rules.iter().enumerate() {
+        let str_list = |field: &str| -> Result<Vec<String>, String> {
+            match r.get(field) {
+                None | Some(Value::Null) => Ok(vec![]),
+                Some(Value::Array(items)) => items
+                    .iter()
+                    .map(|x| x.as_str().map(|s| s.to_string()).ok_or_else(|| format!("cors[{}].{} must be strings", i, field)))
+                    .collect(),
+                _ => Err(format!("cors[{}].{} must be an array", i, field)),
+            }
+        };
+        let origins = str_list("allowed_origins")?;
+        let methods = str_list("allowed_methods")?;
+        if origins.is_empty() || methods.is_empty() {
+            return Err(format!("cors[{}] needs allowed_origins and allowed_methods", i));
+        }
+        out.push(json!({
+            "allowed_origins": origins,
+            "allowed_methods": methods.iter().map(|m| m.to_ascii_uppercase()).collect::<Vec<_>>(),
+            "allowed_headers": str_list("allowed_headers")?,
+            "expose_headers": str_list("expose_headers")?,
+            "max_age_secs": r.get("max_age_secs").and_then(|x| x.as_i64()).unwrap_or(3600).clamp(0, 86400),
+        }));
+    }
+    Ok(Value::Array(out))
+}
+
+pub async fn put_bucket_config(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Path(name): Path<String>,
+    Json(req): Json<BucketConfigReq>,
+) -> Response {
+    if let Err(resp) = authorize_bucket(&state, &user, &name).await {
+        return resp;
+    }
+    // Each field: absent = unchanged, null = clear, value = set.
+    if let Some(q) = req.quota_bytes {
+        if q.map(|v| v < 0).unwrap_or(false) {
+            return err(StatusCode::BAD_REQUEST, "quota_bytes must be >= 0 or null");
+        }
+        if let Err(e) = sqlx::query("UPDATE buckets SET quota_bytes=$1 WHERE name=$2")
+            .bind(q).bind(&name).execute(&state.db).await { return db_err(e); }
+    }
+    if let Some(q) = req.quota_objects {
+        if q.map(|v| v < 0).unwrap_or(false) {
+            return err(StatusCode::BAD_REQUEST, "quota_objects must be >= 0 or null");
+        }
+        if let Err(e) = sqlx::query("UPDATE buckets SET quota_objects=$1 WHERE name=$2")
+            .bind(q).bind(&name).execute(&state.db).await { return db_err(e); }
+    }
+    if let Some(cors) = req.cors {
+        let stored = match cors {
+            None => None,
+            Some(v) => match validate_cors(&v) {
+                Ok(rules) if rules.as_array().map(|a| a.is_empty()).unwrap_or(true) => None,
+                Ok(rules) => Some(rules),
+                Err(msg) => return err(StatusCode::BAD_REQUEST, &msg),
+            },
+        };
+        if let Err(e) = sqlx::query("UPDATE buckets SET cors=$1 WHERE name=$2")
+            .bind(&stored).bind(&name).execute(&state.db).await { return db_err(e); }
+    }
+    if let Some(website) = req.website {
+        if let Some(w) = &website {
+            let index = w.get("index").and_then(|v| v.as_str()).unwrap_or("");
+            if index.is_empty() || index.contains("..") {
+                return err(StatusCode::BAD_REQUEST, "website.index is required");
+            }
+        }
+        if let Err(e) = sqlx::query("UPDATE buckets SET website=$1 WHERE name=$2")
+            .bind(&website).bind(&name).execute(&state.db).await { return db_err(e); }
+    }
+    if let Some(days) = req.object_lock_days {
+        if days.map(|d| !(0..=36500).contains(&d)).unwrap_or(false) {
+            return err(StatusCode::BAD_REQUEST, "object_lock_days must be 0-36500 or null");
+        }
+        let stored = days.filter(|d| *d > 0);
+        if let Err(e) = sqlx::query("UPDATE buckets SET object_lock_days=$1 WHERE name=$2")
+            .bind(stored).bind(&name).execute(&state.db).await { return db_err(e); }
+    }
+    if let Some(enc) = req.encryption {
+        if enc {
+            // Make sure the SSE key exists before any encrypted write.
+            if let Err(e) = state.ensure_sse_key().await {
+                return any_err(e);
+            }
+        }
+        if let Err(e) = sqlx::query("UPDATE buckets SET encryption=$1 WHERE name=$2")
+            .bind(enc).bind(&name).execute(&state.db).await { return db_err(e); }
+    }
+    if let Some(rep) = req.replication {
+        if let Some(r) = &rep {
+            let target = r.get("target_bucket").and_then(|v| v.as_str()).unwrap_or("");
+            if target.is_empty() || target == name {
+                return err(StatusCode::BAD_REQUEST, "replication.target_bucket must be another bucket");
+            }
+            match state.get_bucket(target).await {
+                Ok(Some(tb)) => {
+                    if !user.is_admin() && tb.owner_id != Some(user.id) {
+                        return err(StatusCode::BAD_REQUEST, "replication target bucket does not belong to you");
+                    }
+                }
+                Ok(None) => return err(StatusCode::BAD_REQUEST, "replication target bucket does not exist"),
+                Err(e) => return db_err(e),
+            }
+        }
+        if let Err(e) = sqlx::query("UPDATE buckets SET replication=$1 WHERE name=$2")
+            .bind(&rep).bind(&name).execute(&state.db).await { return db_err(e); }
+    }
+    if let Some(inv) = req.inventory {
+        if let Some(cfg) = &inv {
+            let enabled = cfg.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
+            let target = cfg.get("target_bucket").and_then(|v| v.as_str()).unwrap_or("");
+            let prefix = cfg.get("prefix").and_then(|v| v.as_str()).unwrap_or("");
+            if prefix.contains("..") {
+                return err(StatusCode::BAD_REQUEST, "inventory.prefix must not contain ..");
+            }
+            if enabled && target.is_empty() {
+                return err(StatusCode::BAD_REQUEST, "inventory.target_bucket is required when enabled");
+            }
+            if !target.is_empty() {
+                match state.get_bucket(target).await {
+                    Ok(Some(tb)) => {
+                        if !user.is_admin() && tb.owner_id != Some(user.id) {
+                            return err(StatusCode::BAD_REQUEST, "inventory target bucket does not belong to you");
+                        }
+                    }
+                    Ok(None) => return err(StatusCode::BAD_REQUEST, "inventory target bucket does not exist"),
+                    Err(e) => return db_err(e),
+                }
+            }
+        }
+        if let Err(e) = sqlx::query("UPDATE buckets SET inventory=$1 WHERE name=$2")
+            .bind(&inv).bind(&name).execute(&state.db).await { return db_err(e); }
+    }
+    if let Some(notif) = req.notification {
+        if let Some(n) = &notif {
+            let url = n.get("url").and_then(|v| v.as_str()).unwrap_or("");
+            if !(url.starts_with("http://") || url.starts_with("https://")) {
+                return err(StatusCode::BAD_REQUEST, "notification.url must start with http:// or https://");
+            }
+        }
+        if let Err(e) = sqlx::query("UPDATE buckets SET notification=$1 WHERE name=$2")
+            .bind(&notif).bind(&name).execute(&state.db).await { return db_err(e); }
+    }
+    state.audit("bucket_config_update", &name, "");
+    get_bucket_config(State(state), Extension(user), Path(name)).await
+}
+
+#[derive(Deserialize)]
+pub struct ObjectLockReq {
+    key: String,
+    #[serde(default, deserialize_with = "double_option")]
+    retain_until: Option<Option<String>>,
+    legal_hold: Option<bool>,
+}
+
+pub async fn put_object_lock(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Path(name): Path<String>,
+    Json(req): Json<ObjectLockReq>,
+) -> Response {
+    if req.key.is_empty() {
+        return err(StatusCode::BAD_REQUEST, "key is required");
+    }
+    if let Err(resp) = authorize_bucket_action(&state, &user, &name, "s3:PutObjectRetention", Some(&req.key)).await {
+        return resp;
+    }
+    let meta = match state.get_object_row(&name, &req.key).await {
+        Ok(Some(m)) if !m.is_delete_marker => m,
+        Ok(_) => return err(StatusCode::NOT_FOUND, "object not found"),
+        Err(e) => return db_err(e),
+    };
+    // Retention can only be extended while locked; legal hold can be
+    // toggled by the owner (governance-style, not compliance mode).
+    if let Some(retain) = &req.retain_until {
+        let parsed: Option<chrono::DateTime<chrono::Utc>> = match retain {
+            None => None,
+            Some(raw) => match chrono::DateTime::parse_from_rfc3339(raw) {
+                Ok(dt) => Some(dt.with_timezone(&chrono::Utc)),
+                Err(_) => return err(StatusCode::BAD_REQUEST, "retain_until must be RFC3339 or null"),
+            },
+        };
+        if meta.is_locked() {
+            let extends = match (meta.retain_until, parsed) {
+                (Some(cur), Some(new)) => new >= cur,
+                _ => false,
+            };
+            if !extends && req.legal_hold != Some(false) {
+                return err(StatusCode::FORBIDDEN, "object locked: retention can only be extended while locked");
+            }
+            if !extends && meta.retain_until.map(|t| t > chrono::Utc::now()).unwrap_or(false) {
+                return err(StatusCode::FORBIDDEN, "object locked: retention can only be extended while locked");
+            }
+        }
+        if let Err(e) = sqlx::query("UPDATE objects SET retain_until=$1 WHERE bucket=$2 AND key=$3")
+            .bind(parsed).bind(&name).bind(&req.key).execute(&state.db).await { return db_err(e); }
+        let _ = sqlx::query(
+            "UPDATE object_versions SET retain_until=$1 WHERE bucket=$2 AND key=$3 \
+             AND version_id=(SELECT version_id FROM objects WHERE bucket=$2 AND key=$3)",
+        )
+        .bind(parsed).bind(&name).bind(&req.key).execute(&state.db).await;
+    }
+    if let Some(hold) = req.legal_hold {
+        if let Err(e) = sqlx::query("UPDATE objects SET legal_hold=$1 WHERE bucket=$2 AND key=$3")
+            .bind(hold).bind(&name).bind(&req.key).execute(&state.db).await { return db_err(e); }
+        let _ = sqlx::query(
+            "UPDATE object_versions SET legal_hold=$1 WHERE bucket=$2 AND key=$3 \
+             AND version_id=(SELECT version_id FROM objects WHERE bucket=$2 AND key=$3)",
+        )
+        .bind(hold).bind(&name).bind(&req.key).execute(&state.db).await;
+    }
+    state.invalidate_object(&name, &req.key).await;
+    state.audit("object_lock_update", &format!("{}/{}", name, req.key), "");
+    ok(json!({}))
+}
+
+// ----- audit / export / usage history -----
+
+#[derive(Deserialize)]
+pub struct AuditQuery {
+    limit: Option<i64>,
+    offset: Option<i64>,
+    action: Option<String>,
+}
+
+pub async fn list_audit(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Query(q): Query<AuditQuery>,
+) -> Response {
+    if let Err(resp) = require_admin(&user) {
+        return resp;
+    }
+    let limit = q.limit.unwrap_or(50).clamp(1, 200);
+    let offset = q.offset.unwrap_or(0).max(0);
+    let action = q.action.filter(|a| !a.is_empty());
+    let total: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE ($1::text IS NULL OR action=$1)",
+    )
+    .bind(&action)
+    .fetch_one(&state.db)
+    .await
+    .unwrap_or(0);
+    match sqlx::query(
+        "SELECT id,actor,action,target,ip,detail,created_at FROM audit_log \
+         WHERE ($1::text IS NULL OR action=$1) ORDER BY id DESC LIMIT $2 OFFSET $3",
+    )
+    .bind(&action).bind(limit).bind(offset)
+    .fetch_all(&state.db)
+    .await
+    {
+        Ok(rows) => ok(json!({
+            "total": total, "limit": limit, "offset": offset,
+            "items": rows.iter().map(|r| json!({
+                "id": r.get::<i64,_>("id"),
+                "actor": r.get::<String,_>("actor"),
+                "action": r.get::<String,_>("action"),
+                "target": r.get::<String,_>("target"),
+                "ip": r.get::<String,_>("ip"),
+                "detail": r.get::<String,_>("detail"),
+                "created_at": util::iso8601(r.get("created_at")),
+            })).collect::<Vec<_>>(),
+        })),
+        Err(e) => db_err(e),
+    }
+}
+
+pub async fn export_config(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+) -> Response {
+    if let Err(resp) = require_admin(&user) {
+        return resp;
+    }
+    let buckets = sqlx::query(
+        "SELECT b.name,b.versioning,b.policy,b.lifecycle,b.quota_bytes,b.quota_objects,b.cors, \
+                b.website,b.object_lock_days,b.encryption,b.replication,b.notification,b.inventory, \
+                coalesce(u.username,'') AS owner, b.created_at \
+         FROM buckets b LEFT JOIN admin_users u ON u.id=b.owner_id ORDER BY b.name",
+    )
+    .fetch_all(&state.db)
+    .await;
+    let buckets = match buckets {
+        Ok(rows) => rows.iter().map(|r| json!({
+            "name": r.get::<String,_>("name"),
+            "owner": r.get::<String,_>("owner"),
+            "versioning": r.get::<String,_>("versioning"),
+            "policy": r.try_get::<Option<Value>,_>("policy").ok().flatten(),
+            "lifecycle": r.try_get::<Option<Value>,_>("lifecycle").ok().flatten(),
+            "quota_bytes": r.try_get::<Option<i64>,_>("quota_bytes").ok().flatten(),
+            "quota_objects": r.try_get::<Option<i64>,_>("quota_objects").ok().flatten(),
+            "cors": r.try_get::<Option<Value>,_>("cors").ok().flatten(),
+            "website": r.try_get::<Option<Value>,_>("website").ok().flatten(),
+            "object_lock_days": r.try_get::<Option<i32>,_>("object_lock_days").ok().flatten(),
+            "encryption": r.try_get::<bool,_>("encryption").unwrap_or(false),
+            "replication": r.try_get::<Option<Value>,_>("replication").ok().flatten(),
+            "notification": r.try_get::<Option<Value>,_>("notification").ok().flatten(),
+            "inventory": r.try_get::<Option<Value>,_>("inventory").ok().flatten(),
+            "created_at": util::iso8601(r.get("created_at")),
+        })).collect::<Vec<_>>(),
+        Err(e) => return db_err(e),
+    };
+    let users = sqlx::query("SELECT username,role,disabled,totp_enabled,created_at,policy FROM admin_users ORDER BY id")
+        .fetch_all(&state.db).await
+        .map(|rows| rows.iter().map(|r| json!({
+            "username": r.get::<String,_>("username"),
+            "role": r.get::<String,_>("role"),
+            "disabled": r.get::<bool,_>("disabled"),
+            "totp_enabled": r.get::<bool,_>("totp_enabled"),
+            "policy": r.try_get::<Option<Value>,_>("policy").ok().flatten(),
+            "created_at": util::iso8601(r.get("created_at")),
+        })).collect::<Vec<_>>())
+        .unwrap_or_default();
+    let keys = sqlx::query(
+        "SELECT k.access_key,k.description,k.permission,k.buckets,coalesce(u.username,'') AS owner,k.created_at \
+         FROM access_keys k LEFT JOIN admin_users u ON u.id=k.user_id ORDER BY k.id",
+    )
+    .fetch_all(&state.db).await
+        .map(|rows| rows.iter().map(|r| json!({
+            "access_key": r.get::<String,_>("access_key"),
+            "description": r.get::<String,_>("description"),
+            "permission": r.get::<String,_>("permission"),
+            "buckets": r.try_get::<Option<Value>,_>("buckets").ok().flatten(),
+            "owner": r.get::<String,_>("owner"),
+            "created_at": util::iso8601(r.get("created_at")),
+        })).collect::<Vec<_>>())
+        .unwrap_or_default();
+    state.audit("config_export", "system", "");
+    let body = json!({
+        "exported_at": util::iso8601(chrono::Utc::now()),
+        "settings": settings_json(&state).await,
+        "buckets": buckets,
+        "users": users,
+        "access_keys": keys,
+    });
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::CONTENT_DISPOSITION, "attachment; filename=\"object-store-config.json\"")
+        .body(Body::from(body.to_string()))
+        .unwrap()
+}
+
+#[derive(Deserialize)]
+pub struct HistoryQuery {
+    days: Option<i64>,
+    bucket: Option<String>,
+}
+
+pub async fn stats_history(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Query(q): Query<HistoryQuery>,
+) -> Response {
+    let days = q.days.unwrap_or(30).clamp(1, 365) as i32;
+    if let Some(bucket) = q.bucket.filter(|b| !b.is_empty()) {
+        if let Err(resp) = authorize_bucket(&state, &user, &bucket).await {
+            return resp;
+        }
+        // First view before the hourly snapshot has covered this bucket:
+        // take one now so the series is not empty.
+        let existing: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM usage_bucket_snapshots WHERE bucket=$1",
+        )
+        .bind(&bucket)
+        .fetch_one(&state.db)
+        .await
+        .unwrap_or(0);
+        if existing == 0 {
+            let _ = state.take_usage_snapshot().await;
+        }
+        return match sqlx::query(
+            "SELECT total_bytes,objects,created_at FROM usage_bucket_snapshots \
+             WHERE bucket=$1 AND created_at > now() - make_interval(days => $2::int) \
+             ORDER BY created_at ASC",
+        )
+        .bind(&bucket)
+        .bind(days)
+        .fetch_all(&state.db)
+        .await
+        {
+            Ok(rows) => ok(Value::Array(rows.iter().map(|r| json!({
+                "bucket": bucket,
+                "total_bytes": r.get::<i64,_>("total_bytes"),
+                "objects": r.get::<i64,_>("objects"),
+                "buckets": 1,
+                "created_at": util::iso8601(r.get("created_at")),
+            })).collect())),
+            Err(e) => db_err(e),
+        };
+    }
+    if !user.is_admin() {
+        // Ordinary users see only the aggregate of their own buckets.
+        return match sqlx::query(
+            "SELECT coalesce(sum(s.total_bytes),0)::bigint AS total_bytes, \
+                    coalesce(sum(s.objects),0)::bigint AS objects, \
+                    count(DISTINCT s.bucket) AS buckets, s.created_at \
+             FROM usage_bucket_snapshots s JOIN buckets b ON b.name=s.bucket \
+             WHERE b.owner_id=$1 AND s.created_at > now() - make_interval(days => $2::int) \
+             GROUP BY s.created_at ORDER BY s.created_at ASC",
+        )
+        .bind(user.id)
+        .bind(days)
+        .fetch_all(&state.db)
+        .await
+        {
+            Ok(rows) => ok(Value::Array(rows.iter().map(|r| json!({
+                "total_bytes": r.get::<i64,_>("total_bytes"),
+                "objects": r.get::<i64,_>("objects"),
+                "buckets": r.get::<i64,_>("buckets"),
+                "created_at": util::iso8601(r.get("created_at")),
+            })).collect())),
+            Err(e) => db_err(e),
+        };
+    }
+    match sqlx::query(
+        "SELECT total_bytes,objects,buckets,created_at FROM usage_snapshots \
+         WHERE created_at > now() - make_interval(days => $1::int) ORDER BY created_at ASC",
+    )
+    .bind(days)
+    .fetch_all(&state.db)
+    .await
+    {
+        Ok(rows) => ok(Value::Array(rows.iter().map(|r| json!({
+            "total_bytes": r.get::<i64,_>("total_bytes"),
+            "objects": r.get::<i64,_>("objects"),
+            "buckets": r.get::<i64,_>("buckets"),
+            "created_at": util::iso8601(r.get("created_at")),
+        })).collect())),
+        Err(e) => db_err(e),
+    }
+}
+
+// ----- TOTP management -----
+
+pub async fn totp_status(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+) -> Response {
+    let enabled: bool = sqlx::query_scalar("SELECT totp_enabled FROM admin_users WHERE id=$1")
+        .bind(user.id).fetch_optional(&state.db).await.ok().flatten().unwrap_or(false);
+    ok(json!({"enabled": enabled}))
+}
+
+pub async fn totp_setup(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+) -> Response {
+    let enabled: bool = sqlx::query_scalar("SELECT totp_enabled FROM admin_users WHERE id=$1")
+        .bind(user.id).fetch_optional(&state.db).await.ok().flatten().unwrap_or(false);
+    if enabled {
+        return err(StatusCode::CONFLICT, "totp is already enabled; disable it first");
+    }
+    let secret = auth::new_totp_secret();
+    if let Err(e) = sqlx::query("UPDATE admin_users SET totp_secret=$1, totp_enabled=false WHERE id=$2")
+        .bind(&secret).bind(user.id).execute(&state.db).await
+    {
+        return db_err(e);
+    }
+    ok(json!({
+        "secret": secret,
+        "otpauth_url": format!(
+            "otpauth://totp/ObjectStore:{}?secret={}&issuer=ObjectStore&digits=6&period=30",
+            util::aws_uri_encode(&user.username, true), secret
+        ),
+    }))
+}
+
+#[derive(Deserialize)]
+pub struct TotpCodeReq {
+    code: String,
+}
+
+pub async fn totp_enable(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Json(req): Json<TotpCodeReq>,
+) -> Response {
+    let secret: Option<String> = sqlx::query_scalar("SELECT totp_secret FROM admin_users WHERE id=$1")
+        .bind(user.id).fetch_optional(&state.db).await.ok().flatten();
+    let Some(secret) = secret else {
+        return err(StatusCode::BAD_REQUEST, "run totp setup first");
+    };
+    if !auth::totp_verify(&secret, &req.code) {
+        return err(StatusCode::BAD_REQUEST, "invalid totp code");
+    }
+    if let Err(e) = sqlx::query("UPDATE admin_users SET totp_enabled=true WHERE id=$1")
+        .bind(user.id).execute(&state.db).await
+    {
+        return db_err(e);
+    }
+    state.audit("totp_enable", &user.username, "");
+    ok(json!({"enabled": true}))
+}
+
+#[derive(Deserialize)]
+pub struct TotpDisableReq {
+    password: String,
+    code: Option<String>,
+}
+
+pub async fn totp_disable(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Json(req): Json<TotpDisableReq>,
+) -> Response {
+    let row = sqlx::query("SELECT password_hash, totp_secret, totp_enabled FROM admin_users WHERE id=$1")
+        .bind(user.id).fetch_optional(&state.db).await;
+    let row = match row {
+        Ok(Some(r)) => r,
+        Ok(None) => return err(StatusCode::NOT_FOUND, "user not found"),
+        Err(e) => return db_err(e),
+    };
+    if !util::verify_password(&req.password, &row.get::<String, _>("password_hash")) {
+        return err(StatusCode::BAD_REQUEST, "password is incorrect");
+    }
+    if row.get::<bool, _>("totp_enabled") {
+        let secret: Option<String> = row.get("totp_secret");
+        let ok_code = match (&secret, &req.code) {
+            (Some(s), Some(c)) => auth::totp_verify(s, c),
+            _ => false,
+        };
+        if !ok_code {
+            return err(StatusCode::BAD_REQUEST, "valid totp code is required to disable");
+        }
+    }
+    if let Err(e) = sqlx::query("UPDATE admin_users SET totp_enabled=false, totp_secret=NULL WHERE id=$1")
+        .bind(user.id).execute(&state.db).await
+    {
+        return db_err(e);
+    }
+    state.audit("totp_disable", &user.username, "");
+    ok(json!({"enabled": false}))
+}
+
+
+// ---------- v4 features (REST) ----------
+
+/// Bucket names the user may list under their IAM policy (None = no
+/// policy restriction, i.e. admin or policy-less user).
+async fn iam_allowed_buckets(state: &AppState, user: &UserInfo) -> Option<Vec<String>> {
+    if user.is_admin() || user.policy.is_none() {
+        return None;
+    }
+    let rows = sqlx::query("SELECT name FROM buckets WHERE owner_id=$1 ORDER BY name")
+        .bind(user.id)
+        .fetch_all(&state.db)
+        .await
+        .unwrap_or_default();
+    Some(
+        rows.iter()
+            .map(|r| r.get::<String, _>("name"))
+            .filter(|b| policy_allows(user, "s3:ListBucket", b, None))
+            .collect(),
+    )
+}
+
+// ----- 1. advanced search -----
+
+#[derive(Deserialize)]
+pub struct SearchQuery {
+    bucket: Option<String>,
+    q: Option<String>,
+    tag_key: Option<String>,
+    tag_value: Option<String>,
+    min_size: Option<i64>,
+    max_size: Option<i64>,
+    from: Option<String>,
+    to: Option<String>,
+    ext: Option<String>,
+    limit: Option<i64>,
+    offset: Option<i64>,
+}
+
+fn parse_time_param(raw: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(raw) {
+        return Some(dt.with_timezone(&chrono::Utc));
+    }
+    if let Ok(d) = chrono::NaiveDate::parse_from_str(raw, "%Y-%m-%d") {
+        return Some(chrono::DateTime::<chrono::Utc>::from_naive_utc_and_offset(
+            d.and_hms_opt(0, 0, 0)?,
+            chrono::Utc,
+        ));
+    }
+    None
+}
+
+pub async fn search_objects(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Query(q): Query<SearchQuery>,
+) -> Response {
+    let bucket = q.bucket.clone().filter(|b| !b.is_empty());
+    if let Some(b) = &bucket {
+        if let Err(resp) =
+            authorize_bucket_action(&state, &user, b, "s3:ListBucket", None).await
+        {
+            return resp;
+        }
+    }
+    let from = match &q.from {
+        Some(raw) if !raw.is_empty() => match parse_time_param(raw) {
+            Some(t) => Some(t),
+            None => return err(StatusCode::BAD_REQUEST, "from must be RFC3339 or YYYY-MM-DD"),
+        },
+        _ => None,
+    };
+    let to = match &q.to {
+        Some(raw) if !raw.is_empty() => match parse_time_param(raw) {
+            Some(t) => Some(t),
+            None => return err(StatusCode::BAD_REQUEST, "to must be RFC3339 or YYYY-MM-DD"),
+        },
+        _ => None,
+    };
+    let limit = q.limit.unwrap_or(50).clamp(1, 200);
+    let offset = q.offset.unwrap_or(0).max(0);
+    let allowed = iam_allowed_buckets(&state, &user).await;
+
+    let build = |select: &str| {
+        let mut qb = sqlx::QueryBuilder::<sqlx::Postgres>::new(select);
+        qb.push(" FROM objects o JOIN buckets b ON b.name=o.bucket WHERE NOT o.is_delete_marker");
+        qb.push(" AND (");
+        qb.push_bind(user.is_admin());
+        qb.push(" OR b.owner_id=");
+        qb.push_bind(user.id);
+        qb.push(")");
+        if let Some(b) = &bucket {
+            qb.push(" AND o.bucket=");
+            qb.push_bind(b.clone());
+        }
+        if let Some(list) = &allowed {
+            qb.push(" AND o.bucket = ANY(");
+            qb.push_bind(list.clone());
+            qb.push(")");
+        }
+        if let Some(text) = q.q.clone().filter(|v| !v.is_empty()) {
+            qb.push(" AND o.key ILIKE ");
+            qb.push_bind(format!("%{}%", util::like_escape(&text)));
+            qb.push(" ESCAPE '\\'");
+        }
+        match (&q.tag_key, &q.tag_value) {
+            (Some(k), Some(v)) if !k.is_empty() => {
+                qb.push(" AND o.tags @> ");
+                qb.push_bind(json!({ k.clone(): v.clone() }));
+            }
+            (Some(k), None) if !k.is_empty() => {
+                qb.push(" AND o.tags ? ");
+                qb.push_bind(k.clone());
+            }
+            (None, Some(v)) => {
+                qb.push(" AND EXISTS (SELECT 1 FROM jsonb_each_text(o.tags) e WHERE e.value=");
+                qb.push_bind(v.clone());
+                qb.push(")");
+            }
+            _ => {}
+        }
+        if let Some(min) = q.min_size {
+            qb.push(" AND o.size >= ");
+            qb.push_bind(min);
+        }
+        if let Some(max) = q.max_size {
+            qb.push(" AND o.size <= ");
+            qb.push_bind(max);
+        }
+        if let Some(t) = from {
+            qb.push(" AND o.updated_at >= ");
+            qb.push_bind(t);
+        }
+        if let Some(t) = to {
+            qb.push(" AND o.updated_at <= ");
+            qb.push_bind(t);
+        }
+        if let Some(ext) = q.ext.clone().filter(|v| !v.is_empty()) {
+            let ext = ext.trim_start_matches('.');
+            qb.push(" AND o.key ILIKE ");
+            qb.push_bind(format!("%.{}", util::like_escape(ext)));
+            qb.push(" ESCAPE '\\'");
+        }
+        qb
+    };
+
+    let total: i64 = match build("SELECT count(*)").build_query_scalar().fetch_one(&state.db).await {
+        Ok(v) => v,
+        Err(e) => return db_err(e),
+    };
+    let mut qb = build(
+        "SELECT o.bucket,o.key,o.size,o.etag,o.content_type,o.updated_at,o.tags,o.storage_class",
+    );
+    qb.push(" ORDER BY o.bucket, o.key LIMIT ");
+    qb.push_bind(limit);
+    qb.push(" OFFSET ");
+    qb.push_bind(offset);
+    match qb.build().fetch_all(&state.db).await {
+        Ok(rows) => ok(json!({
+            "items": rows.iter().map(|r| json!({
+                "bucket": r.get::<String,_>("bucket"),
+                "key": r.get::<String,_>("key"),
+                "size": r.get::<i64,_>("size"),
+                "etag": r.get::<String,_>("etag"),
+                "content_type": r.get::<String,_>("content_type"),
+                "last_modified": util::iso8601(r.get("updated_at")),
+                "tags": r.try_get::<Value,_>("tags").unwrap_or_else(|_| json!({})),
+                "storage_class": r.try_get::<Option<String>,_>("storage_class").ok().flatten()
+                    .unwrap_or_else(|| "STANDARD".to_string()),
+            })).collect::<Vec<_>>(),
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+        })),
+        Err(e) => db_err(e),
+    }
+}
+
+// ----- 2. recycle bin -----
+
+#[derive(Deserialize)]
+pub struct RecycleQuery {
+    bucket: Option<String>,
+    limit: Option<i64>,
+    offset: Option<i64>,
+}
+
+pub async fn list_recycle(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Query(q): Query<RecycleQuery>,
+) -> Response {
+    let bucket = q.bucket.filter(|b| !b.is_empty());
+    if let Some(b) = &bucket {
+        if let Err(resp) = authorize_bucket(&state, &user, b).await {
+            return resp;
+        }
+    }
+    let limit = q.limit.unwrap_or(50).clamp(1, 200);
+    let offset = q.offset.unwrap_or(0).max(0);
+    let allowed = iam_allowed_buckets(&state, &user).await;
+    let total: i64 = match sqlx::query_scalar(
+        "SELECT count(*) FROM objects o JOIN buckets b ON b.name=o.bucket \
+         WHERE o.is_delete_marker AND ($1 OR b.owner_id=$2) \
+           AND ($3::text IS NULL OR o.bucket=$3) \
+           AND ($4::text[] IS NULL OR o.bucket = ANY($4))",
+    )
+    .bind(user.is_admin())
+    .bind(user.id)
+    .bind(&bucket)
+    .bind(&allowed)
+    .fetch_one(&state.db)
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => return db_err(e),
+    };
+    match sqlx::query(
+        "SELECT o.bucket,o.key,o.version_id,o.updated_at, \
+                coalesce((SELECT v.size FROM object_versions v \
+                          WHERE v.bucket=o.bucket AND v.key=o.key AND NOT v.is_delete_marker \
+                          ORDER BY v.id DESC LIMIT 1), 0)::bigint AS size \
+         FROM objects o JOIN buckets b ON b.name=o.bucket \
+         WHERE o.is_delete_marker AND ($1 OR b.owner_id=$2) \
+           AND ($3::text IS NULL OR o.bucket=$3) \
+           AND ($4::text[] IS NULL OR o.bucket = ANY($4)) \
+         ORDER BY o.updated_at DESC, o.bucket, o.key LIMIT $5 OFFSET $6",
+    )
+    .bind(user.is_admin())
+    .bind(user.id)
+    .bind(&bucket)
+    .bind(&allowed)
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(&state.db)
+    .await
+    {
+        Ok(rows) => ok(json!({
+            "items": rows.iter().map(|r| json!({
+                "bucket": r.get::<String,_>("bucket"),
+                "key": r.get::<String,_>("key"),
+                "version_id": r.try_get::<Option<String>,_>("version_id").ok().flatten(),
+                "deleted_at": util::iso8601(r.get("updated_at")),
+                "size": r.get::<i64,_>("size"),
+            })).collect::<Vec<_>>(),
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+        })),
+        Err(e) => db_err(e),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct RecycleReq {
+    bucket: String,
+    key: String,
+}
+
+pub async fn restore_recycle(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Json(req): Json<RecycleReq>,
+) -> Response {
+    if req.key.is_empty() {
+        return err(StatusCode::BAD_REQUEST, "key is required");
+    }
+    if let Err(resp) =
+        authorize_bucket_action(&state, &user, &req.bucket, "s3:PutObject", Some(&req.key)).await
+    {
+        return resp;
+    }
+    let ptr = match state.get_object_row(&req.bucket, &req.key).await {
+        Ok(Some(m)) if m.is_delete_marker => m,
+        Ok(_) => return err(StatusCode::NOT_FOUND, "deleted object not found in recycle bin"),
+        Err(e) => return db_err(e),
+    };
+    // There must be a live version underneath the marker to restore.
+    let has_live: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM object_versions WHERE bucket=$1 AND key=$2 AND NOT is_delete_marker)",
+    )
+    .bind(&req.bucket)
+    .bind(&req.key)
+    .fetch_one(&state.db)
+    .await
+    .unwrap_or(false);
+    if !has_live {
+        return err(StatusCode::NOT_FOUND, "no previous version to restore");
+    }
+    // Removing the delete-marker version makes the previous version the
+    // current pointer again (delete_version falls back to it).
+    let result = match &ptr.version_id {
+        Some(vid) => state.delete_version(&req.bucket, &req.key, vid).await.map(|_| ()),
+        None => sqlx::query("DELETE FROM objects WHERE bucket=$1 AND key=$2")
+            .bind(&req.bucket)
+            .bind(&req.key)
+            .execute(&state.db)
+            .await
+            .map(|_| ())
+            .map_err(|e| anyhow::anyhow!("{}", e)),
+    };
+    match result {
+        Ok(()) => {
+            state.invalidate_object(&req.bucket, &req.key).await;
+            state.audit("recycle_restore", &format!("{}/{}", req.bucket, req.key), "");
+            ok(json!({}))
+        }
+        Err(e) => any_err(e),
+    }
+}
+
+pub async fn purge_recycle(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Json(req): Json<RecycleReq>,
+) -> Response {
+    if req.key.is_empty() {
+        return err(StatusCode::BAD_REQUEST, "key is required");
+    }
+    if let Err(resp) = authorize_bucket_action(
+        &state,
+        &user,
+        &req.bucket,
+        "s3:DeleteObject",
+        Some(&req.key),
+    )
+    .await
+    {
+        return resp;
+    }
+    match state.get_object_row(&req.bucket, &req.key).await {
+        Ok(Some(m)) if m.is_delete_marker => {}
+        Ok(Some(_)) => {
+            return err(StatusCode::CONFLICT, "object is not deleted; delete it before purging")
+        }
+        Ok(None) => return err(StatusCode::NOT_FOUND, "deleted object not found in recycle bin"),
+        Err(e) => return db_err(e),
+    }
+    // purge_object refuses when any version is under retention/legal hold.
+    match state.purge_object(&req.bucket, &req.key).await {
+        Ok(_) => {
+            state.audit("recycle_purge", &format!("{}/{}", req.bucket, req.key), "");
+            ok(json!({}))
+        }
+        Err(e) => any_err(e),
+    }
+}
+
+// ----- 3. presigned link management -----
+
+fn presigned_url(state: &AppState, bucket: &str, key: &str, exp: i64, lid: i64) -> String {
+    let sig = presign_signature(state, bucket, key, exp);
+    let encoded_key = key
+        .split('/')
+        .map(|seg| util::aws_uri_encode(seg, true))
+        .collect::<Vec<_>>()
+        .join("/");
+    format!("/presigned/{}/{}?exp={}&sig={}&lid={}", bucket, encoded_key, exp, sig, lid)
+}
+
+#[derive(Deserialize)]
+pub struct PageQuery {
+    limit: Option<i64>,
+    offset: Option<i64>,
+}
+
+pub async fn list_presigned_links(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Query(q): Query<PageQuery>,
+) -> Response {
+    let limit = q.limit.unwrap_or(50).clamp(1, 200);
+    let offset = q.offset.unwrap_or(0).max(0);
+    let total: i64 = match sqlx::query_scalar(
+        "SELECT count(*) FROM presigned_links WHERE $1 OR created_by=$2",
+    )
+    .bind(user.is_admin())
+    .bind(&user.username)
+    .fetch_one(&state.db)
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => return db_err(e),
+    };
+    match sqlx::query(
+        "SELECT id,bucket,key,expires_at,created_by,revoked,created_at FROM presigned_links \
+         WHERE $1 OR created_by=$2 ORDER BY id DESC LIMIT $3 OFFSET $4",
+    )
+    .bind(user.is_admin())
+    .bind(&user.username)
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(&state.db)
+    .await
+    {
+        Ok(rows) => ok(json!({
+            "items": rows.iter().map(|r| {
+                let id: i64 = r.get("id");
+                let bucket: String = r.get("bucket");
+                let key: String = r.get("key");
+                let expires_at: chrono::DateTime<chrono::Utc> = r.get("expires_at");
+                json!({
+                    "id": id,
+                    "bucket": bucket,
+                    "key": key,
+                    "expires_at": util::iso8601(expires_at),
+                    "created_by": r.get::<String,_>("created_by"),
+                    "revoked": r.get::<bool,_>("revoked"),
+                    "created_at": util::iso8601(r.get("created_at")),
+                    "url": presigned_url(&state, &bucket, &key, expires_at.timestamp(), id),
+                })
+            }).collect::<Vec<_>>(),
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+        })),
+        Err(e) => db_err(e),
+    }
+}
+
+pub async fn revoke_presigned_link(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Path(id): Path<i64>,
+) -> Response {
+    match sqlx::query(
+        "UPDATE presigned_links SET revoked=true WHERE id=$1 AND ($2 OR created_by=$3)",
+    )
+    .bind(id)
+    .bind(user.is_admin())
+    .bind(&user.username)
+    .execute(&state.db)
+    .await
+    {
+        Ok(res) if res.rows_affected() > 0 => {
+            state.audit("presign_revoke", &format!("link {}", id), "");
+            ok(json!({}))
+        }
+        Ok(_) => err(StatusCode::NOT_FOUND, "presigned link not found"),
+        Err(e) => db_err(e),
+    }
+}
+
+// ----- 4. folder download / move / copy -----
+
+#[derive(Deserialize)]
+pub struct FolderDownloadReq {
+    prefix: Option<String>,
+}
+
+pub async fn folder_download(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Path(name): Path<String>,
+    Json(req): Json<FolderDownloadReq>,
+) -> Response {
+    if let Err(resp) =
+        authorize_bucket_action(&state, &user, &name, "s3:ListBucket", None).await
+    {
+        return resp;
+    }
+    let raw = req.prefix.unwrap_or_default();
+    let mut prefix = raw.trim_start_matches('/').to_string();
+    if !prefix.is_empty() && !prefix.ends_with('/') {
+        prefix.push('/');
+    }
+    let rows = match sqlx::query(
+        "SELECT key FROM objects WHERE bucket=$1 AND NOT is_delete_marker \
+         AND key LIKE $2 ESCAPE '\\' ORDER BY key",
+    )
+    .bind(&name)
+    .bind(format!("{}%", util::like_escape(&prefix)))
+    .fetch_all(&state.db)
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => return db_err(e),
+    };
+    let named: Vec<(String, String)> = rows
+        .iter()
+        .map(|r| r.get::<String, _>("key"))
+        .filter(|k| policy_allows(&user, "s3:GetObject", &name, Some(k)))
+        .map(|k| {
+            let entry = k[prefix.len()..].to_string();
+            (entry, k)
+        })
+        .filter(|(entry, _)| !entry.is_empty())
+        .collect();
+    let folder_name = prefix.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+    let filename = if folder_name.is_empty() {
+        format!("{}-objects.zip", name)
+    } else {
+        format!("{}.zip", folder_name)
+    };
+    state.audit(
+        "folder_download",
+        &format!("{}/{}", name, prefix),
+        &format!("{} objects", named.len()),
+    );
+    zip_response_named(&state, &name, &named, &filename).await
+}
+
+#[derive(Deserialize)]
+pub struct FolderMoveCopyReq {
+    from: String,
+    to: String,
+    overwrite: Option<bool>,
+}
+
+async fn folder_move_copy(
+    state: &AppState,
+    user: &UserInfo,
+    name: &str,
+    req: &FolderMoveCopyReq,
+    is_move: bool,
+) -> Response {
+    let (Some(from), Some(to)) = (normalize_prefix(&req.from), normalize_prefix(&req.to)) else {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "from and to prefixes are required and must not be empty",
+        );
+    };
+    if from == to {
+        return err(StatusCode::BAD_REQUEST, "from and to are the same");
+    }
+    if to.starts_with(&from) {
+        return err(StatusCode::BAD_REQUEST, "cannot move/copy a folder into itself");
+    }
+    if let Err(resp) = authorize_bucket(state, user, name).await {
+        return resp;
+    }
+    let overwrite = req.overwrite.unwrap_or(false);
+    let rows = match sqlx::query(
+        "SELECT key FROM objects WHERE bucket=$1 AND NOT is_delete_marker \
+         AND key LIKE $2 ESCAPE '\\' ORDER BY key",
+    )
+    .bind(name)
+    .bind(format!("{}%", util::like_escape(&from)))
+    .fetch_all(&state.db)
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => return db_err(e),
+    };
+    let keys: Vec<String> = rows.iter().map(|r| r.get("key")).collect();
+    let mut done = 0i64;
+    let mut skipped = 0i64;
+    let mut errors: Vec<Value> = Vec::new();
+    for key in &keys {
+        let dest = format!("{}{}", to, &key[from.len()..]);
+        let action = if is_move { "s3:DeleteObject" } else { "s3:GetObject" };
+        if !policy_allows(user, action, name, Some(key))
+            || !policy_allows(user, "s3:PutObject", name, Some(&dest))
+        {
+            errors.push(json!({"key": key, "error": "Access Denied by IAM user policy"}));
+            continue;
+        }
+        match state.get_object_row(name, &dest).await {
+            Ok(Some(existing)) if !existing.is_delete_marker && !overwrite => {
+                skipped += 1;
+                continue;
+            }
+            Ok(_) => {}
+            Err(e) => {
+                errors.push(json!({"key": key, "error": format!("{}", e)}));
+                continue;
+            }
+        }
+        let result: anyhow::Result<()> = async {
+            if is_move {
+                let meta = state
+                    .get_object_meta(name, key)
+                    .await?
+                    .ok_or_else(|| anyhow::anyhow!("source object not found"))?;
+                if meta.is_locked() {
+                    anyhow::bail!("object locked: {} is under retention/legal hold", key);
+                }
+                state.move_object_key(name, key, &dest).await
+            } else {
+                let meta = state
+                    .get_object_meta(name, key)
+                    .await?
+                    .ok_or_else(|| anyhow::anyhow!("source object not found"))?;
+                if meta.is_glacier_locked() {
+                    anyhow::bail!(
+                        "InvalidObjectState: object {} is in GLACIER and has not been restored",
+                        key
+                    );
+                }
+                let (tmp, size, _md5) = state.copy_object_to_temp(&meta).await?;
+                let opts = store::FinalizeOpts {
+                    tags: Some(meta.tags.clone()),
+                    storage_class: Some(meta.storage_class.clone()),
+                    restore_until: meta.restore_until,
+                    acl: Some(meta.acl.clone()),
+                    ..Default::default()
+                };
+                state
+                    .finalize_object_ex(
+                        name,
+                        &dest,
+                        &tmp,
+                        size,
+                        &meta.etag,
+                        &meta.content_type,
+                        &meta.metadata,
+                        &opts,
+                    )
+                    .await?;
+                Ok(())
+            }
+        }
+        .await;
+        match result {
+            Ok(()) => done += 1,
+            Err(e) => errors.push(json!({"key": key, "error": format!("{}", e)})),
+        }
+    }
+    state.audit(
+        if is_move { "folder_move" } else { "folder_copy" },
+        &format!("{}/{}", name, from),
+        &format!("to {} done={} skipped={} errors={}", to, done, skipped, errors.len()),
+    );
+    ok(json!({"done": done, "skipped": skipped, "errors": errors}))
+}
+
+pub async fn folder_move(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Path(name): Path<String>,
+    Json(req): Json<FolderMoveCopyReq>,
+) -> Response {
+    folder_move_copy(&state, &user, &name, &req, true).await
+}
+
+pub async fn folder_copy(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Path(name): Path<String>,
+    Json(req): Json<FolderMoveCopyReq>,
+) -> Response {
+    folder_move_copy(&state, &user, &name, &req, false).await
+}
+
+// ----- 5. list incomplete multipart uploads -----
+
+pub async fn list_multipart_uploads(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Path(name): Path<String>,
+) -> Response {
+    if let Err(resp) =
+        authorize_bucket_action(&state, &user, &name, "s3:ListBucket", None).await
+    {
+        return resp;
+    }
+    match sqlx::query(
+        "SELECT upload_id,key,created_at FROM multipart_uploads WHERE bucket=$1 ORDER BY created_at DESC",
+    )
+    .bind(&name)
+    .fetch_all(&state.db)
+    .await
+    {
+        Ok(rows) => ok(Value::Array(
+            rows.iter()
+                .map(|r| {
+                    json!({
+                        "upload_id": r.get::<String,_>("upload_id"),
+                        "key": r.get::<String,_>("key"),
+                        "created_at": util::iso8601(r.get("created_at")),
+                    })
+                })
+                .collect(),
+        )),
+        Err(e) => db_err(e),
+    }
+}
+
+
+// ----- 6. whole-bucket migration -----
+
+#[derive(Deserialize)]
+pub struct MigrateReq {
+    source: String,
+    target: String,
+    include_versions: Option<bool>,
+}
+
+fn migration_job_json(r: &sqlx::postgres::PgRow) -> Value {
+    json!({
+        "id": r.get::<i64,_>("id"),
+        "source": r.get::<String,_>("source"),
+        "target": r.get::<String,_>("target"),
+        "include_versions": r.get::<bool,_>("include_versions"),
+        "status": r.get::<String,_>("status"),
+        "total": r.get::<i64,_>("total"),
+        "done": r.get::<i64,_>("done"),
+        "errors": r.try_get::<Value,_>("errors").unwrap_or_else(|_| json!([])),
+        "created_by": r.get::<String,_>("created_by"),
+        "created_at": util::iso8601(r.get("created_at")),
+        "finished_at": r.try_get::<Option<chrono::DateTime<chrono::Utc>>,_>("finished_at")
+            .ok().flatten().map(util::iso8601),
+    })
+}
+
+pub async fn create_migration(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Json(req): Json<MigrateReq>,
+) -> Response {
+    if req.source.is_empty() || req.target.is_empty() {
+        return err(StatusCode::BAD_REQUEST, "source and target are required");
+    }
+    if req.source == req.target {
+        return err(StatusCode::BAD_REQUEST, "source and target must differ");
+    }
+    if !util::valid_bucket_name(&req.target) {
+        return err(StatusCode::BAD_REQUEST, "invalid target bucket name");
+    }
+    if let Err(resp) =
+        authorize_bucket_action(&state, &user, &req.source, "s3:ListBucket", None).await
+    {
+        return resp;
+    }
+    // Target: must be owned (or admin) when it exists; created for the
+    // requester when it does not.
+    match state.get_bucket(&req.target).await {
+        Ok(Some(b)) => {
+            if !user.is_admin() && b.owner_id != Some(user.id) {
+                return err(StatusCode::NOT_FOUND, "bucket not found");
+            }
+        }
+        Ok(None) => {
+            if let Err(resp) = check_iam(&user, "s3:CreateBucket", &req.target, None) {
+                return resp;
+            }
+            if let Err(e) = sqlx::query("INSERT INTO buckets(name,owner_id) VALUES($1,$2)")
+                .bind(&req.target)
+                .bind(user.id)
+                .execute(&state.db)
+                .await
+            {
+                return db_err(e);
+            }
+        }
+        Err(e) => return db_err(e),
+    }
+    if let Err(resp) = check_iam(&user, "s3:PutObject", &req.target, Some("*")) {
+        return resp;
+    }
+    let include_versions = req.include_versions.unwrap_or(false);
+    let job_id: i64 = match sqlx::query_scalar(
+        "INSERT INTO migration_jobs(source,target,include_versions,created_by) VALUES($1,$2,$3,$4) RETURNING id",
+    )
+    .bind(&req.source)
+    .bind(&req.target)
+    .bind(include_versions)
+    .bind(&user.username)
+    .fetch_one(&state.db)
+    .await
+    {
+        Ok(id) => id,
+        Err(e) => return db_err(e),
+    };
+    state.audit(
+        "migration_create",
+        &format!("{} -> {}", req.source, req.target),
+        &format!("job {} include_versions={}", job_id, include_versions),
+    );
+    let bg = state.clone();
+    let (source, target) = (req.source.clone(), req.target.clone());
+    tokio::spawn(async move {
+        run_migration(bg, job_id, source, target, include_versions).await;
+    });
+    ok(json!({"job_id": job_id}))
+}
+
+pub async fn get_migration(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Path(id): Path<i64>,
+) -> Response {
+    match sqlx::query("SELECT * FROM migration_jobs WHERE id=$1 AND ($2 OR created_by=$3)")
+        .bind(id)
+        .bind(user.is_admin())
+        .bind(&user.username)
+        .fetch_optional(&state.db)
+        .await
+    {
+        Ok(Some(r)) => ok(migration_job_json(&r)),
+        Ok(None) => err(StatusCode::NOT_FOUND, "migration job not found"),
+        Err(e) => db_err(e),
+    }
+}
+
+pub async fn list_migrations(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+) -> Response {
+    match sqlx::query(
+        "SELECT * FROM migration_jobs WHERE $1 OR created_by=$2 ORDER BY id DESC LIMIT 20",
+    )
+    .bind(user.is_admin())
+    .bind(&user.username)
+    .fetch_all(&state.db)
+    .await
+    {
+        Ok(rows) => ok(json!({
+            "items": rows.iter().map(migration_job_json).collect::<Vec<_>>()
+        })),
+        Err(e) => db_err(e),
+    }
+}
+
+async fn migration_progress(state: &AppState, job_id: i64, done: i64, errors: &[Value]) {
+    let _ = sqlx::query("UPDATE migration_jobs SET done=$1, errors=$2 WHERE id=$3")
+        .bind(done)
+        .bind(json!(errors))
+        .bind(job_id)
+        .execute(&state.db)
+        .await;
+}
+
+async fn upsert_pointer_sql(state: &AppState, m: &store::ObjectMeta) -> anyhow::Result<()> {
+    sqlx::query(
+        "INSERT INTO objects(bucket,key,size,etag,content_type,metadata,storage_path,version_id,is_delete_marker,created_at,updated_at,tags,retain_until,legal_hold,encrypted,storage_class,restore_until,acl) \
+         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,now(),$10,$11,$12,$13,$14,$15,$16,$17) \
+         ON CONFLICT(bucket,key) DO UPDATE SET size=EXCLUDED.size,etag=EXCLUDED.etag, \
+           content_type=EXCLUDED.content_type,metadata=EXCLUDED.metadata, \
+           storage_path=EXCLUDED.storage_path,version_id=EXCLUDED.version_id, \
+           is_delete_marker=EXCLUDED.is_delete_marker,updated_at=EXCLUDED.updated_at, \
+           tags=EXCLUDED.tags,retain_until=EXCLUDED.retain_until,legal_hold=EXCLUDED.legal_hold, \
+           encrypted=EXCLUDED.encrypted,storage_class=EXCLUDED.storage_class, \
+           restore_until=EXCLUDED.restore_until,acl=EXCLUDED.acl",
+    )
+    .bind(&m.bucket).bind(&m.key).bind(m.size).bind(&m.etag).bind(&m.content_type)
+    .bind(&m.metadata).bind(&m.storage_path).bind(&m.version_id).bind(m.is_delete_marker)
+    .bind(m.updated_at).bind(&m.tags).bind(m.retain_until).bind(m.legal_hold)
+    .bind(m.encrypted).bind(&m.storage_class).bind(m.restore_until).bind(&m.acl)
+    .execute(&state.db)
+    .await?;
+    Ok(())
+}
+
+async fn run_migration(
+    state: AppState,
+    job_id: i64,
+    source: String,
+    target: String,
+    include_versions: bool,
+) {
+    let mut errors: Vec<Value> = Vec::new();
+    let mut done: i64 = 0;
+    let outcome: anyhow::Result<()> = async {
+        if !include_versions {
+            let rows = sqlx::query(
+                "SELECT key FROM objects WHERE bucket=$1 AND NOT is_delete_marker ORDER BY key",
+            )
+            .bind(&source)
+            .fetch_all(&state.db)
+            .await?;
+            let _ = sqlx::query("UPDATE migration_jobs SET total=$1 WHERE id=$2")
+                .bind(rows.len() as i64)
+                .bind(job_id)
+                .execute(&state.db)
+                .await;
+            for r in &rows {
+                let key: String = r.get("key");
+                let result: anyhow::Result<()> = async {
+                    let meta = state
+                        .get_object_meta(&source, &key)
+                        .await?
+                        .ok_or_else(|| anyhow::anyhow!("source object vanished"))?;
+                    let (tmp, size, _md5) = state.copy_object_to_temp(&meta).await?;
+                    let opts = store::FinalizeOpts {
+                        tags: Some(meta.tags.clone()),
+                        storage_class: Some(meta.storage_class.clone()),
+                        restore_until: meta.restore_until,
+                        acl: Some(meta.acl.clone()),
+                        from_replication: true,
+                        ..Default::default()
+                    };
+                    state
+                        .finalize_object_ex(
+                            &target, &key, &tmp, size, &meta.etag, &meta.content_type,
+                            &meta.metadata, &opts,
+                        )
+                        .await?;
+                    Ok(())
+                }
+                .await;
+                match result {
+                    Ok(()) => done += 1,
+                    Err(e) => {
+                        if errors.len() < 100 {
+                            errors.push(json!({"key": key, "error": format!("{}", e)}));
+                        }
+                    }
+                }
+                migration_progress(&state, job_id, done, &errors).await;
+            }
+            return Ok(());
+        }
+
+        // include_versions: preserve version_id/tags/storage_class/acl by
+        // writing version rows directly into the target.
+        if let Ok(Some(info)) = state.get_bucket(&target).await {
+            if info.versioning != "enabled" {
+                let _ = state.set_versioning(&target, "enabled").await;
+            }
+        }
+        let target_encrypt = state
+            .get_bucket(&target)
+            .await
+            .ok()
+            .flatten()
+            .map(|b| b.encryption)
+            .unwrap_or(false);
+        // Current pointers (to know which version is latest per key).
+        let ptr_rows = sqlx::query(
+            "SELECT key,version_id,is_delete_marker FROM objects WHERE bucket=$1",
+        )
+        .bind(&source)
+        .fetch_all(&state.db)
+        .await?;
+        let mut latest: std::collections::HashMap<String, Option<String>> = Default::default();
+        for r in &ptr_rows {
+            latest.insert(r.get("key"), r.try_get("version_id").ok().flatten());
+        }
+        // Synthesized "null" versions for pre-versioning live objects.
+        let synth_rows = sqlx::query(
+            "SELECT bucket,key,size,etag,content_type,metadata,storage_path,updated_at,version_id,is_delete_marker,tags,retain_until,legal_hold,encrypted,storage_class,restore_until,acl \
+             FROM objects WHERE bucket=$1 AND version_id IS NULL AND NOT is_delete_marker ORDER BY key",
+        )
+        .bind(&source)
+        .fetch_all(&state.db)
+        .await?;
+        let version_rows = sqlx::query(
+            "SELECT bucket,key,size,etag,content_type,metadata,storage_path,created_at AS updated_at,version_id,is_delete_marker,tags,retain_until,legal_hold,encrypted,storage_class,restore_until,acl \
+             FROM object_versions WHERE bucket=$1 ORDER BY id ASC",
+        )
+        .bind(&source)
+        .fetch_all(&state.db)
+        .await?;
+        let total = (synth_rows.len() + version_rows.len()) as i64;
+        let _ = sqlx::query("UPDATE migration_jobs SET total=$1 WHERE id=$2")
+            .bind(total)
+            .bind(job_id)
+            .execute(&state.db)
+            .await;
+
+        let mut items: Vec<store::ObjectMeta> = Vec::new();
+        for r in synth_rows.iter().chain(version_rows.iter()) {
+            let mut m = store::ObjectMeta {
+                bucket: source.clone(),
+                key: r.get("key"),
+                size: r.get("size"),
+                etag: r.get("etag"),
+                content_type: r.get("content_type"),
+                metadata: r.get("metadata"),
+                storage_path: r.get("storage_path"),
+                updated_at: r.get("updated_at"),
+                version_id: r.try_get::<Option<String>, _>("version_id").ok().flatten(),
+                is_delete_marker: r.try_get("is_delete_marker").unwrap_or(false),
+                is_latest: false,
+                tags: r.try_get("tags").ok().flatten().unwrap_or_else(|| json!({})),
+                retain_until: r.try_get("retain_until").ok().flatten(),
+                legal_hold: r.try_get("legal_hold").unwrap_or(false),
+                encrypted: r.try_get("encrypted").unwrap_or(false),
+                storage_class: r.try_get::<Option<String>, _>("storage_class").ok().flatten()
+                    .unwrap_or_else(|| "STANDARD".to_string()),
+                restore_until: r.try_get("restore_until").ok().flatten(),
+                acl: r.try_get::<Option<String>, _>("acl").ok().flatten()
+                    .unwrap_or_else(|| "private".to_string()),
+            };
+            if m.version_id.is_none() {
+                m.version_id = Some("null".to_string());
+            }
+            items.push(m);
+        }
+
+        for meta in &items {
+            let key = meta.key.clone();
+            let vid = meta.version_id.clone().unwrap_or_else(|| "null".to_string());
+            let is_latest = match latest.get(&key) {
+                Some(Some(pv)) => *pv == vid,
+                Some(None) => vid == "null",
+                None => false,
+            };
+            let result: anyhow::Result<()> = async {
+                let mut new_meta = meta.clone();
+                new_meta.bucket = target.clone();
+                if meta.is_delete_marker {
+                    new_meta.size = 0;
+                    new_meta.etag = String::new();
+                    new_meta.storage_path = String::new();
+                    new_meta.encrypted = false;
+                } else {
+                    let (tmp, _size, _md5) = state.copy_object_to_temp(meta).await?;
+                    let tmp = if target_encrypt {
+                        let enc = state.encrypt_file_to_temp(&tmp).await?;
+                        let _ = tokio::fs::remove_file(&tmp).await;
+                        enc
+                    } else {
+                        tmp
+                    };
+                    let rel = format!(
+                        "{}/{}/{}.blob",
+                        state.storage_prefix(),
+                        target,
+                        uuid::Uuid::new_v4()
+                    );
+                    let abs = state.data_dir.join(&rel);
+                    if let Some(parent) = abs.parent() {
+                        tokio::fs::create_dir_all(parent).await?;
+                    }
+                    if tokio::fs::rename(&tmp, &abs).await.is_err() {
+                        tokio::fs::copy(&tmp, &abs).await?;
+                        let _ = tokio::fs::remove_file(&tmp).await;
+                    }
+                    new_meta.storage_path = rel;
+                    new_meta.encrypted = target_encrypt;
+                }
+                let old_path: Option<String> = sqlx::query_scalar(
+                    "SELECT storage_path FROM object_versions WHERE bucket=$1 AND key=$2 AND version_id=$3",
+                )
+                .bind(&target).bind(&key).bind(&vid)
+                .fetch_optional(&state.db)
+                .await
+                .ok()
+                .flatten();
+                sqlx::query(
+                    "INSERT INTO object_versions(bucket,key,version_id,size,etag,content_type,metadata,storage_path,is_delete_marker,created_at,tags,retain_until,legal_hold,encrypted,storage_class,restore_until,acl) \
+                     VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17) \
+                     ON CONFLICT(bucket,key,version_id) DO UPDATE SET size=EXCLUDED.size,etag=EXCLUDED.etag, \
+                       content_type=EXCLUDED.content_type,metadata=EXCLUDED.metadata, \
+                       storage_path=EXCLUDED.storage_path,is_delete_marker=EXCLUDED.is_delete_marker, \
+                       created_at=EXCLUDED.created_at,tags=EXCLUDED.tags,retain_until=EXCLUDED.retain_until, \
+                       legal_hold=EXCLUDED.legal_hold,encrypted=EXCLUDED.encrypted, \
+                       storage_class=EXCLUDED.storage_class,restore_until=EXCLUDED.restore_until,acl=EXCLUDED.acl",
+                )
+                .bind(&target).bind(&key).bind(&vid).bind(new_meta.size).bind(&new_meta.etag)
+                .bind(&new_meta.content_type).bind(&new_meta.metadata).bind(&new_meta.storage_path)
+                .bind(new_meta.is_delete_marker).bind(new_meta.updated_at).bind(&new_meta.tags)
+                .bind(new_meta.retain_until).bind(new_meta.legal_hold).bind(new_meta.encrypted)
+                .bind(&new_meta.storage_class).bind(new_meta.restore_until).bind(&new_meta.acl)
+                .execute(&state.db)
+                .await?;
+                if is_latest {
+                    upsert_pointer_sql(&state, &new_meta).await?;
+                }
+                if let Some(p) = old_path {
+                    if p != new_meta.storage_path {
+                        state.maybe_delete_file(&p).await;
+                    }
+                }
+                state.invalidate_object(&target, &key).await;
+                Ok(())
+            }
+            .await;
+            match result {
+                Ok(()) => done += 1,
+                Err(e) => {
+                    if errors.len() < 100 {
+                        errors.push(json!({"key": key, "version_id": vid, "error": format!("{}", e)}));
+                    }
+                }
+            }
+            migration_progress(&state, job_id, done, &errors).await;
+        }
+        Ok(())
+    }
+    .await;
+    let status = match &outcome {
+        Ok(()) => "completed",
+        Err(e) => {
+            errors.push(json!({"error": format!("{}", e)}));
+            "failed"
+        }
+    };
+    let _ = sqlx::query(
+        "UPDATE migration_jobs SET status=$1, done=$2, errors=$3, finished_at=now() WHERE id=$4",
+    )
+    .bind(status)
+    .bind(done)
+    .bind(json!(errors))
+    .bind(job_id)
+    .execute(&state.db)
+    .await;
+}
+
+// ----- 10. IAM user policy -----
+
+#[derive(Deserialize)]
+pub struct UserPolicyReq {
+    policy: Option<Value>,
+}
+
+pub async fn put_user_policy(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Path(id): Path<i32>,
+    Json(req): Json<UserPolicyReq>,
+) -> Response {
+    if let Err(resp) = require_admin(&user) {
+        return resp;
+    }
+    let target = match state.get_user(id).await {
+        Ok(Some(u)) => u,
+        Ok(None) => return err(StatusCode::NOT_FOUND, "user not found"),
+        Err(e) => return db_err(e),
+    };
+    let stored: Option<Value> = match &req.policy {
+        None | Some(Value::Null) => None,
+        Some(policy) => {
+            if let Err(msg) = store::validate_user_policy(policy) {
+                return err(StatusCode::BAD_REQUEST, &format!("invalid policy: {}", msg));
+            }
+            Some(policy.clone())
+        }
+    };
+    match sqlx::query("UPDATE admin_users SET policy=$1 WHERE id=$2")
+        .bind(&stored)
+        .bind(id)
+        .execute(&state.db)
+        .await
+    {
+        Ok(_) => {
+            state.audit(
+                "user_policy_put",
+                &target.username,
+                if stored.is_some() { "policy set" } else { "policy cleared" },
+            );
+            ok(json!({"id": id, "policy": stored}))
+        }
+        Err(e) => db_err(e),
+    }
+}
+
+// ----- 9. storage class / restore -----
+
+#[derive(Deserialize)]
+pub struct StorageClassReq {
+    key: String,
+    storage_class: String,
+}
+
+pub async fn put_storage_class(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Path(name): Path<String>,
+    Json(req): Json<StorageClassReq>,
+) -> Response {
+    if req.key.is_empty() {
+        return err(StatusCode::BAD_REQUEST, "key is required");
+    }
+    let class = req.storage_class.to_ascii_uppercase();
+    if class != "STANDARD" && class != "GLACIER" {
+        return err(StatusCode::BAD_REQUEST, "storage_class must be STANDARD or GLACIER");
+    }
+    if let Err(resp) =
+        authorize_bucket_action(&state, &user, &name, "s3:PutObject", Some(&req.key)).await
+    {
+        return resp;
+    }
+    match state.get_object_row(&name, &req.key).await {
+        Ok(Some(m)) if !m.is_delete_marker => {}
+        Ok(_) => return err(StatusCode::NOT_FOUND, "object not found"),
+        Err(e) => return db_err(e),
+    }
+    let clear_restore = class == "STANDARD";
+    if let Err(e) = sqlx::query(
+        "UPDATE objects SET storage_class=$1, restore_until=CASE WHEN $2 THEN NULL ELSE restore_until END \
+         WHERE bucket=$3 AND key=$4",
+    )
+    .bind(&class).bind(clear_restore).bind(&name).bind(&req.key)
+    .execute(&state.db)
+    .await
+    {
+        return db_err(e);
+    }
+    let _ = sqlx::query(
+        "UPDATE object_versions SET storage_class=$1, restore_until=CASE WHEN $2 THEN NULL ELSE restore_until END \
+         WHERE bucket=$3 AND key=$4 AND version_id=(SELECT version_id FROM objects WHERE bucket=$3 AND key=$4)",
+    )
+    .bind(&class).bind(clear_restore).bind(&name).bind(&req.key)
+    .execute(&state.db)
+    .await;
+    state.invalidate_object(&name, &req.key).await;
+    state.audit("object_storage_class_put", &format!("{}/{}", name, req.key), &class);
+    ok(json!({"key": req.key, "storage_class": class}))
+}
+
+#[derive(Deserialize)]
+pub struct RestoreReq {
+    key: String,
+    days: i64,
+}
+
+pub async fn restore_object(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Path(name): Path<String>,
+    Json(req): Json<RestoreReq>,
+) -> Response {
+    if req.key.is_empty() {
+        return err(StatusCode::BAD_REQUEST, "key is required");
+    }
+    if !(1..=3650).contains(&req.days) {
+        return err(StatusCode::BAD_REQUEST, "days must be between 1 and 3650");
+    }
+    if let Err(resp) =
+        authorize_bucket_action(&state, &user, &name, "s3:RestoreObject", Some(&req.key)).await
+    {
+        return resp;
+    }
+    match state.get_object_row(&name, &req.key).await {
+        Ok(Some(m)) if !m.is_delete_marker => {}
+        Ok(_) => return err(StatusCode::NOT_FOUND, "object not found"),
+        Err(e) => return db_err(e),
+    }
+    let until = chrono::Utc::now() + chrono::Duration::days(req.days);
+    if let Err(e) = sqlx::query("UPDATE objects SET restore_until=$1 WHERE bucket=$2 AND key=$3")
+        .bind(until).bind(&name).bind(&req.key).execute(&state.db).await
+    {
+        return db_err(e);
+    }
+    let _ = sqlx::query(
+        "UPDATE object_versions SET restore_until=$1 WHERE bucket=$2 AND key=$3 \
+         AND version_id=(SELECT version_id FROM objects WHERE bucket=$2 AND key=$3)",
+    )
+    .bind(until).bind(&name).bind(&req.key).execute(&state.db).await;
+    state.invalidate_object(&name, &req.key).await;
+    state.audit(
+        "object_restore",
+        &format!("{}/{}", name, req.key),
+        &format!("{} days", req.days),
+    );
+    ok(json!({"key": req.key, "restore_until": util::iso8601(until)}))
+}
+
+// ----- 11. object ACL -----
+
+pub async fn get_object_acl(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Path(name): Path<String>,
+    Query(q): Query<KeyQuery>,
+) -> Response {
+    let Some(key) = q.key.filter(|k| !k.is_empty()) else {
+        return err(StatusCode::BAD_REQUEST, "key is required");
+    };
+    if let Err(resp) =
+        authorize_bucket_action(&state, &user, &name, "s3:GetObjectAcl", Some(&key)).await
+    {
+        return resp;
+    }
+    match state.get_object_row(&name, &key).await {
+        Ok(Some(m)) if !m.is_delete_marker => ok(json!({"key": key, "acl": m.acl})),
+        Ok(_) => err(StatusCode::NOT_FOUND, "object not found"),
+        Err(e) => db_err(e),
+    }
+}
+
+pub async fn put_object_acl(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Path(name): Path<String>,
+    Query(q): Query<KeyQuery>,
+    Json(body): Json<Value>,
+) -> Response {
+    let key = q
+        .key
+        .filter(|k| !k.is_empty())
+        .or_else(|| body.get("key").and_then(|v| v.as_str()).map(|s| s.to_string()))
+        .unwrap_or_default();
+    if key.is_empty() {
+        return err(StatusCode::BAD_REQUEST, "key is required");
+    }
+    let acl = body.get("acl").and_then(|v| v.as_str()).unwrap_or("");
+    if !["private", "public-read", "public-read-write"].contains(&acl) {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "acl must be private, public-read or public-read-write",
+        );
+    }
+    if let Err(resp) =
+        authorize_bucket_action(&state, &user, &name, "s3:PutObjectAcl", Some(&key)).await
+    {
+        return resp;
+    }
+    match state.get_object_row(&name, &key).await {
+        Ok(Some(m)) if !m.is_delete_marker => {}
+        Ok(_) => return err(StatusCode::NOT_FOUND, "object not found"),
+        Err(e) => return db_err(e),
+    }
+    if let Err(e) = sqlx::query("UPDATE objects SET acl=$1 WHERE bucket=$2 AND key=$3")
+        .bind(acl).bind(&name).bind(&key).execute(&state.db).await
+    {
+        return db_err(e);
+    }
+    let _ = sqlx::query(
+        "UPDATE object_versions SET acl=$1 WHERE bucket=$2 AND key=$3 \
+         AND version_id=(SELECT version_id FROM objects WHERE bucket=$2 AND key=$3)",
+    )
+    .bind(acl).bind(&name).bind(&key).execute(&state.db).await;
+    state.invalidate_object(&name, &key).await;
+    state.audit("object_acl_put", &format!("{}/{}", name, key), acl);
+    ok(json!({"key": key, "acl": acl}))
+}
+
+// ----- 12. inventory -----
+
+pub async fn generate_inventory(state: &AppState, bucket: &str) -> Result<Value, String> {
+    let info = state
+        .get_bucket(bucket)
+        .await
+        .map_err(|e| format!("{}", e))?
+        .ok_or_else(|| "bucket not found".to_string())?;
+    let cfg = info
+        .inventory
+        .clone()
+        .ok_or_else(|| "inventory is not configured for this bucket".to_string())?;
+    let target = cfg
+        .get("target_bucket")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    if target.is_empty() {
+        return Err("inventory.target_bucket is required".to_string());
+    }
+    if !state.bucket_exists(&target).await.unwrap_or(false) {
+        return Err(format!("inventory target bucket {} does not exist", target));
+    }
+    let mut prefix = cfg
+        .get("prefix")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim_start_matches('/')
+        .to_string();
+    if !prefix.is_empty() && !prefix.ends_with('/') {
+        prefix.push('/');
+    }
+    let rows = sqlx::query(
+        "SELECT key,size,etag,updated_at,storage_class FROM objects \
+         WHERE bucket=$1 AND NOT is_delete_marker ORDER BY key",
+    )
+    .bind(bucket)
+    .fetch_all(&state.db)
+    .await
+    .map_err(|e| format!("{}", e))?;
+    let mut csv = String::from("bucket,key,size,etag,last_modified,storage_class\n");
+    for r in &rows {
+        csv.push_str(&format!(
+            "{},{},{},{},{},{}\n",
+            store::csv_escape(bucket),
+            store::csv_escape(&r.get::<String, _>("key")),
+            r.get::<i64, _>("size"),
+            store::csv_escape(&r.get::<String, _>("etag")),
+            util::iso8601(r.get("updated_at")),
+            r.try_get::<Option<String>, _>("storage_class")
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| "STANDARD".to_string()),
+        ));
+    }
+    let date = chrono::Utc::now().format("%Y-%m-%d");
+    let key = format!("{}inventory-{}.csv", prefix, date);
+    let bytes = csv.into_bytes();
+    let size = bytes.len() as i64;
+    let etag = {
+        use md5::Digest as _;
+        hex::encode(md5::Md5::digest(&bytes))
+    };
+    tokio::fs::create_dir_all(state.tmp_dir())
+        .await
+        .map_err(|e| format!("{}", e))?;
+    let tmp = state.tmp_dir().join(format!("inventory-{}.tmp", util::random_hex(16)));
+    tokio::fs::write(&tmp, &bytes).await.map_err(|e| format!("{}", e))?;
+    let opts = store::FinalizeOpts { from_replication: true, ..Default::default() };
+    state
+        .finalize_object_ex(&target, &key, &tmp, size, &etag, "text/csv", &json!({}), &opts)
+        .await
+        .map_err(|e| format!("{}", e))?;
+    Ok(json!({
+        "bucket": target,
+        "key": key,
+        "objects": rows.len(),
+        "size": size,
+    }))
+}
+
+pub async fn run_inventory(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Path(name): Path<String>,
+) -> Response {
+    if let Err(resp) =
+        authorize_bucket_action(&state, &user, &name, "s3:ListBucket", None).await
+    {
+        return resp;
+    }
+    match generate_inventory(&state, &name).await {
+        Ok(v) => {
+            state.audit("inventory_run", &name, &format!("{}", v));
+            ok(v)
+        }
+        Err(msg) => err(StatusCode::BAD_REQUEST, &msg),
+    }
+}
+
+/// Hourly: for every inventory-enabled bucket, generate today's report
+/// if the target object does not exist yet.
+pub async fn run_inventory_due(state: &AppState) {
+    let rows = match sqlx::query(
+        "SELECT name, inventory FROM buckets WHERE inventory IS NOT NULL",
+    )
+    .fetch_all(&state.db)
+    .await
+    {
+        Ok(r) => r,
+        Err(_) => return,
+    };
+    let date = chrono::Utc::now().format("%Y-%m-%d").to_string();
+    for r in &rows {
+        let name: String = r.get("name");
+        let cfg: Option<Value> = r.get("inventory");
+        let Some(cfg) = cfg else { continue };
+        if cfg.get("enabled").and_then(|v| v.as_bool()) != Some(true) {
+            continue;
+        }
+        let target = cfg.get("target_bucket").and_then(|v| v.as_str()).unwrap_or("");
+        let mut prefix = cfg
+            .get("prefix")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim_start_matches('/')
+            .to_string();
+        if !prefix.is_empty() && !prefix.ends_with('/') {
+            prefix.push('/');
+        }
+        let key = format!("{}inventory-{}.csv", prefix, date);
+        let exists = state
+            .get_object_meta(target, &key)
+            .await
+            .map(|m| m.is_some())
+            .unwrap_or(false);
+        if !exists {
+            if let Err(e) = generate_inventory(state, &name).await {
+                eprintln!("inventory for {} failed: {}", name, e);
+            }
+        }
+    }
+}
+
+// ----- 8. S3 Select (REST) -----
+
+#[derive(Deserialize)]
+pub struct SelectReq {
+    key: String,
+    sql: String,
+}
+
+pub async fn select_object(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Path(name): Path<String>,
+    Json(req): Json<SelectReq>,
+) -> Response {
+    if req.key.is_empty() || req.sql.trim().is_empty() {
+        return err(StatusCode::BAD_REQUEST, "key and sql are required");
+    }
+    if let Err(resp) =
+        authorize_bucket_action(&state, &user, &name, "s3:GetObject", Some(&req.key)).await
+    {
+        return resp;
+    }
+    let meta = match state.get_object_meta(&name, &req.key).await {
+        Ok(Some(m)) => m,
+        Ok(None) => return err(StatusCode::NOT_FOUND, "object not found"),
+        Err(e) => return db_err(e),
+    };
+    if meta.is_glacier_locked() {
+        return glacier_err(&meta);
+    }
+    if meta.size > 64 * 1024 * 1024 {
+        return err(StatusCode::BAD_REQUEST, "object too large for select (max 64MB)");
+    }
+    let data = match read_object_bytes(&state, &meta).await {
+        Ok(d) => d,
+        Err(e) => return any_err(e),
+    };
+    match store::execute_select(&data, &meta.key, &meta.content_type, &req.sql) {
+        Ok(result) => {
+            state.audit(
+                "object_select",
+                &format!("{}/{}", name, req.key),
+                &format!("{} rows", result.rows.len()),
+            );
+            ok(json!({
+                "columns": result.columns,
+                "rows": result.rows,
+                "row_count": result.rows.len(),
+                "truncated": result.truncated,
+            }))
+        }
+        Err(msg) => err(StatusCode::BAD_REQUEST, &msg),
+    }
+}
+
+pub async fn read_object_bytes(
+    state: &AppState,
+    meta: &store::ObjectMeta,
+) -> anyhow::Result<Vec<u8>> {
+    use futures::StreamExt as _;
+    let mut stream = state.object_body_stream(meta, None).await?;
+    let mut out: Vec<u8> = Vec::with_capacity(meta.size.max(0) as usize);
+    while let Some(chunk) = stream.next().await {
+        out.extend_from_slice(&chunk?);
+    }
+    Ok(out)
+}
+
+// ----- 13. Storage Lens -----
+
+#[derive(Deserialize)]
+pub struct LensQuery {
+    bucket: Option<String>,
+}
+
+pub async fn stats_lens(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Query(q): Query<LensQuery>,
+) -> Response {
+    let bucket = q.bucket.filter(|b| !b.is_empty());
+    if let Some(b) = &bucket {
+        if let Err(resp) = authorize_bucket(&state, &user, b).await {
+            return resp;
+        }
+    }
+    let allowed = iam_allowed_buckets(&state, &user).await;
+    let scope = "FROM objects o JOIN buckets b ON b.name=o.bucket \
+                 WHERE NOT o.is_delete_marker AND ($1 OR b.owner_id=$2) \
+                   AND ($3::text IS NULL OR o.bucket=$3) \
+                   AND ($4::text[] IS NULL OR o.bucket = ANY($4))";
+    let totals = sqlx::query(&format!(
+        "SELECT coalesce(sum(o.size),0)::bigint AS bytes, count(*) AS objects {}",
+        scope
+    ))
+    .bind(user.is_admin()).bind(user.id).bind(&bucket).bind(&allowed)
+    .fetch_one(&state.db)
+    .await;
+    let (total_bytes, total_objects) = match totals {
+        Ok(r) => (r.get::<i64, _>("bytes"), r.get::<i64, _>("objects")),
+        Err(e) => return db_err(e),
+    };
+    let by_bucket = sqlx::query(&format!(
+        "SELECT o.bucket AS grp, coalesce(sum(o.size),0)::bigint AS bytes, count(*) AS objects {} \
+         GROUP BY o.bucket ORDER BY bytes DESC",
+        scope
+    ))
+    .bind(user.is_admin()).bind(user.id).bind(&bucket).bind(&allowed)
+    .fetch_all(&state.db)
+    .await
+    .unwrap_or_default();
+    let by_prefix = sqlx::query(&format!(
+        "SELECT CASE WHEN position('/' IN o.key) > 0 \
+                     THEN split_part(o.key,'/',1) || '/' ELSE '' END AS grp, \
+                coalesce(sum(o.size),0)::bigint AS bytes, count(*) AS objects {} \
+         GROUP BY grp ORDER BY bytes DESC LIMIT 20",
+        scope
+    ))
+    .bind(user.is_admin()).bind(user.id).bind(&bucket).bind(&allowed)
+    .fetch_all(&state.db)
+    .await
+    .unwrap_or_default();
+    let by_ext = sqlx::query(&format!(
+        "SELECT CASE WHEN o.key ~ '\\.[^/.]+$' \
+                     THEN lower(substring(o.key FROM '\\.([^/.]+)$')) ELSE '' END AS grp, \
+                coalesce(sum(o.size),0)::bigint AS bytes, count(*) AS objects {} \
+         GROUP BY grp ORDER BY bytes DESC",
+        scope
+    ))
+    .bind(user.is_admin()).bind(user.id).bind(&bucket).bind(&allowed)
+    .fetch_all(&state.db)
+    .await
+    .unwrap_or_default();
+    ok(json!({
+        "total_bytes": total_bytes,
+        "total_objects": total_objects,
+        "by_bucket": by_bucket.iter().map(|r| json!({
+            "bucket": r.get::<String,_>("grp"),
+            "bytes": r.get::<i64,_>("bytes"),
+            "objects": r.get::<i64,_>("objects"),
+        })).collect::<Vec<_>>(),
+        "by_prefix": by_prefix.iter().map(|r| json!({
+            "prefix": r.get::<String,_>("grp"),
+            "bytes": r.get::<i64,_>("bytes"),
+            "objects": r.get::<i64,_>("objects"),
+        })).collect::<Vec<_>>(),
+        "by_ext": by_ext.iter().map(|r| json!({
+            "ext": r.get::<String,_>("grp"),
+            "bytes": r.get::<i64,_>("bytes"),
+            "objects": r.get::<i64,_>("objects"),
+        })).collect::<Vec<_>>(),
+    }))
+}
+
+
+// ----- 14. automatic backup -----
+
+pub async fn do_backup(state: &AppState) -> Result<Value, String> {
+    let target = state
+        .get_setting("backup_target_bucket")
+        .await
+        .unwrap_or_default();
+    if target.is_empty() {
+        return Err("backup_target_bucket is not configured".to_string());
+    }
+    if !state.bucket_exists(&target).await.unwrap_or(false) {
+        return Err(format!("backup target bucket {} does not exist", target));
+    }
+    // Config export (same content as /api/admin/export, no secrets).
+    let buckets = sqlx::query(
+        "SELECT b.name,b.versioning,b.policy,b.lifecycle,b.quota_bytes,b.quota_objects,b.cors, \
+                b.website,b.object_lock_days,b.encryption,b.replication,b.notification,b.inventory, \
+                coalesce(u.username,'') AS owner, b.created_at \
+         FROM buckets b LEFT JOIN admin_users u ON u.id=b.owner_id ORDER BY b.name",
+    )
+    .fetch_all(&state.db)
+    .await
+    .map_err(|e| format!("{}", e))?;
+    let bucket_names: Vec<String> = buckets.iter().map(|r| r.get("name")).collect();
+    let config = json!({
+        "exported_at": util::iso8601(chrono::Utc::now()),
+        "settings": settings_json(state).await,
+        "buckets": buckets.iter().map(|r| json!({
+            "name": r.get::<String,_>("name"),
+            "owner": r.get::<String,_>("owner"),
+            "versioning": r.get::<String,_>("versioning"),
+            "policy": r.try_get::<Option<Value>,_>("policy").ok().flatten(),
+            "lifecycle": r.try_get::<Option<Value>,_>("lifecycle").ok().flatten(),
+            "quota_bytes": r.try_get::<Option<i64>,_>("quota_bytes").ok().flatten(),
+            "quota_objects": r.try_get::<Option<i64>,_>("quota_objects").ok().flatten(),
+            "cors": r.try_get::<Option<Value>,_>("cors").ok().flatten(),
+            "website": r.try_get::<Option<Value>,_>("website").ok().flatten(),
+            "object_lock_days": r.try_get::<Option<i32>,_>("object_lock_days").ok().flatten(),
+            "encryption": r.try_get::<bool,_>("encryption").unwrap_or(false),
+            "replication": r.try_get::<Option<Value>,_>("replication").ok().flatten(),
+            "notification": r.try_get::<Option<Value>,_>("notification").ok().flatten(),
+            "inventory": r.try_get::<Option<Value>,_>("inventory").ok().flatten(),
+            "created_at": util::iso8601(r.get("created_at")),
+        })).collect::<Vec<_>>(),
+        "users": sqlx::query("SELECT username,role,disabled,totp_enabled,created_at,policy FROM admin_users ORDER BY id")
+            .fetch_all(&state.db).await
+            .map(|rows| rows.iter().map(|r| json!({
+                "username": r.get::<String,_>("username"),
+                "role": r.get::<String,_>("role"),
+                "disabled": r.get::<bool,_>("disabled"),
+                "totp_enabled": r.get::<bool,_>("totp_enabled"),
+                "policy": r.try_get::<Option<Value>,_>("policy").ok().flatten(),
+                "created_at": util::iso8601(r.get("created_at")),
+            })).collect::<Vec<_>>())
+            .unwrap_or_default(),
+    });
+    let mut entries: Vec<(String, store::ZipEntryData)> = vec![(
+        "config.json".to_string(),
+        store::ZipEntryData::Bytes(
+            serde_json::to_string_pretty(&config).unwrap_or_default().into_bytes(),
+        ),
+    )];
+    for name in &bucket_names {
+        let rows = sqlx::query(
+            "SELECT key,size,etag,content_type,updated_at,storage_class,acl FROM objects \
+             WHERE bucket=$1 AND NOT is_delete_marker ORDER BY key",
+        )
+        .bind(name)
+        .fetch_all(&state.db)
+        .await
+        .map_err(|e| format!("{}", e))?;
+        let mut csv =
+            String::from("bucket,key,size,etag,content_type,last_modified,storage_class,acl\n");
+        for r in &rows {
+            csv.push_str(&format!(
+                "{},{},{},{},{},{},{},{}\n",
+                store::csv_escape(name),
+                store::csv_escape(&r.get::<String, _>("key")),
+                r.get::<i64, _>("size"),
+                store::csv_escape(&r.get::<String, _>("etag")),
+                store::csv_escape(&r.get::<String, _>("content_type")),
+                util::iso8601(r.get("updated_at")),
+                r.try_get::<Option<String>, _>("storage_class")
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| "STANDARD".to_string()),
+                r.try_get::<Option<String>, _>("acl")
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| "private".to_string()),
+            ));
+        }
+        entries.push((
+            format!("buckets/{}.csv", name),
+            store::ZipEntryData::Bytes(csv.into_bytes()),
+        ));
+    }
+    let (tmp, size, etag) = store::zip_to_temp(state, entries)
+        .await
+        .map_err(|e| format!("{}", e))?;
+    let ts = chrono::Utc::now().format("%Y%m%d-%H%M%S");
+    let key = format!("backups/backup-{}.zip", ts);
+    let opts = store::FinalizeOpts { from_replication: true, ..Default::default() };
+    state
+        .finalize_object_ex(&target, &key, &tmp, size, &etag, "application/zip", &json!({}), &opts)
+        .await
+        .map_err(|e| format!("{}", e))?;
+    // Retention: keep the newest backup_keep archives (0 = keep all).
+    let keep = state.setting_i64("backup_keep", 7).await;
+    let mut deleted_old = 0i64;
+    if keep > 0 {
+        let old = sqlx::query(
+            "SELECT key FROM objects WHERE bucket=$1 AND NOT is_delete_marker \
+             AND key LIKE 'backups/backup-%' ORDER BY key DESC",
+        )
+        .bind(&target)
+        .fetch_all(&state.db)
+        .await
+        .unwrap_or_default();
+        for r in old.iter().skip(keep as usize) {
+            let old_key: String = r.get("key");
+            if state.purge_object(&target, &old_key).await.is_ok() {
+                deleted_old += 1;
+            }
+        }
+    }
+    let _ = state
+        .set_setting("last_backup_at", &chrono::Utc::now().timestamp().to_string())
+        .await;
+    Ok(json!({
+        "bucket": target,
+        "key": key,
+        "size": size,
+        "deleted_old": deleted_old,
+    }))
+}
+
+pub async fn run_backup(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+) -> Response {
+    if let Err(resp) = require_admin(&user) {
+        return resp;
+    }
+    match do_backup(&state).await {
+        Ok(v) => {
+            state.audit("backup_run", "system", &format!("{}", v));
+            ok(v)
+        }
+        Err(msg) => err(StatusCode::BAD_REQUEST, &msg),
+    }
+}
+
+/// Hourly check: run the scheduled backup when the interval has elapsed
+/// since the last successful backup (system_settings last_backup_at).
+pub async fn run_backup_due(state: &AppState) {
+    let interval = state.setting_i64("backup_interval_hours", 0).await;
+    if interval <= 0 {
+        return;
+    }
+    let target = state.get_setting("backup_target_bucket").await.unwrap_or_default();
+    if target.is_empty() {
+        return;
+    }
+    let last = state.setting_i64("last_backup_at", 0).await;
+    if chrono::Utc::now().timestamp() - last < interval * 3600 {
+        return;
+    }
+    match do_backup(state).await {
+        Ok(v) => eprintln!("scheduled backup done: {}", v),
+        Err(e) => eprintln!("scheduled backup failed: {}", e),
+    }
+}
+
+// ----- 15. alerts -----
+
+pub async fn check_alerts(state: &AppState) -> Value {
+    let disk = store::disk_usage(&state.data_dir)
+        .or_else(|| store::disk_usage(std::path::Path::new(&state.storage_prefix())));
+    let disk_pct = disk.map(|(pct, _, _)| (pct * 10.0).round() / 10.0);
+    let mut alerts: Vec<Value> = Vec::new();
+    let disk_threshold = state.setting_f64("alert_disk_pct", 90.0).await;
+    if let (Some(pct), Some((_, used, total))) = (disk_pct, disk) {
+        if disk_threshold > 0.0 && pct >= disk_threshold {
+            alerts.push(json!({
+                "type": "disk",
+                "message": format!("disk usage {:.1}% exceeds threshold {:.1}%", pct, disk_threshold),
+                "disk_pct": pct,
+                "used_bytes": used,
+                "total_bytes": total,
+            }));
+        }
+    }
+    let quota_threshold = state.setting_f64("alert_quota_pct", 90.0).await;
+    if quota_threshold > 0.0 {
+        let rows = sqlx::query(
+            "SELECT b.name, b.quota_bytes, coalesce(sum(o.size),0)::bigint AS used \
+             FROM buckets b LEFT JOIN objects o ON o.bucket=b.name AND NOT o.is_delete_marker \
+             WHERE b.quota_bytes IS NOT NULL AND b.quota_bytes > 0 GROUP BY b.name, b.quota_bytes",
+        )
+        .fetch_all(&state.db)
+        .await
+        .unwrap_or_default();
+        for r in &rows {
+            let quota: i64 = r.try_get::<Option<i64>, _>("quota_bytes").ok().flatten().unwrap_or(0);
+            let used: i64 = r.get("used");
+            if quota <= 0 {
+                continue;
+            }
+            let pct = used as f64 * 100.0 / quota as f64;
+            if pct >= quota_threshold {
+                alerts.push(json!({
+                    "type": "quota",
+                    "bucket": r.get::<String,_>("name"),
+                    "message": format!(
+                        "bucket {} quota usage {:.1}% exceeds threshold {:.1}%",
+                        r.get::<String,_>("name"), pct, quota_threshold
+                    ),
+                    "quota_pct": (pct * 10.0).round() / 10.0,
+                    "used_bytes": used,
+                    "quota_bytes": quota,
+                }));
+            }
+        }
+    }
+    // Webhook delivery with per-type(+bucket) 6-hour dedup.
+    let webhook = state.get_setting("alert_webhook_url").await.unwrap_or_default();
+    if !webhook.is_empty() && !alerts.is_empty() {
+        let now = chrono::Utc::now().timestamp();
+        for alert in alerts.iter_mut() {
+            let kind = alert.get("type").and_then(|v| v.as_str()).unwrap_or("alert");
+            let bucket = alert.get("bucket").and_then(|v| v.as_str()).unwrap_or("");
+            let dedup_key = if bucket.is_empty() {
+                format!("alert_sent_{}", kind)
+            } else {
+                format!("alert_sent_{}_{}", kind, bucket)
+            };
+            let last = state.setting_i64(&dedup_key, 0).await;
+            if now - last < 6 * 3600 {
+                alert["notified"] = json!(false);
+                continue;
+            }
+            let payload = json!({
+                "type": kind,
+                "message": alert.get("message").cloned().unwrap_or(Value::Null),
+                "bucket": alert.get("bucket").cloned().unwrap_or(Value::Null),
+                "disk_pct": alert.get("disk_pct").cloned().unwrap_or(Value::Null),
+                "quota_pct": alert.get("quota_pct").cloned().unwrap_or(Value::Null),
+                "time": util::iso8601(chrono::Utc::now()),
+            });
+            let sent = async {
+                let client = reqwest::Client::builder()
+                    .timeout(std::time::Duration::from_secs(10))
+                    .build()
+                    .map_err(|e| format!("{}", e))?;
+                let resp = client
+                    .post(&webhook)
+                    .json(&payload)
+                    .send()
+                    .await
+                    .map_err(|e| format!("{}", e))?;
+                if resp.status().is_success() {
+                    Ok::<(), String>(())
+                } else {
+                    Err(format!("webhook HTTP {}", resp.status()))
+                }
+            }
+            .await;
+            match sent {
+                Ok(()) => {
+                    let _ = state.set_setting(&dedup_key, &now.to_string()).await;
+                    alert["notified"] = json!(true);
+                }
+                Err(e) => {
+                    eprintln!("alert webhook failed: {}", e);
+                    alert["notified"] = json!(false);
+                }
+            }
+        }
+    }
+    json!({
+        "disk_pct": disk_pct,
+        "alerts": alerts,
+    })
+}
+
+pub async fn check_alerts_handler(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+) -> Response {
+    if let Err(resp) = require_admin(&user) {
+        return resp;
+    }
+    let result = check_alerts(&state).await;
+    state.audit("alerts_check", "system", &format!("{}", result));
+    ok(result)
+}
+
+// ----- 16. OIDC login -----
+// Identity is taken from the provider's userinfo endpoint (bearer access
+// token obtained via the authorization-code flow); the id_token signature
+// is not verified against JWKS. LDAP is not implemented.
+
+fn oidc_discovery_cache(
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, (Value, i64)>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, (Value, i64)>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+async fn oidc_discovery(issuer: &str) -> Result<Value, String> {
+    let issuer = issuer.trim().trim_end_matches('/').to_string();
+    let now = chrono::Utc::now().timestamp();
+    if let Some((doc, fetched)) = oidc_discovery_cache().lock().unwrap().get(&issuer).cloned() {
+        if now - fetched < 3600 {
+            return Ok(doc);
+        }
+    }
+    let url = if issuer.contains("/.well-known/") {
+        issuer.clone()
+    } else {
+        format!("{}/.well-known/openid-configuration", issuer)
+    };
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .map_err(|e| format!("{}", e))?;
+    let doc: Value = client
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| format!("OIDC discovery failed: {}", e))?
+        .error_for_status()
+        .map_err(|e| format!("OIDC discovery failed: {}", e))?
+        .json()
+        .await
+        .map_err(|e| format!("OIDC discovery document is not JSON: {}", e))?;
+    oidc_discovery_cache()
+        .lock()
+        .unwrap()
+        .insert(issuer, (doc.clone(), now));
+    Ok(doc)
+}
+
+async fn oidc_settings(state: &AppState) -> (String, String, String, String) {
+    let issuer = state.get_setting("oidc_issuer").await.unwrap_or_default();
+    let client_id = state.get_setting("oidc_client_id").await.unwrap_or_default();
+    let stored_secret = state.get_setting("oidc_client_secret").await.unwrap_or_default();
+    let secret = if stored_secret.is_empty() {
+        String::new()
+    } else {
+        auth::decrypt_secret(&state.master_key, &stored_secret)
+            .unwrap_or(stored_secret)
+    };
+    let redirect_uri = state.get_setting("oidc_redirect_uri").await.unwrap_or_default();
+    (issuer, client_id, secret, redirect_uri)
+}
+
+fn oidc_enabled(issuer: &str, client_id: &str, redirect_uri: &str) -> bool {
+    !issuer.is_empty() && !client_id.is_empty() && !redirect_uri.is_empty()
+}
+
+fn redirect_to(location: &str) -> Response {
+    Response::builder()
+        .status(StatusCode::FOUND)
+        .header(header::LOCATION, location)
+        .body(Body::empty())
+        .unwrap()
+}
+
+pub async fn oidc_config(State(state): State<AppState>) -> Response {
+    let (issuer, client_id, _secret, redirect_uri) = oidc_settings(&state).await;
+    ok(json!({"enabled": oidc_enabled(&issuer, &client_id, &redirect_uri)}))
+}
+
+pub async fn oidc_login(State(state): State<AppState>) -> Response {
+    let (issuer, client_id, _secret, redirect_uri) = oidc_settings(&state).await;
+    if !oidc_enabled(&issuer, &client_id, &redirect_uri) {
+        return redirect_to(&format!(
+            "/#oidc_error={}",
+            util::aws_uri_encode("OIDC is not configured", true)
+        ));
+    }
+    let doc = match oidc_discovery(&issuer).await {
+        Ok(d) => d,
+        Err(msg) => {
+            return redirect_to(&format!(
+                "/#oidc_error={}",
+                util::aws_uri_encode(&msg, true)
+            ))
+        }
+    };
+    let Some(auth_endpoint) = doc.get("authorization_endpoint").and_then(|v| v.as_str()) else {
+        return redirect_to(&format!(
+            "/#oidc_error={}",
+            util::aws_uri_encode("OIDC discovery has no authorization_endpoint", true)
+        ));
+    };
+    let oidc_state = util::random_hex(32);
+    let _ = sqlx::query("DELETE FROM oidc_states WHERE created_at < now() - interval '1 hour'")
+        .execute(&state.db)
+        .await;
+    if let Err(e) = sqlx::query("INSERT INTO oidc_states(state) VALUES($1)")
+        .bind(&oidc_state)
+        .execute(&state.db)
+        .await
+    {
+        return redirect_to(&format!(
+            "/#oidc_error={}",
+            util::aws_uri_encode(&format!("database error: {}", e), true)
+        ));
+    }
+    let sep = if auth_endpoint.contains('?') { "&" } else { "?" };
+    let location = format!(
+        "{}{}response_type=code&client_id={}&redirect_uri={}&scope={}&state={}",
+        auth_endpoint,
+        sep,
+        util::aws_uri_encode(&client_id, true),
+        util::aws_uri_encode(&redirect_uri, true),
+        util::aws_uri_encode("openid profile email", true),
+        oidc_state,
+    );
+    redirect_to(&location)
+}
+
+#[derive(Deserialize)]
+pub struct OidcCallbackQuery {
+    code: Option<String>,
+    state: Option<String>,
+    error: Option<String>,
+}
+
+pub async fn oidc_callback(
+    State(state): State<AppState>,
+    Query(q): Query<OidcCallbackQuery>,
+) -> Response {
+    match oidc_callback_inner(&state, &q).await {
+        Ok(token) => redirect_to(&format!("/#oidc_token={}", token)),
+        Err(msg) => redirect_to(&format!(
+            "/#oidc_error={}",
+            util::aws_uri_encode(&msg, true)
+        )),
+    }
+}
+
+async fn oidc_callback_inner(
+    state: &AppState,
+    q: &OidcCallbackQuery,
+) -> Result<String, String> {
+    if let Some(error) = &q.error {
+        return Err(format!("OIDC provider error: {}", error));
+    }
+    let code = q.code.clone().filter(|c| !c.is_empty()).ok_or("missing code")?;
+    let oidc_state = q.state.clone().filter(|s| !s.is_empty()).ok_or("missing state")?;
+    let row = sqlx::query("SELECT created_at FROM oidc_states WHERE state=$1")
+        .bind(&oidc_state)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(|e| format!("{}", e))?;
+    let _ = sqlx::query("DELETE FROM oidc_states WHERE state=$1")
+        .bind(&oidc_state)
+        .execute(&state.db)
+        .await;
+    let Some(row) = row else {
+        return Err("invalid or expired OIDC state".to_string());
+    };
+    let created_at: chrono::DateTime<chrono::Utc> = row.get("created_at");
+    if chrono::Utc::now() - created_at > chrono::Duration::minutes(10) {
+        return Err("OIDC state expired".to_string());
+    }
+    let (issuer, client_id, secret, redirect_uri) = oidc_settings(state).await;
+    if !oidc_enabled(&issuer, &client_id, &redirect_uri) {
+        return Err("OIDC is not configured".to_string());
+    }
+    let doc = oidc_discovery(&issuer).await?;
+    let token_endpoint = doc
+        .get("token_endpoint")
+        .and_then(|v| v.as_str())
+        .ok_or("OIDC discovery has no token_endpoint")?;
+    let userinfo_endpoint = doc
+        .get("userinfo_endpoint")
+        .and_then(|v| v.as_str())
+        .ok_or("OIDC discovery has no userinfo_endpoint")?;
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .map_err(|e| format!("{}", e))?;
+    let mut form = format!(
+        "grant_type=authorization_code&code={}&redirect_uri={}&client_id={}",
+        util::aws_uri_encode(&code, true),
+        util::aws_uri_encode(&redirect_uri, true),
+        util::aws_uri_encode(&client_id, true),
+    );
+    if !secret.is_empty() {
+        form.push_str(&format!("&client_secret={}", util::aws_uri_encode(&secret, true)));
+    }
+    let token_doc: Value = client
+        .post(token_endpoint)
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .header(header::ACCEPT, "application/json")
+        .body(form)
+        .send()
+        .await
+        .map_err(|e| format!("OIDC token exchange failed: {}", e))?
+        .error_for_status()
+        .map_err(|e| format!("OIDC token exchange failed: {}", e))?
+        .json()
+        .await
+        .map_err(|e| format!("OIDC token response is not JSON: {}", e))?;
+    let access_token = token_doc
+        .get("access_token")
+        .and_then(|v| v.as_str())
+        .ok_or("OIDC token response has no access_token")?;
+    let userinfo: Value = client
+        .get(userinfo_endpoint)
+        .header(header::AUTHORIZATION, format!("Bearer {}", access_token))
+        .send()
+        .await
+        .map_err(|e| format!("OIDC userinfo failed: {}", e))?
+        .error_for_status()
+        .map_err(|e| format!("OIDC userinfo failed: {}", e))?
+        .json()
+        .await
+        .map_err(|e| format!("OIDC userinfo is not JSON: {}", e))?;
+    let sub = userinfo
+        .get("sub")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or("OIDC userinfo has no sub")?
+        .to_string();
+
+    // Returning OIDC user?
+    let existing = sqlx::query(
+        "SELECT id,username,disabled FROM admin_users WHERE oidc_sub=$1",
+    )
+    .bind(&sub)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| format!("{}", e))?;
+    let (user_id, username) = if let Some(r) = existing {
+        if r.get::<bool, _>("disabled") {
+            return Err("account is disabled".to_string());
+        }
+        (r.get::<i32, _>("id"), r.get::<String, _>("username"))
+    } else {
+        // First login: auto-create a plain user with a random password.
+        let preferred = userinfo
+            .get("preferred_username")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .or_else(|| {
+                userinfo
+                    .get("email")
+                    .and_then(|v| v.as_str())
+                    .and_then(|e| e.split('@').next())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string())
+            })
+            .unwrap_or_else(|| format!("oidc_{}", &util::random_hex(4)));
+        let mut base: String = preferred
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        base = base.trim_matches(|c| c == '.' || c == '_').to_string();
+        if base.is_empty() {
+            base = format!("oidc_{}", &util::random_hex(4));
+        }
+        base.truncate(56);
+        let hash = util::hash_password(&util::random_password());
+        let mut created: Option<(i32, String)> = None;
+        for attempt in 0..100 {
+            let candidate = if attempt == 0 {
+                base.clone()
+            } else {
+                format!("{}_{}", base, attempt + 1)
+            };
+            match sqlx::query(
+                "INSERT INTO admin_users(username,password_hash,role,oidc_sub) VALUES($1,$2,'user',$3) RETURNING id",
+            )
+            .bind(&candidate)
+            .bind(&hash)
+            .bind(&sub)
+            .fetch_one(&state.db)
+            .await
+            {
+                Ok(r) => {
+                    created = Some((r.get::<i32, _>("id"), candidate));
+                    break;
+                }
+                Err(sqlx::Error::Database(db)) if db.code().as_deref() == Some("23505") => {
+                    continue;
+                }
+                Err(e) => return Err(format!("{}", e)),
+            }
+        }
+        created.ok_or("could not allocate a username for the OIDC user")?
+    };
+    let token = auth::create_session(state, user_id)
+        .await
+        .map_err(|e| format!("{}", e))?;
+    store::with_audit_ctx(username.clone(), String::new(), async {
+        state.audit("login_oidc", &username, "");
+    })
+    .await;
+    Ok(token)
+}
+
+// ----- 17. audit CSV export -----
+
+pub async fn export_audit_csv(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+) -> Response {
+    if let Err(resp) = require_admin(&user) {
+        return resp;
+    }
+    let rows = match sqlx::query(
+        "SELECT id,actor,action,target,ip,detail,created_at FROM ( \
+           SELECT * FROM audit_log ORDER BY id DESC LIMIT 10000 \
+         ) recent ORDER BY id ASC",
+    )
+    .fetch_all(&state.db)
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => return db_err(e),
+    };
+    let mut csv = String::from("id,actor,action,target,ip,detail,created_at\n");
+    for r in &rows {
+        csv.push_str(&format!(
+            "{},{},{},{},{},{},{}\n",
+            r.get::<i64, _>("id"),
+            store::csv_escape(&r.get::<String, _>("actor")),
+            store::csv_escape(&r.get::<String, _>("action")),
+            store::csv_escape(&r.get::<String, _>("target")),
+            store::csv_escape(&r.get::<String, _>("ip")),
+            store::csv_escape(&r.get::<String, _>("detail")),
+            util::iso8601(r.get("created_at")),
+        ));
+    }
+    state.audit("audit_export", "system", &format!("{} rows", rows.len()));
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/csv; charset=utf-8")
+        .header(
+            header::CONTENT_DISPOSITION,
+            "attachment; filename=\"audit.csv\"",
+        )
+        .body(Body::from(csv))
+        .unwrap()
+}
+
+
+// ---------- OpenAPI ----------
+
+/// Hand-maintained OpenAPI 3.x document for the REST API, embedded as a
+/// static JSON string. Keep in sync with the routes in main.rs and the
+/// handlers above; verify.sh asserts the key paths are present.
+const OPENAPI_JSON: &str = r##"{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "ObjectStore REST API",
+    "version": "2.0.0",
+    "description": "REST 接口统一返回 {code,message,data}，code=0 成功；除登录与健康检查外均需 Authorization: Bearer <token>。角色：admin 看全部，user 只能访问自己的桶与 Access Key，越权访问桶返回 404。S3 兼容接口（path-style SigV4）不在本文档范围。"
+  },
+  "servers": [
+    {
+      "url": "/"
+    }
+  ],
+  "security": [
+    {
+      "bearerAuth": []
+    }
+  ],
+  "tags": [
+    {
+      "name": "认证"
+    },
+    {
+      "name": "系统"
+    },
+    {
+      "name": "统计"
+    },
+    {
+      "name": "桶"
+    },
+    {
+      "name": "对象"
+    },
+    {
+      "name": "分片"
+    },
+    {
+      "name": "版本"
+    },
+    {
+      "name": "策略"
+    },
+    {
+      "name": "生命周期"
+    },
+    {
+      "name": "Access Key"
+    },
+    {
+      "name": "用户"
+    }
+  ],
+  "paths": {
+    "/health": {
+      "get": {
+        "summary": "健康检查",
+        "responses": {
+          "200": {
+            "description": "成功（不套信封）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "健康状态",
+                  "properties": {
+                    "status": {
+                      "type": "string",
+                      "description": "服务状态，ok 表示正常"
+                    }
+                  }
+                },
+                "example": {
+                  "status": "ok"
+                }
+              }
+            }
+          }
+        },
+        "security": [],
+        "tags": [
+          "系统"
+        ]
+      }
+    },
+    "/api/auth/login": {
+      "post": {
+        "summary": "登录",
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "object",
+                      "description": "登录结果",
+                      "properties": {
+                        "token": {
+                          "type": "string",
+                          "description": "登录令牌，后续请求放 Authorization: Bearer <token>"
+                        },
+                        "user": {
+                          "type": "object",
+                          "description": "用户信息",
+                          "properties": {
+                            "id": {
+                              "type": "integer",
+                              "description": "唯一编号"
+                            },
+                            "username": {
+                              "type": "string",
+                              "description": "用户名"
+                            },
+                            "role": {
+                              "type": "string",
+                              "description": "角色：admin 管理员 / user 普通用户"
+                            }
+                          }
+                        }
+                      }
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 0,
+                  "message": "ok",
+                  "data": {
+                    "token": "string",
+                    "user": {
+                      "id": null,
+                      "username": "admin",
+                      "role": "user"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "用户名或密码错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 401,
+                  "message": "用户名或密码错误",
+                  "data": null
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "账号已停用",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 403,
+                  "message": "账号已停用",
+                  "data": null
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "username": {
+                    "type": "string",
+                    "description": "用户名"
+                  },
+                  "password": {
+                    "type": "string",
+                    "description": "密码"
+                  },
+                  "totp_code": {
+                    "type": "string",
+                    "description": "两步验证码（账号启用 TOTP 时必填；缺失返回 totp_required）"
+                  }
+                },
+                "required": [
+                  "username",
+                  "password"
+                ]
+              },
+              "example": {
+                "username": "admin",
+                "password": "your-password"
+              }
+            }
+          }
+        },
+        "security": [],
+        "tags": [
+          "认证"
+        ],
+        "description": "同账号+IP 连续失败 5 次锁定 15 分钟（429）。"
+      }
+    },
+    "/api/auth/logout": {
+      "post": {
+        "summary": "登出",
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "object",
+                      "description": "空对象（无业务字段）",
+                      "properties": {}
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 0,
+                  "message": "ok",
+                  "data": {}
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "参数错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 400,
+                  "message": "参数错误",
+                  "data": null
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "未登录或 session 失效",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 401,
+                  "message": "未登录或 session 失效",
+                  "data": null
+                }
+              }
+            }
+          }
+        },
+        "tags": [
+          "认证"
+        ],
+        "description": "失效当前 session"
+      }
+    },
+    "/api/auth/me": {
+      "get": {
+        "summary": "当前用户",
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "object",
+                      "description": "用户信息",
+                      "properties": {
+                        "id": {
+                          "type": "integer",
+                          "description": "唯一编号"
+                        },
+                        "username": {
+                          "type": "string",
+                          "description": "用户名"
+                        },
+                        "role": {
+                          "type": "string",
+                          "description": "角色：admin 管理员 / user 普通用户"
+                        }
+                      }
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 0,
+                  "message": "ok",
+                  "data": {
+                    "id": 1,
+                    "username": "admin",
+                    "role": "user"
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "参数错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 400,
+                  "message": "参数错误",
+                  "data": null
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "未登录或 session 失效",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 401,
+                  "message": "未登录或 session 失效",
+                  "data": null
+                }
+              }
+            }
+          }
+        },
+        "tags": [
+          "认证"
+        ]
+      }
+    },
+    "/api/auth/change-password": {
+      "post": {
+        "summary": "修改密码",
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "object",
+                      "description": "空对象（无业务字段）",
+                      "properties": {}
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 0,
+                  "message": "ok",
+                  "data": {}
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "参数错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 400,
+                  "message": "参数错误",
+                  "data": null
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "未登录或 session 失效",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 401,
+                  "message": "未登录或 session 失效",
+                  "data": null
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "old_password": {
+                    "type": "string",
+                    "description": "旧密码"
+                  },
+                  "new_password": {
+                    "type": "string",
+                    "minLength": 6,
+                    "description": "新密码（至少 6 位；重置时不传则自动生成）"
+                  }
+                },
+                "required": [
+                  "old_password",
+                  "new_password"
+                ]
+              },
+              "example": {
+                "old_password": "old-password",
+                "new_password": "new-password-123"
+              }
+            }
+          }
+        },
+        "tags": [
+          "认证"
+        ],
+        "description": "修改自己的密码，其它 session 失效"
+      }
+    },
+    "/api/openapi.json": {
+      "get": {
+        "summary": "OpenAPI 文档",
+        "responses": {
+          "200": {
+            "description": "OpenAPI 3.x JSON 文档（不套信封）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "OpenAPI 文档",
+                  "properties": {
+                    "openapi": {
+                      "type": "string",
+                      "description": "OpenAPI 版本"
+                    },
+                    "info": {
+                      "type": "object",
+                      "description": "文档信息",
+                      "properties": {}
+                    },
+                    "paths": {
+                      "type": "object",
+                      "description": "全部接口路径定义",
+                      "properties": {}
+                    }
+                  }
+                },
+                "example": {
+                  "openapi": "3.0.3",
+                  "info": {
+                    "title": "ObjectStore REST API",
+                    "version": "2.0.0"
+                  },
+                  "paths": {}
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "未登录",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 401,
+                  "message": "未登录",
+                  "data": null
+                }
+              }
+            }
+          }
+        },
+        "tags": [
+          "系统"
+        ]
+      }
+    },
+    "/api/stats": {
+      "get": {
+        "summary": "系统统计",
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "object",
+                      "description": "统计数据",
+                      "properties": {
+                        "buckets": {
+                          "type": "integer",
+                          "description": "桶数量"
+                        },
+                        "objects": {
+                          "type": "integer",
+                          "description": "对象总数"
+                        },
+                        "total_bytes": {
+                          "type": "integer",
+                          "description": "总容量（字节）"
+                        },
+                        "access_keys": {
+                          "type": "integer",
+                          "description": "Access Key 数量"
+                        }
+                      }
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 0,
+                  "message": "ok",
+                  "data": {
+                    "buckets": [
+                      "my-bucket"
+                    ],
+                    "objects": 1,
+                    "total_bytes": 1,
+                    "access_keys": 1
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "参数错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 400,
+                  "message": "参数错误",
+                  "data": null
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "未登录或 session 失效",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 401,
+                  "message": "未登录或 session 失效",
+                  "data": null
+                }
+              }
+            }
+          }
+        },
+        "tags": [
+          "统计"
+        ],
+        "description": "user 只统计自己的，admin 全部"
+      }
+    },
+    "/api/buckets": {
+      "get": {
+        "summary": "桶列表",
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "array",
+                      "description": "桶列表",
+                      "items": {
+                        "type": "object",
+                        "description": "桶条目",
+                        "properties": {
+                          "name": {
+                            "type": "string",
+                            "description": "桶名"
+                          },
+                          "created_at": {
+                            "type": "string",
+                            "description": "创建时间（ISO 8601）"
+                          },
+                          "object_count": {
+                            "type": "integer",
+                            "description": "桶内对象数量"
+                          },
+                          "total_bytes": {
+                            "type": "integer",
+                            "description": "总容量（字节）"
+                          },
+                          "owner": {
+                            "type": "string",
+                            "description": "所属用户名"
+                          },
+                          "versioning": {
+                            "type": "string",
+                            "description": "版本控制状态：disabled 未开启 / enabled 已开启 / suspended 已暂停"
+                          }
+                        }
+                      }
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 0,
+                  "message": "ok",
+                  "data": [
+                    {
+                      "name": "my-bucket",
+                      "created_at": null,
+                      "object_count": null,
+                      "total_bytes": null,
+                      "owner": null,
+                      "versioning": null
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "参数错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 400,
+                  "message": "参数错误",
+                  "data": null
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "未登录或 session 失效",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 401,
+                  "message": "未登录或 session 失效",
+                  "data": null
+                }
+              }
+            }
+          }
+        },
+        "tags": [
+          "桶"
+        ],
+        "description": "user 只看自己的"
+      },
+      "post": {
+        "summary": "创建桶",
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "object",
+                      "description": "创建结果",
+                      "properties": {
+                        "name": {
+                          "type": "string",
+                          "description": "新建桶名"
+                        }
+                      }
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 0,
+                  "message": "ok",
+                  "data": {
+                    "name": "my-bucket"
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "参数错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 400,
+                  "message": "参数错误",
+                  "data": null
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "未登录或 session 失效",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 401,
+                  "message": "未登录或 session 失效",
+                  "data": null
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "桶已存在",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 409,
+                  "message": "桶已存在",
+                  "data": null
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "description": "名称"
+                  }
+                },
+                "required": [
+                  "name"
+                ]
+              },
+              "example": {
+                "name": "my-bucket"
+              }
+            }
+          }
+        },
+        "tags": [
+          "桶"
+        ],
+        "description": "归属当前用户"
+      }
+    },
+    "/api/buckets/{name}": {
+      "delete": {
+        "summary": "删除桶",
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "object",
+                      "description": "空对象（无业务字段）",
+                      "properties": {}
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 0,
+                  "message": "ok",
+                  "data": {}
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "参数错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 400,
+                  "message": "参数错误",
+                  "data": null
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "未登录或 session 失效",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 401,
+                  "message": "未登录或 session 失效",
+                  "data": null
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "桶不存在或无权访问（越权与不存在同为 404）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 404,
+                  "message": "桶不存在或无权访问（越权与不存在同为 404）",
+                  "data": null
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "桶非空",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 409,
+                  "message": "桶非空",
+                  "data": null
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "description": "桶名",
+            "schema": {
+              "type": "string",
+              "description": "桶名"
+            }
+          }
+        ],
+        "tags": [
+          "桶"
+        ],
+        "description": "仅空桶可删，有对象/版本/删除标记时 409"
+      }
+    },
+    "/api/buckets/{name}/objects": {
+      "get": {
+        "summary": "列对象",
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "object",
+                      "description": "列对象结果",
+                      "properties": {
+                        "prefix": {
+                          "type": "string",
+                          "description": "当前目录前缀"
+                        },
+                        "folders": {
+                          "type": "array",
+                          "description": "下一层文件夹列表",
+                          "items": {
+                            "type": "object",
+                            "description": "文件夹条目",
+                            "properties": {
+                              "name": {
+                                "type": "string",
+                                "description": "文件夹名"
+                              },
+                              "prefix": {
+                                "type": "string",
+                                "description": "文件夹完整前缀"
+                              }
+                            }
+                          }
+                        },
+                        "objects": {
+                          "type": "array",
+                          "description": "当前层对象列表",
+                          "items": {
+                            "type": "object",
+                            "description": "对象条目",
+                            "properties": {
+                              "key": {
+                                "type": "string",
+                                "description": "对象 key（完整路径）"
+                              },
+                              "name": {
+                                "type": "string",
+                                "description": "对象名（key 最后一段）"
+                              },
+                              "size": {
+                                "type": "integer",
+                                "description": "大小（字节）"
+                              },
+                              "etag": {
+                                "type": "string",
+                                "description": "对象 ETag（内容 MD5）"
+                              },
+                              "content_type": {
+                                "type": "string",
+                                "description": "内容类型（MIME）"
+                              },
+                              "last_modified": {
+                                "type": "string",
+                                "description": "最后修改时间（ISO 8601）"
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 0,
+                  "message": "ok",
+                  "data": {
+                    "prefix": "dir/",
+                    "folders": [
+                      {
+                        "name": "my-bucket",
+                        "prefix": "dir/"
+                      }
+                    ],
+                    "objects": [
+                      {
+                        "key": "dir/file.txt",
+                        "name": "my-bucket",
+                        "size": null,
+                        "etag": null,
+                        "content_type": "text/plain",
+                        "last_modified": null
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "参数错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 400,
+                  "message": "参数错误",
+                  "data": null
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "未登录或 session 失效",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 401,
+                  "message": "未登录或 session 失效",
+                  "data": null
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "桶不存在或无权访问（越权与不存在同为 404）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 404,
+                  "message": "桶不存在或无权访问（越权与不存在同为 404）",
+                  "data": null
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "description": "桶名",
+            "schema": {
+              "type": "string",
+              "description": "桶名"
+            }
+          },
+          {
+            "name": "prefix",
+            "in": "query",
+            "required": false,
+            "description": "目录前缀",
+            "schema": {
+              "type": "string",
+              "description": "目录前缀"
+            }
+          },
+          {
+            "name": "search",
+            "in": "query",
+            "required": false,
+            "description": "key 模糊搜索",
+            "schema": {
+              "type": "string",
+              "description": "key 模糊搜索"
+            }
+          }
+        ],
+        "tags": [
+          "对象"
+        ],
+        "description": "search 非空时跨目录模糊匹配"
+      }
+    },
+    "/api/buckets/{name}/folders": {
+      "post": {
+        "summary": "新建文件夹",
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "object",
+                      "description": "空对象（无业务字段）",
+                      "properties": {}
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 0,
+                  "message": "ok",
+                  "data": {}
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "参数错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 400,
+                  "message": "参数错误",
+                  "data": null
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "未登录或 session 失效",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 401,
+                  "message": "未登录或 session 失效",
+                  "data": null
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "桶不存在或无权访问（越权与不存在同为 404）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 404,
+                  "message": "桶不存在或无权访问（越权与不存在同为 404）",
+                  "data": null
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "description": "桶名",
+            "schema": {
+              "type": "string",
+              "description": "桶名"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "prefix": {
+                    "type": "string",
+                    "description": "目录前缀（对象 key 前缀）"
+                  }
+                },
+                "required": [
+                  "prefix"
+                ]
+              },
+              "example": {
+                "prefix": "dir/"
+              }
+            }
+          }
+        },
+        "tags": [
+          "对象"
+        ],
+        "description": "建占位对象"
+      }
+    },
+    "/api/buckets/{name}/object": {
+      "get": {
+        "summary": "对象信息",
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "object",
+                      "description": "对象信息",
+                      "properties": {
+                        "key": {
+                          "type": "string",
+                          "description": "对象 key（完整路径）"
+                        },
+                        "size": {
+                          "type": "integer",
+                          "description": "大小（字节）"
+                        },
+                        "etag": {
+                          "type": "string",
+                          "description": "对象 ETag（内容 MD5）"
+                        },
+                        "content_type": {
+                          "type": "string",
+                          "description": "内容类型（MIME）"
+                        },
+                        "last_modified": {
+                          "type": "string",
+                          "description": "最后修改时间（ISO 8601）"
+                        },
+                        "metadata": {
+                          "type": "object",
+                          "description": "对象自定义元数据（键值对）",
+                          "properties": {}
+                        },
+                        "version_id": {
+                          "type": "string",
+                          "description": "版本 id（null 表示版本控制开启前的版本）"
+                        }
+                      }
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 0,
+                  "message": "ok",
+                  "data": {
+                    "key": "dir/file.txt",
+                    "size": 1,
+                    "etag": "string",
+                    "content_type": "text/plain",
+                    "last_modified": "string",
+                    "metadata": "string",
+                    "version_id": "v-123456"
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "参数错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 400,
+                  "message": "参数错误",
+                  "data": null
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "未登录或 session 失效",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 401,
+                  "message": "未登录或 session 失效",
+                  "data": null
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "桶不存在或无权访问（越权与不存在同为 404）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 404,
+                  "message": "桶不存在或无权访问（越权与不存在同为 404）",
+                  "data": null
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "description": "桶名",
+            "schema": {
+              "type": "string",
+              "description": "桶名"
+            }
+          },
+          {
+            "name": "key",
+            "in": "query",
+            "required": true,
+            "description": "对象 key",
+            "schema": {
+              "type": "string",
+              "description": "对象 key"
+            }
+          }
+        ],
+        "tags": [
+          "对象"
+        ]
+      },
+      "delete": {
+        "summary": "删除对象",
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "object",
+                      "description": "空对象（无业务字段）",
+                      "properties": {}
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 0,
+                  "message": "ok",
+                  "data": {}
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "参数错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 400,
+                  "message": "参数错误",
+                  "data": null
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "未登录或 session 失效",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 401,
+                  "message": "未登录或 session 失效",
+                  "data": null
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "桶不存在或无权访问（越权与不存在同为 404）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 404,
+                  "message": "桶不存在或无权访问（越权与不存在同为 404）",
+                  "data": null
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "description": "桶名",
+            "schema": {
+              "type": "string",
+              "description": "桶名"
+            }
+          },
+          {
+            "name": "key",
+            "in": "query",
+            "required": true,
+            "description": "对象 key",
+            "schema": {
+              "type": "string",
+              "description": "对象 key"
+            }
+          }
+        ],
+        "tags": [
+          "对象"
+        ],
+        "description": "版本桶产生 delete marker"
+      }
+    },
+    "/api/buckets/{name}/download": {
+      "get": {
+        "summary": "下载对象",
+        "responses": {
+          "200": {
+            "description": "文件流（Content-Disposition: attachment，非 JSON）",
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary",
+                  "description": "文件二进制内容"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "参数错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 400,
+                  "message": "参数错误",
+                  "data": null
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "未登录或 session 失效",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 401,
+                  "message": "未登录或 session 失效",
+                  "data": null
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "桶不存在或无权访问（越权与不存在同为 404）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 404,
+                  "message": "桶不存在或无权访问（越权与不存在同为 404）",
+                  "data": null
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "description": "桶名",
+            "schema": {
+              "type": "string",
+              "description": "桶名"
+            }
+          },
+          {
+            "name": "key",
+            "in": "query",
+            "required": true,
+            "description": "对象 key",
+            "schema": {
+              "type": "string",
+              "description": "对象 key"
+            }
+          },
+          {
+            "name": "version_id",
+            "in": "query",
+            "required": false,
+            "description": "版本 id（null 表示版本控制开启前的版本）",
+            "schema": {
+              "type": "string",
+              "description": "版本 id（null 表示版本控制开启前的版本）"
+            }
+          }
+        ],
+        "tags": [
+          "对象"
+        ],
+        "description": "文件流（attachment），可带 version_id 下载指定版本"
+      }
+    },
+    "/api/buckets/{name}/upload": {
+      "post": {
+        "summary": "上传对象",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "description": "桶名",
+            "schema": {
+              "type": "string",
+              "description": "桶名"
+            }
+          },
+          {
+            "name": "key",
+            "in": "query",
+            "required": false,
+            "description": "对象 key（raw 上传必填；multipart 缺省用文件名）",
+            "schema": {
+              "type": "string",
+              "description": "对象 key（raw 上传必填；multipart 缺省用文件名）"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "file": {
+                    "type": "string",
+                    "format": "binary",
+                    "description": "要上传的文件"
+                  }
+                },
+                "required": [
+                  "file"
+                ]
+              }
+            },
+            "application/octet-stream": {
+              "schema": {
+                "type": "string",
+                "format": "binary",
+                "description": "文件二进制内容（raw body）"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "object",
+                      "description": "对象结果",
+                      "properties": {
+                        "key": {
+                          "type": "string",
+                          "description": "对象 key（完整路径）"
+                        },
+                        "size": {
+                          "type": "integer",
+                          "description": "大小（字节）"
+                        },
+                        "etag": {
+                          "type": "string",
+                          "description": "对象 ETag（内容 MD5）"
+                        }
+                      }
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 0,
+                  "message": "ok",
+                  "data": {
+                    "key": "dir/file.txt",
+                    "size": 1,
+                    "etag": "string"
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "参数错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 400,
+                  "message": "参数错误",
+                  "data": null
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "未登录或 session 失效",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 401,
+                  "message": "未登录或 session 失效",
+                  "data": null
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "桶不存在或无权访问（越权与不存在同为 404）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 404,
+                  "message": "桶不存在或无权访问（越权与不存在同为 404）",
+                  "data": null
+                }
+              }
+            }
+          }
+        },
+        "tags": [
+          "对象"
+        ],
+        "description": "multipart/form-data 的 file 字段，或 raw body + ?key="
+      }
+    },
+    "/api/buckets/{name}/move": {
+      "post": {
+        "summary": "移动对象",
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "object",
+                      "description": "空对象（无业务字段）",
+                      "properties": {}
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 0,
+                  "message": "ok",
+                  "data": {}
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "参数错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 400,
+                  "message": "参数错误",
+                  "data": null
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "未登录或 session 失效",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 401,
+                  "message": "未登录或 session 失效",
+                  "data": null
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "桶不存在或无权访问（越权与不存在同为 404）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 404,
+                  "message": "桶不存在或无权访问（越权与不存在同为 404）",
+                  "data": null
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "description": "桶名",
+            "schema": {
+              "type": "string",
+              "description": "桶名"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "from": {
+                    "type": "string",
+                    "description": "源对象 key / 源文件夹前缀"
+                  },
+                  "to": {
+                    "type": "string",
+                    "description": "目标对象 key / 目标文件夹前缀"
+                  }
+                },
+                "required": [
+                  "from",
+                  "to"
+                ]
+              },
+              "example": {
+                "from": "dir/old.txt",
+                "to": "dir/new.txt"
+              }
+            }
+          }
+        },
+        "tags": [
+          "对象"
+        ],
+        "description": "版本行一并迁移；目标已存在则先永久清除目标含其版本"
+      }
+    },
+    "/api/buckets/{name}/copy": {
+      "post": {
+        "summary": "复制对象",
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "object",
+                      "description": "空对象（无业务字段）",
+                      "properties": {}
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 0,
+                  "message": "ok",
+                  "data": {}
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "参数错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 400,
+                  "message": "参数错误",
+                  "data": null
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "未登录或 session 失效",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 401,
+                  "message": "未登录或 session 失效",
+                  "data": null
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "桶不存在或无权访问（越权与不存在同为 404）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 404,
+                  "message": "桶不存在或无权访问（越权与不存在同为 404）",
+                  "data": null
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "description": "桶名",
+            "schema": {
+              "type": "string",
+              "description": "桶名"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "from": {
+                    "type": "string",
+                    "description": "源对象 key / 源文件夹前缀"
+                  },
+                  "to": {
+                    "type": "string",
+                    "description": "目标对象 key / 目标文件夹前缀"
+                  }
+                },
+                "required": [
+                  "from",
+                  "to"
+                ]
+              },
+              "example": {
+                "from": "dir/old.txt",
+                "to": "dir/new.txt"
+              }
+            }
+          }
+        },
+        "tags": [
+          "对象"
+        ],
+        "description": "目标桶内产生新版本，语义同上传"
+      }
+    },
+    "/api/buckets/{name}/folder": {
+      "delete": {
+        "summary": "删除文件夹",
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "object",
+                      "description": "删除结果",
+                      "properties": {
+                        "deleted": {
+                          "type": "integer",
+                          "description": "实际删除的对象数量"
+                        }
+                      }
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 0,
+                  "message": "ok",
+                  "data": {
+                    "deleted": 1
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "参数错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 400,
+                  "message": "参数错误",
+                  "data": null
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "未登录或 session 失效",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 401,
+                  "message": "未登录或 session 失效",
+                  "data": null
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "桶不存在或无权访问（越权与不存在同为 404）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 404,
+                  "message": "桶不存在或无权访问（越权与不存在同为 404）",
+                  "data": null
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "description": "桶名",
+            "schema": {
+              "type": "string",
+              "description": "桶名"
+            }
+          },
+          {
+            "name": "prefix",
+            "in": "query",
+            "required": true,
+            "description": "文件夹前缀（自动补尾 /）",
+            "schema": {
+              "type": "string",
+              "description": "文件夹前缀（自动补尾 /）"
+            }
+          }
+        ],
+        "tags": [
+          "对象"
+        ],
+        "description": "递归删除 prefix 下全部对象；prefix 为空拒绝（防删全桶）"
+      }
+    },
+    "/api/buckets/{name}/folder/rename": {
+      "post": {
+        "summary": "文件夹重命名",
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "object",
+                      "description": "重命名结果",
+                      "properties": {
+                        "moved": {
+                          "type": "integer",
+                          "description": "实际迁移的对象数量"
+                        }
+                      }
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 0,
+                  "message": "ok",
+                  "data": {
+                    "moved": 1
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "参数错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 400,
+                  "message": "参数错误",
+                  "data": null
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "未登录或 session 失效",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 401,
+                  "message": "未登录或 session 失效",
+                  "data": null
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "桶不存在或无权访问（越权与不存在同为 404）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 404,
+                  "message": "桶不存在或无权访问（越权与不存在同为 404）",
+                  "data": null
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "目标文件夹已有对象",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 409,
+                  "message": "目标文件夹已有对象",
+                  "data": null
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "description": "桶名",
+            "schema": {
+              "type": "string",
+              "description": "桶名"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "from": {
+                    "type": "string",
+                    "description": "源对象 key / 源文件夹前缀"
+                  },
+                  "to": {
+                    "type": "string",
+                    "description": "目标对象 key / 目标文件夹前缀"
+                  }
+                },
+                "required": [
+                  "from",
+                  "to"
+                ]
+              },
+              "example": {
+                "from": "dir/old.txt",
+                "to": "dir/new.txt"
+              }
+            }
+          }
+        },
+        "tags": [
+          "对象"
+        ],
+        "description": "prefix 下全部对象（含版本行）迁移；目标已有对象 409"
+      }
+    },
+    "/api/buckets/{name}/multipart/init": {
+      "post": {
+        "summary": "分片上传初始化",
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "object",
+                      "description": "初始化结果",
+                      "properties": {
+                        "upload_id": {
+                          "type": "string",
+                          "description": "分片上传 id（初始化接口返回）"
+                        }
+                      }
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 0,
+                  "message": "ok",
+                  "data": {
+                    "upload_id": "string"
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "参数错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 400,
+                  "message": "参数错误",
+                  "data": null
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "未登录或 session 失效",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 401,
+                  "message": "未登录或 session 失效",
+                  "data": null
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "桶不存在或无权访问（越权与不存在同为 404）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 404,
+                  "message": "桶不存在或无权访问（越权与不存在同为 404）",
+                  "data": null
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "description": "桶名",
+            "schema": {
+              "type": "string",
+              "description": "桶名"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "key": {
+                    "type": "string",
+                    "description": "对象 key（完整路径）"
+                  },
+                  "content_type": {
+                    "type": "string",
+                    "description": "内容类型（MIME）"
+                  }
+                },
+                "required": [
+                  "key"
+                ]
+              },
+              "example": {
+                "key": "dir/file.txt",
+                "content_type": "text/plain"
+              }
+            }
+          }
+        },
+        "tags": [
+          "分片"
+        ]
+      }
+    },
+    "/api/buckets/{name}/multipart/{upload_id}/parts/{n}": {
+      "put": {
+        "summary": "上传分片",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "description": "桶名",
+            "schema": {
+              "type": "string",
+              "description": "桶名"
+            }
+          },
+          {
+            "name": "upload_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "description": "分片上传 id（初始化接口返回）"
+            },
+            "description": "分片上传 id（初始化接口返回）"
+          },
+          {
+            "name": "n",
+            "in": "path",
+            "required": true,
+            "description": "分片号 1-10000",
+            "schema": {
+              "type": "integer",
+              "description": "分片号 1-10000"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/octet-stream": {
+              "schema": {
+                "type": "string",
+                "format": "binary",
+                "description": "文件二进制内容（raw body）"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "object",
+                      "description": "分片结果",
+                      "properties": {
+                        "part_number": {
+                          "type": "integer",
+                          "description": "分片号"
+                        },
+                        "etag": {
+                          "type": "string",
+                          "description": "该分片的 ETag"
+                        },
+                        "size": {
+                          "type": "integer",
+                          "description": "该分片大小（字节）"
+                        }
+                      }
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 0,
+                  "message": "ok",
+                  "data": {
+                    "part_number": 1,
+                    "etag": "string",
+                    "size": 1
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "参数错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 400,
+                  "message": "参数错误",
+                  "data": null
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "未登录或 session 失效",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 401,
+                  "message": "未登录或 session 失效",
+                  "data": null
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "桶不存在或无权访问（越权与不存在同为 404）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 404,
+                  "message": "桶不存在或无权访问（越权与不存在同为 404）",
+                  "data": null
+                }
+              }
+            }
+          }
+        },
+        "tags": [
+          "分片"
+        ],
+        "description": "raw body"
+      }
+    },
+    "/api/buckets/{name}/multipart/{upload_id}/parts": {
+      "get": {
+        "summary": "已传分片列表",
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "array",
+                      "description": "已上传分片列表",
+                      "items": {
+                        "type": "object",
+                        "description": "分片条目",
+                        "properties": {
+                          "part_number": {
+                            "type": "integer",
+                            "description": "分片号"
+                          },
+                          "etag": {
+                            "type": "string",
+                            "description": "该分片的 ETag"
+                          },
+                          "size": {
+                            "type": "integer",
+                            "description": "该分片大小（字节）"
+                          }
+                        }
+                      }
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 0,
+                  "message": "ok",
+                  "data": [
+                    {
+                      "part_number": null,
+                      "etag": null,
+                      "size": null
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "参数错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 400,
+                  "message": "参数错误",
+                  "data": null
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "未登录或 session 失效",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 401,
+                  "message": "未登录或 session 失效",
+                  "data": null
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "桶不存在或无权访问（越权与不存在同为 404）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 404,
+                  "message": "桶不存在或无权访问（越权与不存在同为 404）",
+                  "data": null
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "description": "桶名",
+            "schema": {
+              "type": "string",
+              "description": "桶名"
+            }
+          },
+          {
+            "name": "upload_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "description": "分片上传 id（初始化接口返回）"
+            },
+            "description": "分片上传 id（初始化接口返回）"
+          }
+        ],
+        "tags": [
+          "分片"
+        ]
+      }
+    },
+    "/api/buckets/{name}/multipart/{upload_id}/complete": {
+      "post": {
+        "summary": "完成分片上传",
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "object",
+                      "description": "对象结果",
+                      "properties": {
+                        "key": {
+                          "type": "string",
+                          "description": "对象 key（完整路径）"
+                        },
+                        "size": {
+                          "type": "integer",
+                          "description": "大小（字节）"
+                        },
+                        "etag": {
+                          "type": "string",
+                          "description": "对象 ETag（内容 MD5）"
+                        }
+                      }
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 0,
+                  "message": "ok",
+                  "data": {
+                    "key": "dir/file.txt",
+                    "size": 1,
+                    "etag": "string"
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "参数错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 400,
+                  "message": "参数错误",
+                  "data": null
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "未登录或 session 失效",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 401,
+                  "message": "未登录或 session 失效",
+                  "data": null
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "桶不存在或无权访问（越权与不存在同为 404）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 404,
+                  "message": "桶不存在或无权访问（越权与不存在同为 404）",
+                  "data": null
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "description": "桶名",
+            "schema": {
+              "type": "string",
+              "description": "桶名"
+            }
+          },
+          {
+            "name": "upload_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "description": "分片上传 id（初始化接口返回）"
+            },
+            "description": "分片上传 id（初始化接口返回）"
+          }
+        ],
+        "tags": [
+          "分片"
+        ]
+      }
+    },
+    "/api/buckets/{name}/multipart/{upload_id}": {
+      "delete": {
+        "summary": "中止分片上传",
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "object",
+                      "description": "空对象（无业务字段）",
+                      "properties": {}
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 0,
+                  "message": "ok",
+                  "data": {}
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "参数错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 400,
+                  "message": "参数错误",
+                  "data": null
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "未登录或 session 失效",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 401,
+                  "message": "未登录或 session 失效",
+                  "data": null
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "桶不存在或无权访问（越权与不存在同为 404）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 404,
+                  "message": "桶不存在或无权访问（越权与不存在同为 404）",
+                  "data": null
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "description": "桶名",
+            "schema": {
+              "type": "string",
+              "description": "桶名"
+            }
+          },
+          {
+            "name": "upload_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "description": "分片上传 id（初始化接口返回）"
+            },
+            "description": "分片上传 id（初始化接口返回）"
+          }
+        ],
+        "tags": [
+          "分片"
+        ]
+      }
+    },
+    "/api/buckets/{name}/versioning": {
+      "get": {
+        "summary": "版本控制状态",
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "object",
+                      "description": "版本控制状态",
+                      "properties": {
+                        "status": {
+                          "type": "string",
+                          "description": "版本控制状态：disabled / enabled / suspended"
+                        }
+                      }
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 0,
+                  "message": "ok",
+                  "data": {
+                    "status": "enabled"
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "参数错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 400,
+                  "message": "参数错误",
+                  "data": null
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "未登录或 session 失效",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 401,
+                  "message": "未登录或 session 失效",
+                  "data": null
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "桶不存在或无权访问（越权与不存在同为 404）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 404,
+                  "message": "桶不存在或无权访问（越权与不存在同为 404）",
+                  "data": null
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "description": "桶名",
+            "schema": {
+              "type": "string",
+              "description": "桶名"
+            }
+          }
+        ],
+        "tags": [
+          "版本"
+        ]
+      },
+      "put": {
+        "summary": "设置版本控制",
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "object",
+                      "description": "空对象（无业务字段）",
+                      "properties": {}
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 0,
+                  "message": "ok",
+                  "data": {}
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "参数错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 400,
+                  "message": "参数错误",
+                  "data": null
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "未登录或 session 失效",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 401,
+                  "message": "未登录或 session 失效",
+                  "data": null
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "桶不存在或无权访问（越权与不存在同为 404）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 404,
+                  "message": "桶不存在或无权访问（越权与不存在同为 404）",
+                  "data": null
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "description": "桶名",
+            "schema": {
+              "type": "string",
+              "description": "桶名"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "status": {
+                    "type": "string",
+                    "enum": [
+                      "enabled",
+                      "suspended"
+                    ],
+                    "description": "状态值"
+                  }
+                },
+                "required": [
+                  "status"
+                ]
+              },
+              "example": {
+                "status": "enabled"
+              }
+            }
+          }
+        },
+        "tags": [
+          "版本"
+        ],
+        "description": "开启后不可关闭；disabled 仅在未开启时为 no-op"
+      }
+    },
+    "/api/buckets/{name}/versions": {
+      "get": {
+        "summary": "版本列表",
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "array",
+                      "description": "版本列表",
+                      "items": {
+                        "type": "object",
+                        "description": "版本条目",
+                        "properties": {
+                          "key": {
+                            "type": "string",
+                            "description": "对象 key（完整路径）"
+                          },
+                          "version_id": {
+                            "type": "string",
+                            "description": "版本 id（null 表示版本控制开启前的版本）"
+                          },
+                          "size": {
+                            "type": "integer",
+                            "description": "大小（字节）"
+                          },
+                          "etag": {
+                            "type": "string",
+                            "description": "对象 ETag（内容 MD5）"
+                          },
+                          "last_modified": {
+                            "type": "string",
+                            "description": "最后修改时间（ISO 8601）"
+                          },
+                          "is_latest": {
+                            "type": "boolean",
+                            "description": "是否为当前最新版本"
+                          },
+                          "is_delete_marker": {
+                            "type": "boolean",
+                            "description": "是否为删除标记"
+                          }
+                        }
+                      }
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 0,
+                  "message": "ok",
+                  "data": [
+                    {
+                      "key": "dir/file.txt",
+                      "version_id": "v-123456",
+                      "size": null,
+                      "etag": null,
+                      "last_modified": null,
+                      "is_latest": null,
+                      "is_delete_marker": null
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "参数错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 400,
+                  "message": "参数错误",
+                  "data": null
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "未登录或 session 失效",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 401,
+                  "message": "未登录或 session 失效",
+                  "data": null
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "桶不存在或无权访问（越权与不存在同为 404）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 404,
+                  "message": "桶不存在或无权访问（越权与不存在同为 404）",
+                  "data": null
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "description": "桶名",
+            "schema": {
+              "type": "string",
+              "description": "桶名"
+            }
+          },
+          {
+            "name": "key",
+            "in": "query",
+            "required": false,
+            "description": "只看该 key 的版本",
+            "schema": {
+              "type": "string",
+              "description": "只看该 key 的版本"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 200
+            },
+            "description": "分页大小；传了 limit 时返回 {items,total,limit,offset}，不传返回全部数组"
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "description": "分页偏移，默认 0"
+          }
+        ],
+        "tags": [
+          "版本"
+        ],
+        "description": "可按 key 过滤"
+      },
+      "delete": {
+        "summary": "删除单个版本",
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "object",
+                      "description": "空对象（无业务字段）",
+                      "properties": {}
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 0,
+                  "message": "ok",
+                  "data": {}
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "参数错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 400,
+                  "message": "参数错误",
+                  "data": null
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "未登录或 session 失效",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 401,
+                  "message": "未登录或 session 失效",
+                  "data": null
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "桶不存在或无权访问（越权与不存在同为 404）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 404,
+                  "message": "桶不存在或无权访问（越权与不存在同为 404）",
+                  "data": null
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "description": "桶名",
+            "schema": {
+              "type": "string",
+              "description": "桶名"
+            }
+          },
+          {
+            "name": "key",
+            "in": "query",
+            "required": true,
+            "description": "对象 key",
+            "schema": {
+              "type": "string",
+              "description": "对象 key"
+            }
+          },
+          {
+            "name": "version_id",
+            "in": "query",
+            "required": true,
+            "description": "版本 id",
+            "schema": {
+              "type": "string",
+              "description": "版本 id"
+            }
+          }
+        ],
+        "tags": [
+          "版本"
+        ],
+        "description": "删 latest 时指针回退到次新版本"
+      }
+    },
+    "/api/buckets/{name}/versions/restore": {
+      "post": {
+        "summary": "恢复版本",
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "object",
+                      "description": "对象结果",
+                      "properties": {
+                        "key": {
+                          "type": "string",
+                          "description": "对象 key（完整路径）"
+                        },
+                        "size": {
+                          "type": "integer",
+                          "description": "大小（字节）"
+                        },
+                        "etag": {
+                          "type": "string",
+                          "description": "对象 ETag（内容 MD5）"
+                        }
+                      }
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 0,
+                  "message": "ok",
+                  "data": {
+                    "key": "dir/file.txt",
+                    "size": 1,
+                    "etag": "string"
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "参数错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 400,
+                  "message": "参数错误",
+                  "data": null
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "未登录或 session 失效",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 401,
+                  "message": "未登录或 session 失效",
+                  "data": null
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "桶不存在或无权访问（越权与不存在同为 404）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 404,
+                  "message": "桶不存在或无权访问（越权与不存在同为 404）",
+                  "data": null
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "description": "桶名",
+            "schema": {
+              "type": "string",
+              "description": "桶名"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "key": {
+                    "type": "string",
+                    "description": "对象 key（完整路径）"
+                  },
+                  "version_id": {
+                    "type": "string",
+                    "description": "版本 id（null 表示版本控制开启前的版本）"
+                  }
+                },
+                "required": [
+                  "key",
+                  "version_id"
+                ]
+              },
+              "example": {
+                "key": "dir/file.txt",
+                "version_id": "v-123456"
+              }
+            }
+          }
+        },
+        "tags": [
+          "版本"
+        ]
+      }
+    },
+    "/api/buckets/{name}/policy": {
+      "get": {
+        "summary": "桶策略",
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "object",
+                      "description": "桶策略结果",
+                      "properties": {
+                        "policy": {
+                          "type": "object",
+                          "description": "桶策略",
+                          "properties": {
+                            "Version": {
+                              "type": "string",
+                              "description": "策略版本，固定 \"2012-10-17\""
+                            },
+                            "Statement": {
+                              "type": "array",
+                              "description": "策略语句数组",
+                              "items": {
+                                "type": "object",
+                                "description": "策略语句",
+                                "properties": {
+                                  "Effect": {
+                                    "type": "string",
+                                    "description": "效果：Allow 允许 / Deny 拒绝（Deny 优先）"
+                                  },
+                                  "Principal": {
+                                    "type": "string",
+                                    "description": "主体：\"*\" 任何人，或用户名，或 {\"AWS\":\"*\"}"
+                                  },
+                                  "Action": {
+                                    "type": "string",
+                                    "description": "动作，如 s3:GetObject、s3:*（也可为字符串数组）"
+                                  },
+                                  "Resource": {
+                                    "type": "string",
+                                    "description": "资源，如 arn:aws:s3:::桶名/*（也可为字符串数组）"
+                                  },
+                                  "Condition": {
+                                    "type": "object",
+                                    "description": "条件（可选）：{运算符:{键:值或数组}}，支持 StringEquals/StringLike(aws:username)、IpAddress/NotIpAddress(aws:SourceIp，CIDR 或单 IP，v4/v6)、Bool(aws:SecureTransport，\"true\"/\"false\")；多运算符/多键 AND、同键多值 OR；不支持的运算符/键/值保存时 400。SourceIp 默认取连接 IP（忽略 X-Forwarded-For），SecureTransport 默认只认 https scheme，仅当服务端设 TRUST_PROXY_HEADERS=1 时才信任转发头"
+                                  }
+                                }
+                              }
+                            }
+                          },
+                          "nullable": true
+                        }
+                      }
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 0,
+                  "message": "ok",
+                  "data": {
+                    "policy": {
+                      "Version": null,
+                      "Statement": []
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "参数错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 400,
+                  "message": "参数错误",
+                  "data": null
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "未登录或 session 失效",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 401,
+                  "message": "未登录或 session 失效",
+                  "data": null
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "桶不存在或无权访问（越权与不存在同为 404）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 404,
+                  "message": "桶不存在或无权访问（越权与不存在同为 404）",
+                  "data": null
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "description": "桶名",
+            "schema": {
+              "type": "string",
+              "description": "桶名"
+            }
+          }
+        ],
+        "tags": [
+          "策略"
+        ],
+        "description": "Statement 可带 Condition（StringEquals/StringLike aws:username、IpAddress/NotIpAddress aws:SourceIp、Bool aws:SecureTransport）"
+      },
+      "put": {
+        "summary": "设置桶策略",
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "object",
+                      "description": "空对象（无业务字段）",
+                      "properties": {}
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 0,
+                  "message": "ok",
+                  "data": {}
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "参数错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 400,
+                  "message": "参数错误",
+                  "data": null
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "未登录或 session 失效",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 401,
+                  "message": "未登录或 session 失效",
+                  "data": null
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "桶不存在或无权访问（越权与不存在同为 404）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 404,
+                  "message": "桶不存在或无权访问（越权与不存在同为 404）",
+                  "data": null
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "description": "桶名",
+            "schema": {
+              "type": "string",
+              "description": "桶名"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "policy": {
+                    "type": "object",
+                    "description": "桶策略",
+                    "properties": {
+                      "Version": {
+                        "type": "string",
+                        "description": "策略版本，固定 \"2012-10-17\""
+                      },
+                      "Statement": {
+                        "type": "array",
+                        "description": "策略语句数组",
+                        "items": {
+                          "type": "object",
+                          "description": "策略语句",
+                          "properties": {
+                            "Effect": {
+                              "type": "string",
+                              "description": "效果：Allow 允许 / Deny 拒绝（Deny 优先）"
+                            },
+                            "Principal": {
+                              "type": "string",
+                              "description": "主体：\"*\" 任何人，或用户名，或 {\"AWS\":\"*\"}"
+                            },
+                            "Action": {
+                              "type": "string",
+                              "description": "动作，如 s3:GetObject、s3:*（也可为字符串数组）"
+                            },
+                            "Resource": {
+                              "type": "string",
+                              "description": "资源，如 arn:aws:s3:::桶名/*（也可为字符串数组）"
+                            },
+                            "Condition": {
+                              "type": "object",
+                              "description": "条件（可选）：{运算符:{键:值或数组}}，支持 StringEquals/StringLike(aws:username)、IpAddress/NotIpAddress(aws:SourceIp，CIDR 或单 IP，v4/v6)、Bool(aws:SecureTransport，\"true\"/\"false\")；多运算符/多键 AND、同键多值 OR；不支持的运算符/键/值保存时 400。SourceIp 默认取连接 IP（忽略 X-Forwarded-For），SecureTransport 默认只认 https scheme，仅当服务端设 TRUST_PROXY_HEADERS=1 时才信任转发头"
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                },
+                "required": [
+                  "policy"
+                ]
+              },
+              "example": {
+                "policy": {
+                  "Version": "2012-10-17",
+                  "Statement": [
+                    {
+                      "Effect": "Allow",
+                      "Principal": "*",
+                      "Action": "s3:GetObject",
+                      "Resource": "arn:aws:s3:::my-bucket/*",
+                      "Condition": {
+                        "IpAddress": {
+                          "aws:SourceIp": [
+                            "203.0.113.0/24"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        },
+        "tags": [
+          "策略"
+        ],
+        "description": "设置桶策略（JSON 结构非法或 Condition 不支持的运算符/键/值 400，错误信息写明不支持什么）。Statement: Effect Allow/Deny（Deny 优先）、Principal * 或用户名或 {AWS:...}、Action 如 s3:GetObject/s3:*/ *、Resource arn:aws:s3:::bucket[/prefix*]、Condition 可选 {运算符:{键:值或数组}}：StringEquals/StringLike(aws:username，匿名无用户名故不匹配)、IpAddress/NotIpAddress(aws:SourceIp，CIDR v4/v6 或单 IP)、Bool(aws:SecureTransport，\"true\"/\"false\")；多运算符/多键 AND、同键多值 OR（NotIpAddress 为不在任一网段）。SourceIp 默认取 TCP 连接 IP、忽略 X-Forwarded-For，SecureTransport 默认只认 https scheme；仅服务端环境变量 TRUST_PROXY_HEADERS=1（且只能经可信反代访问）时才信任 X-Forwarded-For/X-Forwarded-Proto"
+      },
+      "delete": {
+        "summary": "删除桶策略",
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "object",
+                      "description": "空对象（无业务字段）",
+                      "properties": {}
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 0,
+                  "message": "ok",
+                  "data": {}
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "参数错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 400,
+                  "message": "参数错误",
+                  "data": null
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "未登录或 session 失效",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 401,
+                  "message": "未登录或 session 失效",
+                  "data": null
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "桶不存在或无权访问（越权与不存在同为 404）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 404,
+                  "message": "桶不存在或无权访问（越权与不存在同为 404）",
+                  "data": null
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "description": "桶名",
+            "schema": {
+              "type": "string",
+              "description": "桶名"
+            }
+          }
+        ],
+        "tags": [
+          "策略"
+        ],
+        "description": "恢复私有"
+      }
+    },
+    "/api/buckets/{name}/lifecycle": {
+      "get": {
+        "summary": "生命周期规则",
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "object",
+                      "description": "生命周期结果",
+                      "properties": {
+                        "rules": {
+                          "type": "array",
+                          "description": "生命周期规则数组",
+                          "items": {
+                            "type": "object",
+                            "description": "生命周期规则",
+                            "properties": {
+                              "id": {
+                                "type": "string",
+                                "description": "规则 id（可空，服务端补齐）"
+                              },
+                              "prefix": {
+                                "type": "string",
+                                "description": "适用前缀（空=全桶）"
+                              },
+                              "expire_days": {
+                                "type": "integer",
+                                "description": "对象过期天数（0 或缺省=不启用）"
+                              },
+                              "expire_date": {
+                                "type": "string",
+                                "nullable": true,
+                                "description": "对象过期日期 YYYY-MM-DD（也可传 ISO8601 日期时间，须为 UTC 午夜，服务端归一为日期）；到达该日期 00:00 UTC 后匹配对象过期删除（与对象年龄无关，此后新上传的匹配对象也会在下一轮被删）；与 expire_days 可并存、任一触发；null/缺省/空=不启用。S3 侧对应 Expiration/Date"
+                              },
+                              "abort_multipart_days": {
+                                "type": "integer",
+                                "description": "未完成分片中止天数（0 或缺省=不启用）"
+                              },
+                              "noncurrent_expire_days": {
+                                "type": "integer",
+                                "description": "旧版本过期天数（0 或缺省=不启用）"
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 0,
+                  "message": "ok",
+                  "data": {
+                    "rules": [
+                      {
+                        "id": null,
+                        "prefix": "dir/",
+                        "expire_days": null,
+                        "expire_date": "2027-01-01",
+                        "abort_multipart_days": null,
+                        "noncurrent_expire_days": null
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "参数错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 400,
+                  "message": "参数错误",
+                  "data": null
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "未登录或 session 失效",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 401,
+                  "message": "未登录或 session 失效",
+                  "data": null
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "桶不存在或无权访问（越权与不存在同为 404）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 404,
+                  "message": "桶不存在或无权访问（越权与不存在同为 404）",
+                  "data": null
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "description": "桶名",
+            "schema": {
+              "type": "string",
+              "description": "桶名"
+            }
+          }
+        ],
+        "tags": [
+          "生命周期"
+        ]
+      },
+      "put": {
+        "summary": "设置生命周期",
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "object",
+                      "description": "空对象（无业务字段）",
+                      "properties": {}
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 0,
+                  "message": "ok",
+                  "data": {}
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "参数错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 400,
+                  "message": "参数错误",
+                  "data": null
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "未登录或 session 失效",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 401,
+                  "message": "未登录或 session 失效",
+                  "data": null
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "桶不存在或无权访问（越权与不存在同为 404）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 404,
+                  "message": "桶不存在或无权访问（越权与不存在同为 404）",
+                  "data": null
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "description": "桶名",
+            "schema": {
+              "type": "string",
+              "description": "桶名"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "rules": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "description": "生命周期规则",
+                      "properties": {
+                        "id": {
+                          "type": "string",
+                          "description": "规则 id（可空，服务端补齐）"
+                        },
+                        "prefix": {
+                          "type": "string",
+                          "description": "适用前缀（空=全桶）"
+                        },
+                        "expire_days": {
+                          "type": "integer",
+                          "description": "对象过期天数（0 或缺省=不启用）"
+                        },
+                        "expire_date": {
+                          "type": "string",
+                          "nullable": true,
+                          "description": "对象过期日期 YYYY-MM-DD（也可传 ISO8601 日期时间，须为 UTC 午夜，服务端归一为日期）；到达该日期 00:00 UTC 后匹配对象过期删除（与对象年龄无关，此后新上传的匹配对象也会在下一轮被删）；与 expire_days 可并存、任一触发；null/缺省/空=不启用。S3 侧对应 Expiration/Date"
+                        },
+                        "abort_multipart_days": {
+                          "type": "integer",
+                          "description": "未完成分片中止天数（0 或缺省=不启用）"
+                        },
+                        "noncurrent_expire_days": {
+                          "type": "integer",
+                          "description": "旧版本过期天数（0 或缺省=不启用）"
+                        },
+                        "tag_key": {
+                          "type": "string",
+                          "description": "标签过滤键（可选，与前缀同时匹配才过期）"
+                        },
+                        "tag_value": {
+                          "type": "string",
+                          "description": "标签过滤值"
+                        }
+                      }
+                    },
+                    "description": "生命周期规则数组"
+                  }
+                },
+                "required": [
+                  "rules"
+                ]
+              },
+              "example": {
+                "rules": [
+                  {
+                    "id": "expire-30d",
+                    "prefix": "tmp/",
+                    "expire_days": 30,
+                    "expire_date": "2027-01-01",
+                    "abort_multipart_days": 7,
+                    "noncurrent_expire_days": 90
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "tags": [
+          "生命周期"
+        ],
+        "description": "设置生命周期规则（天数字段 0/缺省=不启用该项，prefix 空=全桶；空数组=清除）。expire_date：YYYY-MM-DD 或 ISO8601 日期时间（须 UTC 午夜），到达该日期 00:00 UTC 后匹配对象过期删除，与 expire_days 可并存任一触发；格式非法 400。旧规则无 expire_date 兼容（视为不启用）"
+      },
+      "delete": {
+        "summary": "删除生命周期",
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "object",
+                      "description": "空对象（无业务字段）",
+                      "properties": {}
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 0,
+                  "message": "ok",
+                  "data": {}
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "参数错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 400,
+                  "message": "参数错误",
+                  "data": null
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "未登录或 session 失效",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 401,
+                  "message": "未登录或 session 失效",
+                  "data": null
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "桶不存在或无权访问（越权与不存在同为 404）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 404,
+                  "message": "桶不存在或无权访问（越权与不存在同为 404）",
+                  "data": null
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "description": "桶名",
+            "schema": {
+              "type": "string",
+              "description": "桶名"
+            }
+          }
+        ],
+        "tags": [
+          "生命周期"
+        ]
+      }
+    },
+    "/api/admin/lifecycle/run": {
+      "post": {
+        "summary": "手动运行生命周期",
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "object",
+                      "description": "本轮清理计数",
+                      "properties": {
+                        "expired_objects": {
+                          "type": "integer",
+                          "description": "本轮过期删除的对象数"
+                        },
+                        "aborted_multipart": {
+                          "type": "integer",
+                          "description": "本轮中止的未完成分片上传数"
+                        },
+                        "expired_versions": {
+                          "type": "integer",
+                          "description": "本轮过期删除的旧版本数"
+                        }
+                      }
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 0,
+                  "message": "ok",
+                  "data": {
+                    "expired_objects": 1,
+                    "aborted_multipart": 1,
+                    "expired_versions": 1
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "参数错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 400,
+                  "message": "参数错误",
+                  "data": null
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "未登录或 session 失效",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 401,
+                  "message": "未登录或 session 失效",
+                  "data": null
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "需要 admin",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 403,
+                  "message": "需要 admin",
+                  "data": null
+                }
+              }
+            }
+          }
+        },
+        "tags": [
+          "生命周期"
+        ],
+        "description": "仅 admin；含 expire_days 与 expire_date 两种对象过期"
+      }
+    },
+    "/api/access-keys": {
+      "get": {
+        "summary": "Access Key 列表",
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "array",
+                      "description": "Access Key 列表",
+                      "items": {
+                        "type": "object",
+                        "description": "Access Key 条目",
+                        "properties": {
+                          "id": {
+                            "type": "integer",
+                            "description": "唯一编号"
+                          },
+                          "access_key": {
+                            "type": "string",
+                            "description": "Access Key（公开标识）"
+                          },
+                          "description": {
+                            "type": "string",
+                            "description": "备注说明"
+                          },
+                          "created_at": {
+                            "type": "string",
+                            "description": "创建时间（ISO 8601）"
+                          },
+                          "last_used_at": {
+                            "type": "string",
+                            "description": "最后使用时间（ISO 8601，未使用为 null）"
+                          },
+                          "permission": {
+                            "type": "string",
+                            "description": "权限：full 全权限 / readonly 只读 / readwrite 读写"
+                          },
+                          "buckets": {
+                            "type": "array",
+                            "description": "可访问桶名数组（null=全部）",
+                            "items": {
+                              "type": "string"
+                            },
+                            "nullable": true
+                          },
+                          "owner": {
+                            "type": "string",
+                            "description": "所属用户名"
+                          }
+                        }
+                      }
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 0,
+                  "message": "ok",
+                  "data": [
+                    {
+                      "id": null,
+                      "access_key": null,
+                      "description": "给备份程序用",
+                      "created_at": null,
+                      "last_used_at": null,
+                      "permission": "readonly",
+                      "buckets": [
+                        "my-bucket"
+                      ],
+                      "owner": null
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "参数错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 400,
+                  "message": "参数错误",
+                  "data": null
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "未登录或 session 失效",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 401,
+                  "message": "未登录或 session 失效",
+                  "data": null
+                }
+              }
+            }
+          }
+        },
+        "tags": [
+          "Access Key"
+        ],
+        "description": "user 只看自己的，admin 全部"
+      },
+      "post": {
+        "summary": "创建 Access Key",
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "object",
+                      "description": "创建结果",
+                      "properties": {
+                        "id": {
+                          "type": "integer",
+                          "description": "唯一编号"
+                        },
+                        "access_key": {
+                          "type": "string",
+                          "description": "Access Key（公开标识）"
+                        },
+                        "secret_key": {
+                          "type": "string",
+                          "description": "Secret Key（只显示一次，请妥善保存）"
+                        }
+                      }
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 0,
+                  "message": "ok",
+                  "data": {
+                    "id": 1,
+                    "access_key": "string",
+                    "secret_key": "string"
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "参数错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 400,
+                  "message": "参数错误",
+                  "data": null
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "未登录或 session 失效",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 401,
+                  "message": "未登录或 session 失效",
+                  "data": null
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "description": {
+                    "type": "string",
+                    "description": "备注说明"
+                  },
+                  "permission": {
+                    "type": "string",
+                    "enum": [
+                      "full",
+                      "readonly",
+                      "readwrite"
+                    ],
+                    "description": "权限：full 全权限 / readonly 只读 / readwrite 读写"
+                  },
+                  "buckets": {
+                    "type": [
+                      "array",
+                      "null"
+                    ],
+                    "items": {
+                      "type": "string"
+                    },
+                    "description": "可访问桶名数组（null=全部；仅 readonly/readwrite 有意义）"
+                  }
+                }
+              },
+              "example": {
+                "description": "给备份程序用",
+                "permission": "readonly",
+                "buckets": [
+                  "my-bucket"
+                ]
+              }
+            }
+          }
+        },
+        "tags": [
+          "Access Key"
+        ],
+        "description": "secret 只显示一次。permission: full|readonly|readwrite；buckets 为 null=全部（仅 readonly/readwrite 有意义，full 忽略；桶须存在且归属创建者，admin 可指定任意桶）"
+      }
+    },
+    "/api/access-keys/{id}": {
+      "delete": {
+        "summary": "删除 Access Key",
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "object",
+                      "description": "空对象（无业务字段）",
+                      "properties": {}
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 0,
+                  "message": "ok",
+                  "data": {}
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "参数错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 400,
+                  "message": "参数错误",
+                  "data": null
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "未登录或 session 失效",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 401,
+                  "message": "未登录或 session 失效",
+                  "data": null
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "key 不存在或不属于你",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 404,
+                  "message": "key 不存在或不属于你",
+                  "data": null
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "description": "唯一编号"
+            },
+            "description": "唯一编号"
+          }
+        ],
+        "tags": [
+          "Access Key"
+        ],
+        "description": "自己的或 admin"
+      }
+    },
+    "/api/users": {
+      "get": {
+        "summary": "用户列表",
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "array",
+                      "description": "用户列表",
+                      "items": {
+                        "type": "object",
+                        "description": "用户条目",
+                        "properties": {
+                          "id": {
+                            "type": "integer",
+                            "description": "唯一编号"
+                          },
+                          "username": {
+                            "type": "string",
+                            "description": "用户名"
+                          },
+                          "role": {
+                            "type": "string",
+                            "description": "角色：admin 管理员 / user 普通用户"
+                          },
+                          "disabled": {
+                            "type": "boolean",
+                            "description": "是否停用（true 停用，停用后不能登录且现有 session 失效）"
+                          },
+                          "bucket_count": {
+                            "type": "integer",
+                            "description": "拥有的桶数量"
+                          },
+                          "created_at": {
+                            "type": "string",
+                            "description": "创建时间（ISO 8601）"
+                          }
+                        }
+                      }
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 0,
+                  "message": "ok",
+                  "data": [
+                    {
+                      "id": null,
+                      "username": "admin",
+                      "role": "user",
+                      "disabled": false,
+                      "bucket_count": null,
+                      "created_at": null
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "参数错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 400,
+                  "message": "参数错误",
+                  "data": null
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "未登录或 session 失效",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 401,
+                  "message": "未登录或 session 失效",
+                  "data": null
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "需要 admin",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 403,
+                  "message": "需要 admin",
+                  "data": null
+                }
+              }
+            }
+          }
+        },
+        "tags": [
+          "用户"
+        ],
+        "description": "仅 admin"
+      },
+      "post": {
+        "summary": "创建用户",
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "object",
+                      "description": "创建结果",
+                      "properties": {
+                        "id": {
+                          "type": "integer",
+                          "description": "唯一编号"
+                        },
+                        "username": {
+                          "type": "string",
+                          "description": "用户名"
+                        },
+                        "role": {
+                          "type": "string",
+                          "description": "角色：admin 管理员 / user 普通用户"
+                        }
+                      }
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 0,
+                  "message": "ok",
+                  "data": {
+                    "id": 1,
+                    "username": "admin",
+                    "role": "user"
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "参数错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 400,
+                  "message": "参数错误",
+                  "data": null
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "未登录或 session 失效",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 401,
+                  "message": "未登录或 session 失效",
+                  "data": null
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "需要 admin",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 403,
+                  "message": "需要 admin",
+                  "data": null
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "用户名已存在",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 409,
+                  "message": "用户名已存在",
+                  "data": null
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "username": {
+                    "type": "string",
+                    "description": "用户名"
+                  },
+                  "password": {
+                    "type": "string",
+                    "description": "密码"
+                  },
+                  "role": {
+                    "type": "string",
+                    "enum": [
+                      "admin",
+                      "user"
+                    ],
+                    "description": "角色：admin 管理员 / user 普通用户"
+                  }
+                },
+                "required": [
+                  "username",
+                  "password"
+                ]
+              },
+              "example": {
+                "username": "admin",
+                "password": "your-password",
+                "role": "user"
+              }
+            }
+          }
+        },
+        "tags": [
+          "用户"
+        ],
+        "description": "仅 admin"
+      }
+    },
+    "/api/users/{id}": {
+      "patch": {
+        "summary": "修改用户",
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "object",
+                      "description": "空对象（无业务字段）",
+                      "properties": {}
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 0,
+                  "message": "ok",
+                  "data": {}
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "参数错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 400,
+                  "message": "参数错误",
+                  "data": null
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "未登录或 session 失效",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 401,
+                  "message": "未登录或 session 失效",
+                  "data": null
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "需要 admin",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 403,
+                  "message": "需要 admin",
+                  "data": null
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "用户不存在",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 404,
+                  "message": "用户不存在",
+                  "data": null
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "最后一个 admin",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 409,
+                  "message": "最后一个 admin",
+                  "data": null
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "description": "唯一编号"
+            },
+            "description": "唯一编号"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "role": {
+                    "type": "string",
+                    "enum": [
+                      "admin",
+                      "user"
+                    ],
+                    "description": "角色：admin 管理员 / user 普通用户"
+                  },
+                  "disabled": {
+                    "type": "boolean",
+                    "description": "是否停用（true 停用，停用后不能登录且现有 session 失效）"
+                  }
+                }
+              },
+              "example": {
+                "role": "user",
+                "disabled": false
+              }
+            }
+          }
+        },
+        "tags": [
+          "用户"
+        ],
+        "description": "仅 admin；不能停用自己、不能降级/停用最后一个 admin；停用后 session 立即失效"
+      },
+      "delete": {
+        "summary": "删除用户",
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "object",
+                      "description": "空对象（无业务字段）",
+                      "properties": {}
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 0,
+                  "message": "ok",
+                  "data": {}
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "参数错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 400,
+                  "message": "参数错误",
+                  "data": null
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "未登录或 session 失效",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 401,
+                  "message": "未登录或 session 失效",
+                  "data": null
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "需要 admin",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 403,
+                  "message": "需要 admin",
+                  "data": null
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "用户不存在",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 404,
+                  "message": "用户不存在",
+                  "data": null
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "拥有桶或最后一个 admin",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 409,
+                  "message": "拥有桶或最后一个 admin",
+                  "data": null
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "description": "唯一编号"
+            },
+            "description": "唯一编号"
+          }
+        ],
+        "tags": [
+          "用户"
+        ],
+        "description": "仅 admin；不能删自己/最后一个 admin；拥有桶时 409"
+      }
+    },
+    "/api/users/{id}/reset-password": {
+      "post": {
+        "summary": "重置用户密码",
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "object",
+                      "description": "重置结果",
+                      "properties": {
+                        "password": {
+                          "type": "string",
+                          "description": "新密码（只返回一次）"
+                        }
+                      }
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 0,
+                  "message": "ok",
+                  "data": {
+                    "password": "your-password"
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "参数错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 400,
+                  "message": "参数错误",
+                  "data": null
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "未登录或 session 失效",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 401,
+                  "message": "未登录或 session 失效",
+                  "data": null
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "需要 admin",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 403,
+                  "message": "需要 admin",
+                  "data": null
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "用户不存在",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 404,
+                  "message": "用户不存在",
+                  "data": null
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "description": "唯一编号"
+            },
+            "description": "唯一编号"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "new_password": {
+                    "type": "string",
+                    "description": "新密码（至少 6 位；重置时不传则自动生成）"
+                  }
+                }
+              },
+              "example": {
+                "new_password": "new-password-123"
+              }
+            }
+          }
+        },
+        "tags": [
+          "用户"
+        ],
+        "description": "仅 admin；不传 new_password 则生成，password 只返回一次"
+      }
+    },
+    "/api/admin/settings": {
+      "get": {
+        "summary": "系统设置",
+        "tags": [
+          "系统"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "object",
+                      "properties": {
+                        "storage_prefix": {
+                          "type": "string",
+                          "description": "存储前缀绝对路径，新对象写入 <前缀>/<桶名>/"
+                        },
+                        "multipart_part_size_mb": {
+                          "type": "integer",
+                          "description": "分片大小（MB），大于该大小的文件走分片上传"
+                        },
+                        "virtual_host_domain": {
+                          "type": "string",
+                          "description": "virtual-host 域名，如 s3.example.com，空=禁用"
+                        }
+                      },
+                      "required": [
+                        "storage_prefix",
+                        "multipart_part_size_mb"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "summary": "修改系统设置",
+        "description": "仅 admin；修改只影响新上传对象，已有对象按原路径读取",
+        "tags": [
+          "系统"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "storage_prefix": {
+                    "type": "string",
+                    "description": "存储前缀绝对路径，如 /data/obj；每段 [A-Za-z0-9._-]，不能含 .."
+                  },
+                  "multipart_part_size_mb": {
+                    "type": "integer",
+                    "description": "分片大小（MB），1–1024，默认 8"
+                  },
+                  "virtual_host_domain": {
+                    "type": "string",
+                    "description": "virtual-host 域名，空字符串禁用"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "object",
+                      "properties": {
+                        "storage_prefix": {
+                          "type": "string",
+                          "description": "存储前缀绝对路径，新对象写入 <前缀>/<桶名>/"
+                        },
+                        "multipart_part_size_mb": {
+                          "type": "integer",
+                          "description": "分片大小（MB），大于该大小的文件走分片上传"
+                        },
+                        "virtual_host_domain": {
+                          "type": "string",
+                          "description": "virtual-host 域名，如 s3.example.com，空=禁用"
+                        }
+                      },
+                      "required": [
+                        "storage_prefix",
+                        "multipart_part_size_mb"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "前缀路径非法"
+          },
+          "403": {
+            "description": "非 admin"
+          }
+        }
+      }
+    },
+    "/api/buckets/{name}/preview": {
+      "get": {
+        "summary": "预览对象（inline）",
+        "tags": [
+          "对象"
+        ],
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "桶名"
+          },
+          {
+            "name": "key",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "对象 key"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "文件流（Content-Disposition: inline，支持 Range；图片/PDF/文本/音视频可直接预览）",
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary",
+                  "description": "文件二进制内容"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "参数错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 400,
+                  "message": "参数错误",
+                  "data": null
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "未登录或 session 失效",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 401,
+                  "message": "未登录或 session 失效",
+                  "data": null
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "桶/对象不存在或无权访问（越权与不存在同为 404）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 404,
+                  "message": "桶/对象不存在或无权访问（越权与不存在同为 404）",
+                  "data": null
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/buckets/{name}/batch-delete": {
+      "post": {
+        "summary": "批量删除对象",
+        "tags": [
+          "对象"
+        ],
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "桶名"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "keys": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "description": "对象 key"
+                    },
+                    "description": "1–1000 个 key"
+                  }
+                },
+                "required": [
+                  "keys"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "object",
+                      "properties": {
+                        "deleted": {
+                          "type": "array",
+                          "items": {
+                            "type": "string",
+                            "description": "已删除的 key"
+                          },
+                          "description": "删除成功的 key"
+                        },
+                        "errors": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "properties": {
+                              "key": {
+                                "type": "string",
+                                "description": "key"
+                              },
+                              "error": {
+                                "type": "string",
+                                "description": "失败原因，如对象锁定"
+                              }
+                            }
+                          },
+                          "description": "失败明细"
+                        }
+                      }
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 0,
+                  "message": "ok",
+                  "data": {
+                    "deleted": [
+                      "a.txt"
+                    ],
+                    "errors": []
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "参数错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 400,
+                  "message": "参数错误",
+                  "data": null
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "未登录或 session 失效",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 401,
+                  "message": "未登录或 session 失效",
+                  "data": null
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "桶/对象不存在或无权访问（越权与不存在同为 404）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 404,
+                  "message": "桶/对象不存在或无权访问（越权与不存在同为 404）",
+                  "data": null
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/buckets/{name}/batch-download": {
+      "post": {
+        "summary": "批量下载打包 zip",
+        "tags": [
+          "对象"
+        ],
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "桶名"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "keys": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "description": "对象 key"
+                    },
+                    "description": "1–1000 个 key"
+                  }
+                },
+                "required": [
+                  "keys"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "zip 文件流（store 方式流式打包，条目名为对象 key）",
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary",
+                  "description": "文件二进制内容"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "参数错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 400,
+                  "message": "参数错误",
+                  "data": null
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "未登录或 session 失效",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 401,
+                  "message": "未登录或 session 失效",
+                  "data": null
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "桶/对象不存在或无权访问（越权与不存在同为 404）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 404,
+                  "message": "桶/对象不存在或无权访问（越权与不存在同为 404）",
+                  "data": null
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/buckets/{name}/backup": {
+      "get": {
+        "summary": "整桶备份 zip 下载",
+        "tags": [
+          "桶"
+        ],
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "桶名"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "zip 文件流（桶内全部当前对象）",
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary",
+                  "description": "文件二进制内容"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "参数错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 400,
+                  "message": "参数错误",
+                  "data": null
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "未登录或 session 失效",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 401,
+                  "message": "未登录或 session 失效",
+                  "data": null
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "桶/对象不存在或无权访问（越权与不存在同为 404）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 404,
+                  "message": "桶/对象不存在或无权访问（越权与不存在同为 404）",
+                  "data": null
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/buckets/{name}/presign": {
+      "post": {
+        "summary": "生成预签名下载链接",
+        "tags": [
+          "对象"
+        ],
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "桶名"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "key": {
+                    "type": "string",
+                    "description": "对象 key"
+                  },
+                  "expires_secs": {
+                    "type": "integer",
+                    "description": "有效秒数，默认 3600，范围 60–604800"
+                  }
+                },
+                "required": [
+                  "key"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "object",
+                      "properties": {
+                        "url": {
+                          "type": "string",
+                          "description": "相对路径，拼上站点 origin 即完整链接；有效期内免登录 GET"
+                        },
+                        "expires_at": {
+                          "type": "integer",
+                          "description": "过期 Unix 秒"
+                        },
+                        "expires_secs": {
+                          "type": "integer",
+                          "description": "实际有效秒数（60–604800）"
+                        }
+                      }
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 0,
+                  "message": "ok",
+                  "data": {
+                    "url": "/presigned/my-bucket/a.txt?exp=1760000000&sig=…",
+                    "expires_at": 1760000000,
+                    "expires_secs": 3600
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "参数错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 400,
+                  "message": "参数错误",
+                  "data": null
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "未登录或 session 失效",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 401,
+                  "message": "未登录或 session 失效",
+                  "data": null
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "桶/对象不存在或无权访问（越权与不存在同为 404）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 404,
+                  "message": "桶/对象不存在或无权访问（越权与不存在同为 404）",
+                  "data": null
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/buckets/{name}/tags": {
+      "get": {
+        "summary": "读取对象标签",
+        "tags": [
+          "对象"
+        ],
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "桶名"
+          },
+          {
+            "name": "key",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "对象 key"
+          },
+          {
+            "name": "version_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "版本 ID，可空"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "object",
+                      "properties": {
+                        "key": {
+                          "type": "string",
+                          "description": "对象 key"
+                        },
+                        "tags": {
+                          "type": "object",
+                          "properties": {},
+                          "required": "标签键值对，最多 10 个"
+                        }
+                      }
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 0,
+                  "message": "ok",
+                  "data": {
+                    "key": "a.txt",
+                    "tags": {
+                      "env": "prod"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "参数错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 400,
+                  "message": "参数错误",
+                  "data": null
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "未登录或 session 失效",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 401,
+                  "message": "未登录或 session 失效",
+                  "data": null
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "桶/对象不存在或无权访问（越权与不存在同为 404）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 404,
+                  "message": "桶/对象不存在或无权访问（越权与不存在同为 404）",
+                  "data": null
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "summary": "设置对象标签",
+        "tags": [
+          "对象"
+        ],
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "桶名"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "key": {
+                    "type": "string",
+                    "description": "对象 key"
+                  },
+                  "tags": {
+                    "type": "object",
+                    "properties": {},
+                    "required": "标签键值对，最多 10 个，键 ≤128 字符、值 ≤256 字符"
+                  }
+                },
+                "required": [
+                  "key",
+                  "tags"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "object",
+                      "properties": {
+                        "key": {
+                          "type": "string",
+                          "description": "对象 key"
+                        },
+                        "tags": {
+                          "type": "object",
+                          "properties": {},
+                          "required": "标签键值对，最多 10 个"
+                        }
+                      }
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 0,
+                  "message": "ok",
+                  "data": {
+                    "key": "a.txt",
+                    "tags": {
+                      "env": "prod"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "参数错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 400,
+                  "message": "参数错误",
+                  "data": null
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "未登录或 session 失效",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 401,
+                  "message": "未登录或 session 失效",
+                  "data": null
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "桶/对象不存在或无权访问（越权与不存在同为 404）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 404,
+                  "message": "桶/对象不存在或无权访问（越权与不存在同为 404）",
+                  "data": null
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "summary": "删除对象标签",
+        "tags": [
+          "对象"
+        ],
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "桶名"
+          },
+          {
+            "name": "key",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "对象 key"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "object",
+                      "description": "空对象"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "参数错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 400,
+                  "message": "参数错误",
+                  "data": null
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "未登录或 session 失效",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 401,
+                  "message": "未登录或 session 失效",
+                  "data": null
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "桶/对象不存在或无权访问（越权与不存在同为 404）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 404,
+                  "message": "桶/对象不存在或无权访问（越权与不存在同为 404）",
+                  "data": null
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/buckets/{name}/config": {
+      "get": {
+        "summary": "读取桶高级配置",
+        "tags": [
+          "桶"
+        ],
+        "description": "配额/CORS/静态网站/对象锁/加密/复制/Webhook 与当前用量。",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "桶名"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "object",
+                      "properties": {
+                        "quota_bytes": {
+                          "type": "integer",
+                          "description": "容量配额字节，null=不限"
+                        },
+                        "quota_objects": {
+                          "type": "integer",
+                          "description": "对象数配额，null=不限"
+                        },
+                        "used_bytes": {
+                          "type": "integer",
+                          "description": "当前用量字节"
+                        },
+                        "used_objects": {
+                          "type": "integer",
+                          "description": "当前对象数"
+                        },
+                        "cors": {
+                          "type": "object",
+                          "properties": {},
+                          "required": "CORS 规则数组或 null"
+                        },
+                        "website": {
+                          "type": "object",
+                          "properties": {},
+                          "required": "静态网站配置或 null"
+                        },
+                        "object_lock_days": {
+                          "type": "integer",
+                          "description": "默认保留天数，null=未启用"
+                        },
+                        "encryption": {
+                          "type": "boolean",
+                          "description": "桶加密 SSE 是否开启"
+                        },
+                        "replication": {
+                          "type": "object",
+                          "properties": {},
+                          "required": "复制规则或 null"
+                        },
+                        "notification": {
+                          "type": "object",
+                          "properties": {},
+                          "required": "Webhook 配置或 null"
+                        }
+                      }
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "参数错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 400,
+                  "message": "参数错误",
+                  "data": null
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "未登录或 session 失效",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 401,
+                  "message": "未登录或 session 失效",
+                  "data": null
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "桶/对象不存在或无权访问（越权与不存在同为 404）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 404,
+                  "message": "桶/对象不存在或无权访问（越权与不存在同为 404）",
+                  "data": null
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "summary": "更新桶高级配置",
+        "tags": [
+          "桶"
+        ],
+        "description": "部分更新：字段缺省=不变，null=清空。quota_bytes/quota_objects 配额；cors 规则数组；website {enabled,index,error}；object_lock_days 默认保留天数；encryption 桶加密开关（仅影响新写入）；replication {enabled,target_bucket,prefix}；notification {url,events:[put,delete]}。",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "桶名"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "quota_bytes": {
+                    "type": "integer",
+                    "description": "容量配额字节，null 清空"
+                  },
+                  "quota_objects": {
+                    "type": "integer",
+                    "description": "对象数配额，null 清空"
+                  },
+                  "cors": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {}
+                    },
+                    "description": "CORS 规则数组，null 清空"
+                  },
+                  "website": {
+                    "type": "object",
+                    "properties": {},
+                    "required": "静态网站配置，null 清空"
+                  },
+                  "object_lock_days": {
+                    "type": "integer",
+                    "description": "默认保留天数，null/0 清空"
+                  },
+                  "encryption": {
+                    "type": "boolean",
+                    "description": "桶加密开关"
+                  },
+                  "replication": {
+                    "type": "object",
+                    "properties": {},
+                    "required": "复制规则，null 清空"
+                  },
+                  "notification": {
+                    "type": "object",
+                    "properties": {},
+                    "required": "Webhook 配置，null 清空"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "object",
+                      "properties": {
+                        "quota_bytes": {
+                          "type": "integer",
+                          "description": "容量配额字节，null=不限"
+                        },
+                        "quota_objects": {
+                          "type": "integer",
+                          "description": "对象数配额，null=不限"
+                        },
+                        "used_bytes": {
+                          "type": "integer",
+                          "description": "当前用量字节"
+                        },
+                        "used_objects": {
+                          "type": "integer",
+                          "description": "当前对象数"
+                        },
+                        "cors": {
+                          "type": "object",
+                          "properties": {},
+                          "required": "CORS 规则数组或 null"
+                        },
+                        "website": {
+                          "type": "object",
+                          "properties": {},
+                          "required": "静态网站配置或 null"
+                        },
+                        "object_lock_days": {
+                          "type": "integer",
+                          "description": "默认保留天数，null=未启用"
+                        },
+                        "encryption": {
+                          "type": "boolean",
+                          "description": "桶加密 SSE 是否开启"
+                        },
+                        "replication": {
+                          "type": "object",
+                          "properties": {},
+                          "required": "复制规则或 null"
+                        },
+                        "notification": {
+                          "type": "object",
+                          "properties": {},
+                          "required": "Webhook 配置或 null"
+                        }
+                      }
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "参数错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 400,
+                  "message": "参数错误",
+                  "data": null
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "未登录或 session 失效",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 401,
+                  "message": "未登录或 session 失效",
+                  "data": null
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "桶/对象不存在或无权访问（越权与不存在同为 404）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 404,
+                  "message": "桶/对象不存在或无权访问（越权与不存在同为 404）",
+                  "data": null
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/buckets/{name}/object-lock": {
+      "put": {
+        "summary": "设置对象保留/法律保全",
+        "tags": [
+          "对象"
+        ],
+        "description": "retain_until 可为 RFC3339 或 null；锁定期间保留期只能延长。legal_hold 为布尔。",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "桶名"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "key": {
+                    "type": "string",
+                    "description": "对象 key"
+                  },
+                  "retain_until": {
+                    "type": "string",
+                    "description": "保留到期时间 RFC3339，null 清空"
+                  },
+                  "legal_hold": {
+                    "type": "boolean",
+                    "description": "法律保全开关"
+                  }
+                },
+                "required": [
+                  "key"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "object",
+                      "description": "空对象"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "参数错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 400,
+                  "message": "参数错误",
+                  "data": null
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "未登录或 session 失效",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 401,
+                  "message": "未登录或 session 失效",
+                  "data": null
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "桶/对象不存在或无权访问（越权与不存在同为 404）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 404,
+                  "message": "桶/对象不存在或无权访问（越权与不存在同为 404）",
+                  "data": null
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/admin/audit": {
+      "get": {
+        "summary": "审计日志（管理员）",
+        "tags": [
+          "系统"
+        ],
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            },
+            "description": "每页条数，默认 50，最大 200"
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            },
+            "description": "偏移，默认 0"
+          },
+          {
+            "name": "action",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "按动作过滤，如 login/object_put"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "object",
+                      "properties": {
+                        "total": {
+                          "type": "integer",
+                          "description": "总条数"
+                        },
+                        "limit": {
+                          "type": "integer",
+                          "description": "每页条数"
+                        },
+                        "offset": {
+                          "type": "integer",
+                          "description": "偏移"
+                        },
+                        "items": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "properties": {
+                              "id": {
+                                "type": "integer",
+                                "description": "ID"
+                              },
+                              "actor": {
+                                "type": "string",
+                                "description": "操作者"
+                              },
+                              "action": {
+                                "type": "string",
+                                "description": "动作"
+                              },
+                              "target": {
+                                "type": "string",
+                                "description": "目标"
+                              },
+                              "ip": {
+                                "type": "string",
+                                "description": "来源 IP"
+                              },
+                              "detail": {
+                                "type": "string",
+                                "description": "详情"
+                              },
+                              "created_at": {
+                                "type": "string",
+                                "description": "时间"
+                              }
+                            }
+                          },
+                          "description": "日志条目，最新在前"
+                        }
+                      }
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "参数错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 400,
+                  "message": "参数错误",
+                  "data": null
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "未登录或 session 失效",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 401,
+                  "message": "未登录或 session 失效",
+                  "data": null
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "桶/对象不存在或无权访问（越权与不存在同为 404）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 404,
+                  "message": "桶/对象不存在或无权访问（越权与不存在同为 404）",
+                  "data": null
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/admin/export": {
+      "get": {
+        "summary": "导出配置 JSON（管理员）",
+        "tags": [
+          "系统"
+        ],
+        "responses": {
+          "200": {
+            "description": "JSON 文件（桶/策略/生命周期/用户/密钥清单，不含密码哈希与 secret）",
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary",
+                  "description": "文件二进制内容"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "参数错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 400,
+                  "message": "参数错误",
+                  "data": null
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "未登录或 session 失效",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 401,
+                  "message": "未登录或 session 失效",
+                  "data": null
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "桶/对象不存在或无权访问（越权与不存在同为 404）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 404,
+                  "message": "桶/对象不存在或无权访问（越权与不存在同为 404）",
+                  "data": null
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/stats/history": {
+      "get": {
+        "summary": "用量趋势快照",
+        "tags": [
+          "统计"
+        ],
+        "parameters": [
+          {
+            "name": "days",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            },
+            "description": "回溯天数，默认 30，最大 365"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "total_bytes": {
+                            "type": "integer",
+                            "description": "总字节"
+                          },
+                          "objects": {
+                            "type": "integer",
+                            "description": "对象数"
+                          },
+                          "buckets": {
+                            "type": "integer",
+                            "description": "桶数"
+                          },
+                          "created_at": {
+                            "type": "string",
+                            "description": "快照时间"
+                          }
+                        }
+                      },
+                      "description": "每小时一条快照，时间升序"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "参数错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 400,
+                  "message": "参数错误",
+                  "data": null
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "未登录或 session 失效",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 401,
+                  "message": "未登录或 session 失效",
+                  "data": null
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "桶/对象不存在或无权访问（越权与不存在同为 404）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 404,
+                  "message": "桶/对象不存在或无权访问（越权与不存在同为 404）",
+                  "data": null
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/auth/totp": {
+      "get": {
+        "summary": "查询两步验证状态",
+        "tags": [
+          "认证"
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "object",
+                      "properties": {
+                        "enabled": {
+                          "type": "boolean",
+                          "description": "是否已启用 TOTP"
+                        }
+                      }
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 0,
+                  "message": "ok",
+                  "data": {
+                    "enabled": false
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "参数错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 400,
+                  "message": "参数错误",
+                  "data": null
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "未登录或 session 失效",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 401,
+                  "message": "未登录或 session 失效",
+                  "data": null
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "桶/对象不存在或无权访问（越权与不存在同为 404）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 404,
+                  "message": "桶/对象不存在或无权访问（越权与不存在同为 404）",
+                  "data": null
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/auth/totp/setup": {
+      "post": {
+        "summary": "生成 TOTP 密钥",
+        "tags": [
+          "认证"
+        ],
+        "description": "生成待绑定密钥（尚未启用），再用验证码调用 enable 确认。",
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "object",
+                      "properties": {
+                        "secret": {
+                          "type": "string",
+                          "description": "Base32 密钥，手动录入验证器"
+                        },
+                        "otpauth_url": {
+                          "type": "string",
+                          "description": "otpauth:// 链接，可生成二维码"
+                        }
+                      }
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "参数错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 400,
+                  "message": "参数错误",
+                  "data": null
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "未登录或 session 失效",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 401,
+                  "message": "未登录或 session 失效",
+                  "data": null
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "桶/对象不存在或无权访问（越权与不存在同为 404）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 404,
+                  "message": "桶/对象不存在或无权访问（越权与不存在同为 404）",
+                  "data": null
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/auth/totp/enable": {
+      "post": {
+        "summary": "启用两步验证",
+        "tags": [
+          "认证"
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "code": {
+                    "type": "string",
+                    "description": "验证器 6 位验证码"
+                  }
+                },
+                "required": [
+                  "code"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "object",
+                      "properties": {
+                        "enabled": {
+                          "type": "boolean",
+                          "description": "已启用"
+                        }
+                      }
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 0,
+                  "message": "ok",
+                  "data": {
+                    "enabled": true
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "参数错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 400,
+                  "message": "参数错误",
+                  "data": null
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "未登录或 session 失效",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 401,
+                  "message": "未登录或 session 失效",
+                  "data": null
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "桶/对象不存在或无权访问（越权与不存在同为 404）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 404,
+                  "message": "桶/对象不存在或无权访问（越权与不存在同为 404）",
+                  "data": null
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/auth/totp/disable": {
+      "post": {
+        "summary": "停用两步验证",
+        "tags": [
+          "认证"
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "password": {
+                    "type": "string",
+                    "description": "登录密码"
+                  },
+                  "code": {
+                    "type": "string",
+                    "description": "当前 TOTP 验证码（已启用时必填）"
+                  }
+                },
+                "required": [
+                  "password"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "object",
+                      "properties": {
+                        "enabled": {
+                          "type": "boolean",
+                          "description": "已停用"
+                        }
+                      }
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 0,
+                  "message": "ok",
+                  "data": {
+                    "enabled": false
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "参数错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 400,
+                  "message": "参数错误",
+                  "data": null
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "未登录或 session 失效",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 401,
+                  "message": "未登录或 session 失效",
+                  "data": null
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "桶/对象不存在或无权访问（越权与不存在同为 404）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "统一返回信封",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "提示信息，成功为 ok，失败为错误说明"
+                    },
+                    "data": {
+                      "type": "null",
+                      "description": "失败时固定为 null"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 404,
+                  "message": "桶/对象不存在或无权访问（越权与不存在同为 404）",
+                  "data": null
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/search": {
+          "get": {
+                "summary": "高级搜索对象（bucket 可选，普通用户只搜自己桶，排除删除标记；返回 items/total/limit/offset，items 含 bucket/key/size/etag/content_type/last_modified/tags/storage_class）",
+                "responses": {
+                      "200": {
+                            "description": "成功，data 结构见 summary/接口契约"
+                      },
+                      "400": {
+                            "description": "参数错误"
+                      },
+                      "401": {
+                            "description": "未登录或 session 失效"
+                      },
+                      "403": {
+                            "description": "无权限（IAM 策略/对象锁/归档未解冻等）"
+                      },
+                      "404": {
+                            "description": "不存在或无权访问"
+                      }
+                },
+                "parameters": [
+                      {
+                            "name": "bucket",
+                            "in": "query",
+                            "required": false,
+                            "schema": {
+                                  "type": "string"
+                            },
+                            "description": "限定桶"
+                      },
+                      {
+                            "name": "q",
+                            "in": "query",
+                            "required": false,
+                            "schema": {
+                                  "type": "string"
+                            },
+                            "description": "key 模糊匹配"
+                      },
+                      {
+                            "name": "tag_key",
+                            "in": "query",
+                            "required": false,
+                            "schema": {
+                                  "type": "string"
+                            },
+                            "description": "标签键"
+                      },
+                      {
+                            "name": "tag_value",
+                            "in": "query",
+                            "required": false,
+                            "schema": {
+                                  "type": "string"
+                            },
+                            "description": "标签值"
+                      },
+                      {
+                            "name": "min_size",
+                            "in": "query",
+                            "required": false,
+                            "schema": {
+                                  "type": "integer"
+                            },
+                            "description": "最小字节"
+                      },
+                      {
+                            "name": "max_size",
+                            "in": "query",
+                            "required": false,
+                            "schema": {
+                                  "type": "integer"
+                            },
+                            "description": "最大字节"
+                      },
+                      {
+                            "name": "from",
+                            "in": "query",
+                            "required": false,
+                            "schema": {
+                                  "type": "string"
+                            },
+                            "description": "起始时间 RFC3339 或 YYYY-MM-DD"
+                      },
+                      {
+                            "name": "to",
+                            "in": "query",
+                            "required": false,
+                            "schema": {
+                                  "type": "string"
+                            },
+                            "description": "结束时间"
+                      },
+                      {
+                            "name": "ext",
+                            "in": "query",
+                            "required": false,
+                            "schema": {
+                                  "type": "string"
+                            },
+                            "description": "扩展名，如 pdf"
+                      },
+                      {
+                            "name": "limit",
+                            "in": "query",
+                            "required": false,
+                            "schema": {
+                                  "type": "integer"
+                            },
+                            "description": "每页条数 1-200"
+                      },
+                      {
+                            "name": "offset",
+                            "in": "query",
+                            "required": false,
+                            "schema": {
+                                  "type": "integer"
+                            },
+                            "description": "偏移"
+                      }
+                ]
+          }
+    },
+    "/api/recycle": {
+          "get": {
+                "summary": "回收站列表（删除标记当前指针；items 含 bucket/key/version_id/deleted_at/size）",
+                "responses": {
+                      "200": {
+                            "description": "成功，data 结构见 summary/接口契约"
+                      },
+                      "400": {
+                            "description": "参数错误"
+                      },
+                      "401": {
+                            "description": "未登录或 session 失效"
+                      },
+                      "403": {
+                            "description": "无权限（IAM 策略/对象锁/归档未解冻等）"
+                      },
+                      "404": {
+                            "description": "不存在或无权访问"
+                      }
+                },
+                "parameters": [
+                      {
+                            "name": "bucket",
+                            "in": "query",
+                            "required": false,
+                            "schema": {
+                                  "type": "string"
+                            },
+                            "description": "限定桶"
+                      },
+                      {
+                            "name": "limit",
+                            "in": "query",
+                            "required": false,
+                            "schema": {
+                                  "type": "integer"
+                            },
+                            "description": "每页条数"
+                      },
+                      {
+                            "name": "offset",
+                            "in": "query",
+                            "required": false,
+                            "schema": {
+                                  "type": "integer"
+                            },
+                            "description": "偏移"
+                      }
+                ]
+          }
+    },
+    "/api/recycle/restore": {
+          "post": {
+                "summary": "从回收站恢复对象（移除删除标记，上一版本重新可见）",
+                "responses": {
+                      "200": {
+                            "description": "成功，data 结构见 summary/接口契约"
+                      },
+                      "400": {
+                            "description": "参数错误"
+                      },
+                      "401": {
+                            "description": "未登录或 session 失效"
+                      },
+                      "403": {
+                            "description": "无权限（IAM 策略/对象锁/归档未解冻等）"
+                      },
+                      "404": {
+                            "description": "不存在或无权访问"
+                      }
+                },
+                "requestBody": {
+                      "required": true,
+                      "content": {
+                            "application/json": {
+                                  "schema": {
+                                        "type": "object",
+                                        "description": "{bucket,key}"
+                                  }
+                            }
+                      }
+                }
+          }
+    },
+    "/api/recycle/purge": {
+          "post": {
+                "summary": "彻底删除回收站对象全部版本与 blob（对象锁定时 403）",
+                "responses": {
+                      "200": {
+                            "description": "成功，data 结构见 summary/接口契约"
+                      },
+                      "400": {
+                            "description": "参数错误"
+                      },
+                      "401": {
+                            "description": "未登录或 session 失效"
+                      },
+                      "403": {
+                            "description": "无权限（IAM 策略/对象锁/归档未解冻等）"
+                      },
+                      "404": {
+                            "description": "不存在或无权访问"
+                      }
+                },
+                "requestBody": {
+                      "required": true,
+                      "content": {
+                            "application/json": {
+                                  "schema": {
+                                        "type": "object",
+                                        "description": "{bucket,key}"
+                                  }
+                            }
+                      }
+                }
+          }
+    },
+    "/api/presigned-links": {
+          "get": {
+                "summary": "分享链接列表（普通用户只看自己创建的，admin 全部；items 含 id/bucket/key/expires_at/created_by/revoked/created_at/url）",
+                "responses": {
+                      "200": {
+                            "description": "成功，data 结构见 summary/接口契约"
+                      },
+                      "400": {
+                            "description": "参数错误"
+                      },
+                      "401": {
+                            "description": "未登录或 session 失效"
+                      },
+                      "403": {
+                            "description": "无权限（IAM 策略/对象锁/归档未解冻等）"
+                      },
+                      "404": {
+                            "description": "不存在或无权访问"
+                      }
+                },
+                "parameters": [
+                      {
+                            "name": "limit",
+                            "in": "query",
+                            "required": false,
+                            "schema": {
+                                  "type": "integer"
+                            },
+                            "description": "每页条数"
+                      },
+                      {
+                            "name": "offset",
+                            "in": "query",
+                            "required": false,
+                            "schema": {
+                                  "type": "integer"
+                            },
+                            "description": "偏移"
+                      }
+                ]
+          }
+    },
+    "/api/presigned-links/{id}": {
+          "delete": {
+                "summary": "吊销分享链接",
+                "responses": {
+                      "200": {
+                            "description": "成功，data 结构见 summary/接口契约"
+                      },
+                      "400": {
+                            "description": "参数错误"
+                      },
+                      "401": {
+                            "description": "未登录或 session 失效"
+                      },
+                      "403": {
+                            "description": "无权限（IAM 策略/对象锁/归档未解冻等）"
+                      },
+                      "404": {
+                            "description": "不存在或无权访问"
+                      }
+                },
+                "parameters": [
+                      {
+                            "name": "id",
+                            "in": "path",
+                            "required": true,
+                            "schema": {
+                                  "type": "string"
+                            },
+                            "description": "链接 id"
+                      }
+                ]
+          }
+    },
+    "/api/buckets/{name}/folder/download": {
+          "post": {
+                "summary": "下载整个文件夹为 ZIP 流（支持 ZIP64，条目名为相对路径，跳过归档未解冻对象）",
+                "responses": {
+                      "200": {
+                            "description": "成功，data 结构见 summary/接口契约"
+                      },
+                      "400": {
+                            "description": "参数错误"
+                      },
+                      "401": {
+                            "description": "未登录或 session 失效"
+                      },
+                      "403": {
+                            "description": "无权限（IAM 策略/对象锁/归档未解冻等）"
+                      },
+                      "404": {
+                            "description": "不存在或无权访问"
+                      }
+                },
+                "parameters": [
+                      {
+                            "name": "name",
+                            "in": "path",
+                            "required": true,
+                            "schema": {
+                                  "type": "string"
+                            },
+                            "description": "桶名"
+                      }
+                ],
+                "requestBody": {
+                      "required": true,
+                      "content": {
+                            "application/json": {
+                                  "schema": {
+                                        "type": "object",
+                                        "description": "{prefix}"
+                                  }
+                            }
+                      }
+                }
+          }
+    },
+    "/api/buckets/{name}/folder/move": {
+          "post": {
+                "summary": "递归移动文件夹（目标存在且 overwrite=false 时跳过；返回 done/skipped/errors）",
+                "responses": {
+                      "200": {
+                            "description": "成功，data 结构见 summary/接口契约"
+                      },
+                      "400": {
+                            "description": "参数错误"
+                      },
+                      "401": {
+                            "description": "未登录或 session 失效"
+                      },
+                      "403": {
+                            "description": "无权限（IAM 策略/对象锁/归档未解冻等）"
+                      },
+                      "404": {
+                            "description": "不存在或无权访问"
+                      }
+                },
+                "parameters": [
+                      {
+                            "name": "name",
+                            "in": "path",
+                            "required": true,
+                            "schema": {
+                                  "type": "string"
+                            },
+                            "description": "桶名"
+                      }
+                ],
+                "requestBody": {
+                      "required": true,
+                      "content": {
+                            "application/json": {
+                                  "schema": {
+                                        "type": "object",
+                                        "description": "{from,to,overwrite}"
+                                  }
+                            }
+                      }
+                }
+          }
+    },
+    "/api/buckets/{name}/folder/copy": {
+          "post": {
+                "summary": "递归复制文件夹（保留标签/存储级别/ACL；返回 done/skipped/errors）",
+                "responses": {
+                      "200": {
+                            "description": "成功，data 结构见 summary/接口契约"
+                      },
+                      "400": {
+                            "description": "参数错误"
+                      },
+                      "401": {
+                            "description": "未登录或 session 失效"
+                      },
+                      "403": {
+                            "description": "无权限（IAM 策略/对象锁/归档未解冻等）"
+                      },
+                      "404": {
+                            "description": "不存在或无权访问"
+                      }
+                },
+                "parameters": [
+                      {
+                            "name": "name",
+                            "in": "path",
+                            "required": true,
+                            "schema": {
+                                  "type": "string"
+                            },
+                            "description": "桶名"
+                      }
+                ],
+                "requestBody": {
+                      "required": true,
+                      "content": {
+                            "application/json": {
+                                  "schema": {
+                                        "type": "object",
+                                        "description": "{from,to,overwrite}"
+                                  }
+                            }
+                      }
+                }
+          }
+    },
+    "/api/buckets/{name}/multipart": {
+          "get": {
+                "summary": "列出未完成的分片上传（upload_id/key/created_at，供断点续传）",
+                "responses": {
+                      "200": {
+                            "description": "成功，data 结构见 summary/接口契约"
+                      },
+                      "400": {
+                            "description": "参数错误"
+                      },
+                      "401": {
+                            "description": "未登录或 session 失效"
+                      },
+                      "403": {
+                            "description": "无权限（IAM 策略/对象锁/归档未解冻等）"
+                      },
+                      "404": {
+                            "description": "不存在或无权访问"
+                      }
+                },
+                "parameters": [
+                      {
+                            "name": "name",
+                            "in": "path",
+                            "required": true,
+                            "schema": {
+                                  "type": "string"
+                            },
+                            "description": "桶名"
+                      }
+                ]
+          }
+    },
+    "/api/admin/migrate": {
+          "get": {
+                "summary": "最近 20 个整桶迁移任务（items）",
+                "responses": {
+                      "200": {
+                            "description": "成功，data 结构见 summary/接口契约"
+                      },
+                      "400": {
+                            "description": "参数错误"
+                      },
+                      "401": {
+                            "description": "未登录或 session 失效"
+                      },
+                      "403": {
+                            "description": "无权限（IAM 策略/对象锁/归档未解冻等）"
+                      },
+                      "404": {
+                            "description": "不存在或无权访问"
+                      }
+                }
+          },
+          "post": {
+                "summary": "创建整桶迁移任务（异步复制 live 对象，include_versions 时保留 version_id/tags/storage_class/acl；目标桶不存在则创建归属请求者；返回 job_id）",
+                "responses": {
+                      "200": {
+                            "description": "成功，data 结构见 summary/接口契约"
+                      },
+                      "400": {
+                            "description": "参数错误"
+                      },
+                      "401": {
+                            "description": "未登录或 session 失效"
+                      },
+                      "403": {
+                            "description": "无权限（IAM 策略/对象锁/归档未解冻等）"
+                      },
+                      "404": {
+                            "description": "不存在或无权访问"
+                      }
+                },
+                "requestBody": {
+                      "required": true,
+                      "content": {
+                            "application/json": {
+                                  "schema": {
+                                        "type": "object",
+                                        "description": "{source,target,include_versions}"
+                                  }
+                            }
+                      }
+                }
+          }
+    },
+    "/api/admin/migrate/{id}": {
+          "get": {
+                "summary": "迁移任务详情（status/total/done/errors/created_by/created_at/finished_at）",
+                "responses": {
+                      "200": {
+                            "description": "成功，data 结构见 summary/接口契约"
+                      },
+                      "400": {
+                            "description": "参数错误"
+                      },
+                      "401": {
+                            "description": "未登录或 session 失效"
+                      },
+                      "403": {
+                            "description": "无权限（IAM 策略/对象锁/归档未解冻等）"
+                      },
+                      "404": {
+                            "description": "不存在或无权访问"
+                      }
+                },
+                "parameters": [
+                      {
+                            "name": "id",
+                            "in": "path",
+                            "required": true,
+                            "schema": {
+                                  "type": "string"
+                            },
+                            "description": "任务 id"
+                      }
+                ]
+          }
+    },
+    "/api/users/{id}/policy": {
+          "put": {
+                "summary": "设置/清除用户 IAM 策略（仅 admin；policy 为策略文档或 null；非 admin 用户按 Action/Resource 评估，显式 Deny 优先、无 Allow 隐式拒绝）",
+                "responses": {
+                      "200": {
+                            "description": "成功，data 结构见 summary/接口契约"
+                      },
+                      "400": {
+                            "description": "参数错误"
+                      },
+                      "401": {
+                            "description": "未登录或 session 失效"
+                      },
+                      "403": {
+                            "description": "无权限（IAM 策略/对象锁/归档未解冻等）"
+                      },
+                      "404": {
+                            "description": "不存在或无权访问"
+                      }
+                },
+                "parameters": [
+                      {
+                            "name": "id",
+                            "in": "path",
+                            "required": true,
+                            "schema": {
+                                  "type": "string"
+                            },
+                            "description": "用户 id"
+                      }
+                ],
+                "requestBody": {
+                      "required": true,
+                      "content": {
+                            "application/json": {
+                                  "schema": {
+                                        "type": "object",
+                                        "description": "{policy: object|null}"
+                                  }
+                            }
+                      }
+                }
+          }
+    },
+    "/api/buckets/{name}/storage-class": {
+          "put": {
+                "summary": "设置对象存储级别 STANDARD/GLACIER（GLACIER 未解冻时下载/预览/预签名/S3 GET 返回 403 InvalidObjectState）",
+                "responses": {
+                      "200": {
+                            "description": "成功，data 结构见 summary/接口契约"
+                      },
+                      "400": {
+                            "description": "参数错误"
+                      },
+                      "401": {
+                            "description": "未登录或 session 失效"
+                      },
+                      "403": {
+                            "description": "无权限（IAM 策略/对象锁/归档未解冻等）"
+                      },
+                      "404": {
+                            "description": "不存在或无权访问"
+                      }
+                },
+                "parameters": [
+                      {
+                            "name": "name",
+                            "in": "path",
+                            "required": true,
+                            "schema": {
+                                  "type": "string"
+                            },
+                            "description": "桶名"
+                      }
+                ],
+                "requestBody": {
+                      "required": true,
+                      "content": {
+                            "application/json": {
+                                  "schema": {
+                                        "type": "object",
+                                        "description": "{key,storage_class}"
+                                  }
+                            }
+                      }
+                }
+          }
+    },
+    "/api/buckets/{name}/restore": {
+          "post": {
+                "summary": "解冻归档对象（restore_until=now+days）",
+                "responses": {
+                      "200": {
+                            "description": "成功，data 结构见 summary/接口契约"
+                      },
+                      "400": {
+                            "description": "参数错误"
+                      },
+                      "401": {
+                            "description": "未登录或 session 失效"
+                      },
+                      "403": {
+                            "description": "无权限（IAM 策略/对象锁/归档未解冻等）"
+                      },
+                      "404": {
+                            "description": "不存在或无权访问"
+                      }
+                },
+                "parameters": [
+                      {
+                            "name": "name",
+                            "in": "path",
+                            "required": true,
+                            "schema": {
+                                  "type": "string"
+                            },
+                            "description": "桶名"
+                      }
+                ],
+                "requestBody": {
+                      "required": true,
+                      "content": {
+                            "application/json": {
+                                  "schema": {
+                                        "type": "object",
+                                        "description": "{key,days}"
+                                  }
+                            }
+                      }
+                }
+          }
+    },
+    "/api/buckets/{name}/acl": {
+          "get": {
+                "summary": "查询对象 ACL（private/public-read/public-read-write）",
+                "responses": {
+                      "200": {
+                            "description": "成功，data 结构见 summary/接口契约"
+                      },
+                      "400": {
+                            "description": "参数错误"
+                      },
+                      "401": {
+                            "description": "未登录或 session 失效"
+                      },
+                      "403": {
+                            "description": "无权限（IAM 策略/对象锁/归档未解冻等）"
+                      },
+                      "404": {
+                            "description": "不存在或无权访问"
+                      }
+                },
+                "parameters": [
+                      {
+                            "name": "name",
+                            "in": "path",
+                            "required": true,
+                            "schema": {
+                                  "type": "string"
+                            },
+                            "description": "桶名"
+                      },
+                      {
+                            "name": "key",
+                            "in": "query",
+                            "required": true,
+                            "schema": {
+                                  "type": "string"
+                            },
+                            "description": "对象 key"
+                      }
+                ]
+          },
+          "put": {
+                "summary": "设置对象 ACL（key 可放 query 或 body）",
+                "responses": {
+                      "200": {
+                            "description": "成功，data 结构见 summary/接口契约"
+                      },
+                      "400": {
+                            "description": "参数错误"
+                      },
+                      "401": {
+                            "description": "未登录或 session 失效"
+                      },
+                      "403": {
+                            "description": "无权限（IAM 策略/对象锁/归档未解冻等）"
+                      },
+                      "404": {
+                            "description": "不存在或无权访问"
+                      }
+                },
+                "parameters": [
+                      {
+                            "name": "name",
+                            "in": "path",
+                            "required": true,
+                            "schema": {
+                                  "type": "string"
+                            },
+                            "description": "桶名"
+                      },
+                      {
+                            "name": "key",
+                            "in": "query",
+                            "required": false,
+                            "schema": {
+                                  "type": "string"
+                            },
+                            "description": "对象 key"
+                      }
+                ],
+                "requestBody": {
+                      "required": true,
+                      "content": {
+                            "application/json": {
+                                  "schema": {
+                                        "type": "object",
+                                        "description": "{key,acl}"
+                                  }
+                            }
+                      }
+                }
+          }
+    },
+    "/api/buckets/{name}/inventory/run": {
+          "post": {
+                "summary": "立即生成 Inventory CSV 写入目标桶 {prefix}inventory-{date}.csv（配置见桶 config 的 inventory）",
+                "responses": {
+                      "200": {
+                            "description": "成功，data 结构见 summary/接口契约"
+                      },
+                      "400": {
+                            "description": "参数错误"
+                      },
+                      "401": {
+                            "description": "未登录或 session 失效"
+                      },
+                      "403": {
+                            "description": "无权限（IAM 策略/对象锁/归档未解冻等）"
+                      },
+                      "404": {
+                            "description": "不存在或无权访问"
+                      }
+                },
+                "parameters": [
+                      {
+                            "name": "name",
+                            "in": "path",
+                            "required": true,
+                            "schema": {
+                                  "type": "string"
+                            },
+                            "description": "桶名"
+                      }
+                ]
+          }
+    },
+    "/api/buckets/{name}/select": {
+          "post": {
+                "summary": "S3 Select 基础查询 CSV/JSON：SELECT col|* FROM s3object [WHERE col op literal [AND ...]] [LIMIT n]，op 支持 = != > < >= <= LIKE，上限 1000 行，返回 columns/rows/row_count/truncated",
+                "responses": {
+                      "200": {
+                            "description": "成功，data 结构见 summary/接口契约"
+                      },
+                      "400": {
+                            "description": "参数错误"
+                      },
+                      "401": {
+                            "description": "未登录或 session 失效"
+                      },
+                      "403": {
+                            "description": "无权限（IAM 策略/对象锁/归档未解冻等）"
+                      },
+                      "404": {
+                            "description": "不存在或无权访问"
+                      }
+                },
+                "parameters": [
+                      {
+                            "name": "name",
+                            "in": "path",
+                            "required": true,
+                            "schema": {
+                                  "type": "string"
+                            },
+                            "description": "桶名"
+                      }
+                ],
+                "requestBody": {
+                      "required": true,
+                      "content": {
+                            "application/json": {
+                                  "schema": {
+                                        "type": "object",
+                                        "description": "{key,sql}"
+                                  }
+                            }
+                      }
+                }
+          }
+    },
+    "/api/stats/lens": {
+          "get": {
+                "summary": "Storage Lens 用量拆分（total_bytes/total_objects/by_bucket/by_prefix 一级前缀 Top20/by_ext；普通用户只统计自己桶）",
+                "responses": {
+                      "200": {
+                            "description": "成功，data 结构见 summary/接口契约"
+                      },
+                      "400": {
+                            "description": "参数错误"
+                      },
+                      "401": {
+                            "description": "未登录或 session 失效"
+                      },
+                      "403": {
+                            "description": "无权限（IAM 策略/对象锁/归档未解冻等）"
+                      },
+                      "404": {
+                            "description": "不存在或无权访问"
+                      }
+                },
+                "parameters": [
+                      {
+                            "name": "bucket",
+                            "in": "query",
+                            "required": false,
+                            "schema": {
+                                  "type": "string"
+                            },
+                            "description": "限定桶"
+                      }
+                ]
+          }
+    },
+    "/api/admin/backup/run": {
+          "post": {
+                "summary": "立即备份（配置 JSON + 各桶对象清单 CSV 打包 zip 存入 backup_target_bucket 的 backups/backup-{ts}.zip，按 backup_keep 清理；仅 admin）",
+                "responses": {
+                      "200": {
+                            "description": "成功，data 结构见 summary/接口契约"
+                      },
+                      "400": {
+                            "description": "参数错误"
+                      },
+                      "401": {
+                            "description": "未登录或 session 失效"
+                      },
+                      "403": {
+                            "description": "无权限（IAM 策略/对象锁/归档未解冻等）"
+                      },
+                      "404": {
+                            "description": "不存在或无权访问"
+                      }
+                }
+          }
+    },
+    "/api/admin/alerts/check": {
+          "post": {
+                "summary": "立即检查磁盘与桶配额告警（超阈值发 webhook，同类型 6 小时不重复；返回 disk_pct/alerts；仅 admin）",
+                "responses": {
+                      "200": {
+                            "description": "成功，data 结构见 summary/接口契约"
+                      },
+                      "400": {
+                            "description": "参数错误"
+                      },
+                      "401": {
+                            "description": "未登录或 session 失效"
+                      },
+                      "403": {
+                            "description": "无权限（IAM 策略/对象锁/归档未解冻等）"
+                      },
+                      "404": {
+                            "description": "不存在或无权访问"
+                      }
+                }
+          }
+    },
+    "/api/admin/audit/export.csv": {
+          "get": {
+                "summary": "导出审计日志 CSV（最多 10000 行，附件下载；仅 admin）",
+                "responses": {
+                      "200": {
+                            "description": "成功，data 结构见 summary/接口契约"
+                      },
+                      "400": {
+                            "description": "参数错误"
+                      },
+                      "401": {
+                            "description": "未登录或 session 失效"
+                      },
+                      "403": {
+                            "description": "无权限（IAM 策略/对象锁/归档未解冻等）"
+                      },
+                      "404": {
+                            "description": "不存在或无权访问"
+                      }
+                }
+          }
+    },
+    "/api/auth/oidc/config": {
+          "get": {
+                "summary": "OIDC 是否启用（公开接口，返回 enabled）",
+                "responses": {
+                      "200": {
+                            "description": "成功，data 结构见 summary/接口契约"
+                      },
+                      "400": {
+                            "description": "参数错误"
+                      },
+                      "401": {
+                            "description": "未登录或 session 失效"
+                      },
+                      "403": {
+                            "description": "无权限（IAM 策略/对象锁/归档未解冻等）"
+                      },
+                      "404": {
+                            "description": "不存在或无权访问"
+                      }
+                }
+          }
+    },
+    "/api/auth/oidc/login": {
+          "get": {
+                "summary": "OIDC 登录跳转（302 到 IdP 授权端点，state 服务端保存）",
+                "responses": {
+                      "200": {
+                            "description": "成功，data 结构见 summary/接口契约"
+                      },
+                      "400": {
+                            "description": "参数错误"
+                      },
+                      "401": {
+                            "description": "未登录或 session 失效"
+                      },
+                      "403": {
+                            "description": "无权限（IAM 策略/对象锁/归档未解冻等）"
+                      },
+                      "404": {
+                            "description": "不存在或无权访问"
+                      }
+                }
+          }
+    },
+    "/api/auth/oidc/callback": {
+          "get": {
+                "summary": "OIDC 回调（换 token + userinfo 取 sub/email，首次自动建普通用户，302 到 /#oidc_token= 或 /#oidc_error=）",
+                "responses": {
+                      "200": {
+                            "description": "成功，data 结构见 summary/接口契约"
+                      },
+                      "400": {
+                            "description": "参数错误"
+                      },
+                      "401": {
+                            "description": "未登录或 session 失效"
+                      },
+                      "403": {
+                            "description": "无权限（IAM 策略/对象锁/归档未解冻等）"
+                      },
+                      "404": {
+                            "description": "不存在或无权访问"
+                      }
+                },
+                "parameters": [
+                      {
+                            "name": "code",
+                            "in": "query",
+                            "required": false,
+                            "schema": {
+                                  "type": "string"
+                            },
+                            "description": "授权码"
+                      },
+                      {
+                            "name": "state",
+                            "in": "query",
+                            "required": false,
+                            "schema": {
+                                  "type": "string"
+                            },
+                            "description": "state"
+                      },
+                      {
+                            "name": "error",
+                            "in": "query",
+                            "required": false,
+                            "schema": {
+                                  "type": "string"
+                            },
+                            "description": "IdP 错误"
+                      }
+                ]
+          }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "bearerAuth": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "POST /api/auth/login 返回的 token"
+      }
+    },
+    "schemas": {
+      "Envelope": {
+        "type": "object",
+        "properties": {
+          "code": {
+            "type": "integer",
+            "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+          },
+          "message": {
+            "type": "string",
+            "description": "提示信息，成功为 ok，失败为错误说明"
+          },
+          "data": {
+            "description": "业务数据，结构见出参表；失败时为 null"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "data"
+        ]
+      },
+      "ErrorEnvelope": {
+        "type": "object",
+        "properties": {
+          "code": {
+            "type": "integer",
+            "description": "状态码，0 成功，非 0 为错误码（同 HTTP 状态）"
+          },
+          "message": {
+            "type": "string",
+            "description": "提示信息，成功为 ok，失败为错误说明"
+          },
+          "data": {
+            "type": "null",
+            "description": "业务数据，结构见出参表；失败时为 null"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "data"
+        ]
+      }
+    }
+  }
+}"##;
+
+pub async fn openapi() -> Response {
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/json")],
+        OPENAPI_JSON,
+    )
+        .into_response()
+}
