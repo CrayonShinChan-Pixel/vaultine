@@ -47,8 +47,10 @@ export interface BucketConfig {
   website: { enabled?: boolean; index?: string; error?: string } | null;
   object_lock_days: number | null;
   encryption: boolean;
-  replication: { enabled?: boolean; target_bucket?: string; prefix?: string } | null;
-  notification: { url?: string; events?: string[] } | null;
+  replication: {
+    enabled?: boolean; target_bucket?: string; prefix?: string; delete_sync?: boolean;
+  } | null;
+  notification: { url?: string; events?: string[]; prefix?: string; suffix?: string } | null;
   inventory?: { enabled?: boolean; target_bucket?: string; prefix?: string } | null;
 }
 
@@ -667,4 +669,113 @@ export async function folderDownloadZip(bucket: string, prefix: string): Promise
 export async function auditExportCsv(): Promise<void> {
   const blob = await fetchBlob('/api/admin/audit/export.csv');
   saveBlob(blob, 'audit-log.csv');
+}
+
+// ---------- batch 3: thumbnails / image tools / editor / admin ops ----------
+
+export interface ExifResult {
+  format?: string;
+  width?: number;
+  height?: number;
+  exif?: Record<string, unknown> | null;
+}
+
+export interface ObjectContent {
+  content: string;
+  size: number;
+  etag?: string;
+  content_type?: string;
+}
+
+export interface ReplicationStatus {
+  replicated: boolean;
+  replicated_at?: string | number | null;
+  target_bucket?: string | null;
+}
+
+export interface BatchJob {
+  id: number | string;
+  kind: string;
+  bucket?: string;
+  status: string;
+  total?: number;
+  done?: number;
+  errors?: unknown[] | number;
+  created_at?: string | number;
+  finished_at?: string | number | null;
+  message?: string;
+}
+
+export interface RestoreResult {
+  restored: number;
+  skipped: number;
+  errors: unknown[] | number;
+}
+
+export interface IntegrityReport {
+  checked?: number;
+  missing?: number;
+  size_mismatch?: number;
+  etag_mismatch?: number;
+  orphans?: string[];
+  orphans_cleaned?: number;
+  ran_at?: string | number | null;
+}
+
+export interface HealthDetail {
+  pg?: boolean | string;
+  redis?: boolean | string;
+  disk_total?: number;
+  disk_free?: number;
+  disk_pct?: number;
+  version?: string;
+  uptime_secs?: number;
+  buckets?: number;
+  objects?: number;
+  total_bytes?: number;
+}
+
+export interface SseStatus {
+  rotating?: boolean;
+  done?: number;
+  total?: number;
+  has_key?: boolean;
+}
+
+export interface NotificationQueueItem {
+  id: number | string;
+  bucket?: string;
+  key?: string;
+  event?: string;
+  url?: string;
+  status?: string;
+  attempts?: number;
+  last_error?: string;
+  created_at?: string | number;
+  next_retry_at?: string | number | null;
+}
+
+export interface LogLine {
+  ts: string | number;
+  level: string;
+  message: string;
+}
+
+export interface UpdateCheck {
+  current_version?: string;
+  latest_sha?: string;
+  latest_date?: string;
+  html_url?: string;
+  update_available?: boolean;
+  error?: string;
+}
+
+/** GET thumbnail image blob (auth header, so fetch -> objectURL by caller). */
+export async function thumbnailBlob(bucket: string, key: string, w = 96): Promise<Blob> {
+  return fetchBlob(`${bucketPath(bucket)}/thumbnail?key=${enc(key)}&w=${w}`);
+}
+
+/** Multipart POST with the unified envelope (restore-zip). */
+export function postForm<T = unknown>(path: string, form: FormData): Promise<T> {
+  return xhrJson<T>('POST', path, form, null);
 }

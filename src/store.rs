@@ -27,8 +27,13 @@ pub struct AppState {
     /// Virtual-host style domain (system setting `virtual_host_domain`,
     /// empty = disabled): Host `{bucket}.<domain>` resolves to that bucket.
     pub virtual_host_domain: std::sync::Arc<std::sync::RwLock<String>>,
-    /// Cached SSE data key (persisted in system_settings `sse_key`).
+    /// Cached active SSE data key. v1 lives in system_settings `sse_key`;
+    /// after a rotation the active key is `sse_key_v{n}` (n>=2), the
+    /// previous key is kept in `sse_key_old`, and `sse_key_version`
+    /// records n. Per-version keys are retained so not-yet-re-encrypted
+    /// blobs stay readable.
     pub sse_key: std::sync::Arc<std::sync::RwLock<Option<[u8; 32]>>>,
+    pub sse_key_version: std::sync::Arc<std::sync::RwLock<i32>>,
 }
 
 impl AppState {
@@ -38,6 +43,64 @@ impl AppState {
     pub fn virtual_host_domain(&self) -> String {
         self.virtual_host_domain.read().unwrap().clone()
     }
+}
+
+// ---------- in-memory log ring buffer / request counter / uptime ----------
+// Logs are memory-only (cap 2000 lines, lost on restart) and exposed to
+// admins via GET /api/admin/logs; durable history lives in audit_log.
+pub struct LogLine {
+    pub time: DateTime<Utc>,
+    pub level: String,
+    pub message: String,
+}
+fn log_buffer() -> &'static std::sync::Mutex<std::collections::VecDeque<LogLine>> {
+    static BUF: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::VecDeque<LogLine>>,
+    > = std::sync::OnceLock::new();
+    BUF.get_or_init(|| std::sync::Mutex::new(std::collections::VecDeque::new()))
+}
+pub fn log_line(level: &str, message: impl Into<String>) {
+    let mut buf = log_buffer().lock().unwrap();
+    if buf.len() >= 2000 {
+        buf.pop_front();
+    }
+    buf.push_back(LogLine {
+        time: Utc::now(),
+        level: level.to_ascii_lowercase(),
+        message: message.into(),
+    });
+}
+pub fn log_snapshot(level: Option<&str>, limit: usize) -> (Vec<(DateTime<Utc>, String, String)>, usize) {
+    let buf = log_buffer().lock().unwrap();
+    let total = buf.len();
+    let mut items: Vec<_> = buf
+        .iter()
+        .filter(|l| level.map(|lv| l.level == lv).unwrap_or(true))
+        .map(|l| (l.time, l.level.clone(), l.message.clone()))
+        .collect();
+    if items.len() > limit {
+        items = items.split_off(items.len() - limit);
+    }
+    (items, total)
+}
+
+static REQUEST_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub fn inc_request_count() {
+    REQUEST_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+pub fn request_count() -> u64 {
+    REQUEST_COUNT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn start_instant() -> &'static std::time::Instant {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now)
+}
+pub fn uptime_secs() -> u64 {
+    start_instant().elapsed().as_secs()
+}
+pub fn touch_start_time() {
+    let _ = start_instant();
 }
 
 /// (actor, ip) for audit logging, keyed by tokio task id. Set by the auth
@@ -188,10 +251,16 @@ pub struct ObjectMeta {
     pub restore_until: Option<DateTime<Utc>>,
     #[serde(default = "default_acl")]
     pub acl: String,
+    /// SSE key generation this blob was encrypted with (1 = legacy key).
+    #[serde(default = "default_enc_key_version")]
+    pub enc_key_version: i32,
+    #[serde(default)]
+    pub replicated_at: Option<DateTime<Utc>>,
 }
 
 pub fn default_storage_class() -> String { "STANDARD".to_string() }
 pub fn default_acl() -> String { "private".to_string() }
+pub fn default_enc_key_version() -> i32 { 1 }
 
 impl ObjectMeta {
     /// GLACIER object that has not been restored (or whose restore window
@@ -237,13 +306,15 @@ fn meta_from_row(r: &sqlx::postgres::PgRow) -> ObjectMeta {
         restore_until: r.try_get("restore_until").ok().flatten(),
         acl: r.try_get::<Option<String>, _>("acl").ok().flatten()
             .filter(|v| !v.is_empty()).unwrap_or_else(|| "private".to_string()),
+        enc_key_version: r.try_get::<Option<i32>, _>("enc_key_version").ok().flatten().unwrap_or(1),
+        replicated_at: r.try_get("replicated_at").ok().flatten(),
     }
 }
 
 const OBJECT_COLS: &str =
-    "bucket,key,size,etag,content_type,metadata,storage_path,updated_at,version_id,is_delete_marker,tags,retain_until,legal_hold,encrypted,storage_class,restore_until,acl";
+    "bucket,key,size,etag,content_type,metadata,storage_path,updated_at,version_id,is_delete_marker,tags,retain_until,legal_hold,encrypted,storage_class,restore_until,acl,enc_key_version,replicated_at";
 const VERSION_COLS: &str =
-    "bucket,key,size,etag,content_type,metadata,storage_path,created_at AS updated_at,version_id,is_delete_marker,tags,retain_until,legal_hold,encrypted,storage_class,restore_until,acl";
+    "bucket,key,size,etag,content_type,metadata,storage_path,created_at AS updated_at,version_id,is_delete_marker,tags,retain_until,legal_hold,encrypted,storage_class,restore_until,acl,enc_key_version,replicated_at";
 
 impl AppState {
     pub fn object_abs_path(&self, storage_path: &str) -> PathBuf {
@@ -359,8 +430,8 @@ impl AppState {
     /// current content survives later overwrites/deletes.
     pub async fn set_versioning(&self, bucket: &str, status: &str) -> anyhow::Result<()> {
         sqlx::query(
-            "INSERT INTO object_versions(bucket,key,version_id,size,etag,content_type,metadata,storage_path,is_delete_marker,created_at,tags,retain_until,legal_hold,encrypted,storage_class,restore_until,acl) \
-             SELECT bucket,key,'null',size,etag,content_type,metadata,storage_path,false,updated_at,tags,retain_until,legal_hold,encrypted,storage_class,restore_until,acl \
+            "INSERT INTO object_versions(bucket,key,version_id,size,etag,content_type,metadata,storage_path,is_delete_marker,created_at,tags,retain_until,legal_hold,encrypted,storage_class,restore_until,acl,enc_key_version,replicated_at) \
+             SELECT bucket,key,'null',size,etag,content_type,metadata,storage_path,false,updated_at,tags,retain_until,legal_hold,encrypted,storage_class,restore_until,acl,enc_key_version,replicated_at \
              FROM objects WHERE bucket=$1 AND version_id IS NULL AND NOT is_delete_marker \
              ON CONFLICT(bucket,key,version_id) DO NOTHING",
         )
@@ -522,15 +593,16 @@ impl AppState {
 
     async fn upsert_pointer(&self, m: &ObjectMeta) -> anyhow::Result<()> {
         sqlx::query(
-            "INSERT INTO objects(bucket,key,size,etag,content_type,metadata,storage_path,version_id,is_delete_marker,created_at,updated_at,tags,retain_until,legal_hold,encrypted,storage_class,restore_until,acl) \
-             VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,now(),$10,$11,$12,$13,$14,$15,$16,$17) \
+            "INSERT INTO objects(bucket,key,size,etag,content_type,metadata,storage_path,version_id,is_delete_marker,created_at,updated_at,tags,retain_until,legal_hold,encrypted,storage_class,restore_until,acl,enc_key_version,replicated_at) \
+             VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,now(),$10,$11,$12,$13,$14,$15,$16,$17,$18,$19) \
              ON CONFLICT(bucket,key) DO UPDATE SET size=EXCLUDED.size, etag=EXCLUDED.etag, \
                content_type=EXCLUDED.content_type, metadata=EXCLUDED.metadata, \
                storage_path=EXCLUDED.storage_path, version_id=EXCLUDED.version_id, \
                is_delete_marker=EXCLUDED.is_delete_marker, updated_at=EXCLUDED.updated_at, \
                tags=EXCLUDED.tags, retain_until=EXCLUDED.retain_until, \
                legal_hold=EXCLUDED.legal_hold, encrypted=EXCLUDED.encrypted, \
-               storage_class=EXCLUDED.storage_class, restore_until=EXCLUDED.restore_until, acl=EXCLUDED.acl",
+               storage_class=EXCLUDED.storage_class, restore_until=EXCLUDED.restore_until, acl=EXCLUDED.acl, \
+               enc_key_version=EXCLUDED.enc_key_version, replicated_at=EXCLUDED.replicated_at",
         )
         .bind(&m.bucket)
         .bind(&m.key)
@@ -549,6 +621,8 @@ impl AppState {
         .bind(&m.storage_class)
         .bind(m.restore_until)
         .bind(&m.acl)
+        .bind(m.enc_key_version)
+        .bind(m.replicated_at)
         .execute(&self.db)
         .await?;
         Ok(())
@@ -643,6 +717,11 @@ impl AppState {
         }
         // SSE: encrypt the blob at rest when the bucket has encryption on.
         let encrypt = bucket_info.as_ref().map(|b| b.encryption).unwrap_or(false);
+        let enc_key_version = if encrypt {
+            self.ensure_sse_key_versioned().await.map(|(_, v)| v).unwrap_or(1)
+        } else {
+            1
+        };
         let enc_tmp;
         let tmp_path = if encrypt {
             enc_tmp = self.encrypt_file_to_temp(tmp_path).await?;
@@ -674,8 +753,8 @@ impl AppState {
             if let Some(old) = &old {
                 if old.version_id.is_none() && !old.is_delete_marker {
                     sqlx::query(
-                        "INSERT INTO object_versions(bucket,key,version_id,size,etag,content_type,metadata,storage_path,is_delete_marker,created_at,tags,retain_until,legal_hold,encrypted,storage_class,restore_until,acl) \
-                         VALUES($1,$2,'null',$3,$4,$5,$6,$7,false,$8,$9,$10,$11,$12,$13,$14,$15) \
+                        "INSERT INTO object_versions(bucket,key,version_id,size,etag,content_type,metadata,storage_path,is_delete_marker,created_at,tags,retain_until,legal_hold,encrypted,storage_class,restore_until,acl,enc_key_version,replicated_at) \
+                         VALUES($1,$2,'null',$3,$4,$5,$6,$7,false,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17) \
                          ON CONFLICT(bucket,key,version_id) DO NOTHING",
                     )
                     .bind(bucket)
@@ -693,6 +772,8 @@ impl AppState {
                     .bind(&old.storage_class)
                     .bind(old.restore_until)
                     .bind(&old.acl)
+                    .bind(old.enc_key_version)
+                    .bind(old.replicated_at)
                     .execute(&self.db)
                     .await?;
                 }
@@ -729,19 +810,21 @@ impl AppState {
             storage_class: storage_class.clone(),
             restore_until,
             acl: acl.clone(),
+            enc_key_version,
+            replicated_at: None,
         };
 
         match versioning.as_str() {
             "enabled" => {
                 let vid = uuid::Uuid::new_v4().to_string();
                 sqlx::query(
-                    "INSERT INTO object_versions(bucket,key,version_id,size,etag,content_type,metadata,storage_path,is_delete_marker,created_at,tags,retain_until,legal_hold,encrypted,storage_class,restore_until,acl) \
-                     VALUES($1,$2,$3,$4,$5,$6,$7,$8,false,now(),$9,$10,$11,$12,$13,$14,$15)",
+                    "INSERT INTO object_versions(bucket,key,version_id,size,etag,content_type,metadata,storage_path,is_delete_marker,created_at,tags,retain_until,legal_hold,encrypted,storage_class,restore_until,acl,enc_key_version) \
+                     VALUES($1,$2,$3,$4,$5,$6,$7,$8,false,now(),$9,$10,$11,$12,$13,$14,$15,$16)",
                 )
                 .bind(bucket).bind(key).bind(&vid).bind(size).bind(etag)
                 .bind(content_type).bind(metadata).bind(&rel)
                 .bind(&tags).bind(retain_until).bind(legal_hold).bind(encrypt)
-                .bind(&storage_class).bind(restore_until).bind(&acl)
+                .bind(&storage_class).bind(restore_until).bind(&acl).bind(enc_key_version)
                 .execute(&self.db).await?;
                 meta.version_id = Some(vid);
                 self.upsert_pointer(&meta).await?;
@@ -754,19 +837,20 @@ impl AppState {
                 .fetch_optional(&self.db).await?
                 .map(|r| r.get("storage_path"));
                 sqlx::query(
-                    "INSERT INTO object_versions(bucket,key,version_id,size,etag,content_type,metadata,storage_path,is_delete_marker,created_at,tags,retain_until,legal_hold,encrypted,storage_class,restore_until,acl) \
-                     VALUES($1,$2,'null',$3,$4,$5,$6,$7,false,now(),$8,$9,$10,$11,$12,$13,$14) \
+                    "INSERT INTO object_versions(bucket,key,version_id,size,etag,content_type,metadata,storage_path,is_delete_marker,created_at,tags,retain_until,legal_hold,encrypted,storage_class,restore_until,acl,enc_key_version,replicated_at) \
+                     VALUES($1,$2,'null',$3,$4,$5,$6,$7,false,now(),$8,$9,$10,$11,$12,$13,$14,$15,NULL) \
                      ON CONFLICT(bucket,key,version_id) DO UPDATE SET size=EXCLUDED.size,etag=EXCLUDED.etag, \
                        content_type=EXCLUDED.content_type,metadata=EXCLUDED.metadata, \
                        storage_path=EXCLUDED.storage_path,is_delete_marker=false,created_at=now(), \
                        tags=EXCLUDED.tags,retain_until=EXCLUDED.retain_until, \
                        legal_hold=EXCLUDED.legal_hold,encrypted=EXCLUDED.encrypted, \
-                       storage_class=EXCLUDED.storage_class,restore_until=EXCLUDED.restore_until,acl=EXCLUDED.acl",
+                       storage_class=EXCLUDED.storage_class,restore_until=EXCLUDED.restore_until,acl=EXCLUDED.acl, \
+                       enc_key_version=EXCLUDED.enc_key_version,replicated_at=NULL",
                 )
                 .bind(bucket).bind(key).bind(size).bind(etag)
                 .bind(content_type).bind(metadata).bind(&rel)
                 .bind(&tags).bind(retain_until).bind(legal_hold).bind(encrypt)
-                .bind(&storage_class).bind(restore_until).bind(&acl)
+                .bind(&storage_class).bind(restore_until).bind(&acl).bind(enc_key_version)
                 .execute(&self.db).await?;
                 meta.version_id = Some("null".to_string());
                 self.upsert_pointer(&meta).await?;
@@ -786,6 +870,7 @@ impl AppState {
             }
         }
         self.invalidate_object(bucket, key).await;
+        log_line("info", format!("put {}/{} size={} etag={}", bucket, key, size, etag));
         if !opts.from_replication {
             self.after_put_hooks(bucket, &meta).await;
         }
@@ -846,9 +931,49 @@ impl AppState {
         };
         self.invalidate_object(bucket, key).await;
         if existed {
+            log_line("info", format!("delete {}/{}", bucket, key));
             self.notify_event(bucket, "delete", key, 0, "").await;
+            self.replication_delete_hook(bucket, key).await;
         }
         Ok(outcome)
+    }
+
+    /// Replication delete_sync: when the bucket's replication config has
+    /// delete_sync=true, deleting a live source object asynchronously
+    /// deletes the same key in the target bucket (same prefix filter as
+    /// put replication). Only fires when a live object existed, so
+    /// A->B / B->A config loops terminate on the delete marker.
+    fn replication_delete_hook<'a>(
+        &'a self,
+        bucket: &'a str,
+        key: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move { self.replication_delete_hook_inner(bucket, key).await })
+    }
+
+    async fn replication_delete_hook_inner(&self, bucket: &str, key: &str) {
+        let Ok(Some(info)) = self.get_bucket(bucket).await else { return };
+        let Some(cfg) = info.replication else { return };
+        if cfg.get("enabled").and_then(|v| v.as_bool()) == Some(false) {
+            return;
+        }
+        if cfg.get("delete_sync").and_then(|v| v.as_bool()) != Some(true) {
+            return;
+        }
+        let target = cfg.get("target_bucket").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let prefix = cfg.get("prefix").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        if target.is_empty() || target == bucket || !key.starts_with(&prefix) {
+            return;
+        }
+        let state = self.clone();
+        let (src, key) = (bucket.to_string(), key.to_string());
+        tokio::spawn(async move {
+            // Boxed: delete_object -> hook -> delete_object recursion.
+            match Box::pin(state.delete_object(&target, &key)).await {
+                Ok(_) => log_line("info", format!("replication delete_sync {}/{} -> {}", src, key, target)),
+                Err(e) => log_line("warn", format!("replication delete_sync {}/{} -> {} failed: {}", src, key, target, e)),
+            }
+        });
     }
 
     async fn insert_marker(&self, bucket: &str, key: &str, vid: &str) -> anyhow::Result<()> {
@@ -865,6 +990,7 @@ impl AppState {
             version_id: Some(vid.to_string()), is_delete_marker: true, is_latest: true,
             tags: json!({}), retain_until: None, legal_hold: false, encrypted: false,
             storage_class: "STANDARD".to_string(), restore_until: None, acl: "private".to_string(),
+            enc_key_version: 1, replicated_at: None,
         };
         self.upsert_pointer(&marker).await
     }
@@ -891,6 +1017,7 @@ impl AppState {
             version_id: Some("null".to_string()), is_delete_marker: true, is_latest: true,
             tags: json!({}), retain_until: None, legal_hold: false, encrypted: false,
             storage_class: "STANDARD".to_string(), restore_until: None, acl: "private".to_string(),
+            enc_key_version: 1, replicated_at: None,
         };
         self.upsert_pointer(&marker).await?;
         if let Some(p) = old_null_path {
@@ -1333,6 +1460,15 @@ pub struct PolicyContext {
     pub username: Option<String>,
     pub source_ip: Option<std::net::IpAddr>,
     pub secure_transport: bool,
+    /// aws:Referer (Referer header); None = header absent.
+    pub referer: Option<String>,
+    /// aws:UserAgent (User-Agent header); None = header absent.
+    pub user_agent: Option<String>,
+    /// s3:prefix (ListObjects prefix param); None = not a list request /
+    /// not supplied by the caller.
+    pub prefix: Option<String>,
+    /// s3:delimiter (ListObjects delimiter param); None = not supplied.
+    pub delimiter: Option<String>,
 }
 
 /// Normalize an IP for comparison: IPv4-mapped IPv6 (::ffff:a.b.c.d)
@@ -1409,17 +1545,24 @@ fn condition_operator(name: &str) -> Option<&'static str> {
     }
 }
 
-/// The single condition key each operator supports here.
-fn condition_key_for(operator: &str) -> &'static str {
+/// Condition keys each operator supports here.
+fn condition_keys_for(operator: &str) -> &'static [&'static str] {
     match operator {
-        "StringEquals" | "StringLike" => "aws:username",
-        "IpAddress" | "NotIpAddress" => "aws:SourceIp",
-        _ => "aws:SecureTransport",
+        "StringEquals" | "StringLike" => &[
+            "aws:username",
+            "aws:Referer",
+            "aws:UserAgent",
+            "s3:prefix",
+            "s3:delimiter",
+        ],
+        "IpAddress" | "NotIpAddress" => &["aws:SourceIp"],
+        _ => &["aws:SecureTransport"],
     }
 }
 
 const SUPPORTED_CONDITIONS: &str = "supported Condition operators: \
-    StringEquals/StringLike (aws:username), IpAddress/NotIpAddress \
+    StringEquals/StringLike (aws:username, aws:Referer, aws:UserAgent, \
+    s3:prefix, s3:delimiter), IpAddress/NotIpAddress \
     (aws:SourceIp, CIDR or single IP), Bool (aws:SecureTransport)";
 
 /// Validate one statement's Condition block. Anything unsupported is a
@@ -1457,12 +1600,12 @@ fn validate_condition(stmt_idx: usize, cond: &Value) -> Result<(), String> {
                 stmt_idx, op_name
             ));
         }
-        let want_key = condition_key_for(operator);
+        let want_keys = condition_keys_for(operator);
         for (key, value) in keys {
-            if !key.eq_ignore_ascii_case(want_key) {
+            if !want_keys.iter().any(|k| key.eq_ignore_ascii_case(k)) {
                 return Err(format!(
-                    "Statement[{}].Condition.{} key \"{}\" is not supported (only \"{}\" is supported for {})",
-                    stmt_idx, op_name, key, want_key, operator
+                    "Statement[{}].Condition.{} key \"{}\" is not supported (supported for {}: {})",
+                    stmt_idx, op_name, key, operator, want_keys.join(", ")
                 ));
             }
             validate_condition_value(stmt_idx, operator, key, value)?;
@@ -1507,13 +1650,18 @@ fn validate_condition_value(
                     .map_err(|e| format!("{}: {}", where_, e))?;
             }
             _ => {
-                // StringEquals / StringLike
+                // StringEquals / StringLike. s3:prefix / s3:delimiter may
+                // legitimately be "" (no prefix / no delimiter).
+                let allow_empty = key.eq_ignore_ascii_case("s3:prefix")
+                    || key.eq_ignore_ascii_case("s3:delimiter");
                 match item.as_str() {
-                    Some(s) if !s.is_empty() => {}
+                    Some(s) if !s.is_empty() || allow_empty => {}
                     _ => {
                         return Err(format!(
-                            "{} value must be a non-empty string, got {}",
-                            where_, item
+                            "{} value must be a {}string, got {}",
+                            where_,
+                            if allow_empty { "" } else { "non-empty " },
+                            item
                         ))
                     }
                 }
@@ -1542,7 +1690,10 @@ fn condition_matches(cond: &Value, ctx: &PolicyContext) -> bool {
             return false;
         }
         for (key, value) in keys {
-            if !key.eq_ignore_ascii_case(condition_key_for(operator)) {
+            if !condition_keys_for(operator)
+                .iter()
+                .any(|k| key.eq_ignore_ascii_case(k))
+            {
                 return false;
             }
             let items: Vec<&Value> = match value {
@@ -1552,15 +1703,25 @@ fn condition_matches(cond: &Value, ctx: &PolicyContext) -> bool {
             if items.is_empty() {
                 return false;
             }
+            // String condition keys resolve against different context
+            // fields; a missing field (None) never matches, not even "*".
+            let string_ctx: Option<&str> = match key.to_ascii_lowercase().as_str() {
+                "aws:username" => ctx.username.as_deref(),
+                "aws:referer" => ctx.referer.as_deref(),
+                "aws:useragent" => ctx.user_agent.as_deref(),
+                "s3:prefix" => ctx.prefix.as_deref(),
+                "s3:delimiter" => ctx.delimiter.as_deref(),
+                _ => None,
+            };
             let matched = match operator {
-                "StringEquals" => match &ctx.username {
-                    Some(user) => items.iter().any(|v| v.as_str() == Some(user.as_str())),
+                "StringEquals" => match string_ctx {
+                    Some(actual) => items.iter().any(|v| v.as_str() == Some(actual)),
                     None => false,
                 },
-                "StringLike" => match &ctx.username {
-                    Some(user) => items
+                "StringLike" => match string_ctx {
+                    Some(actual) => items
                         .iter()
-                        .any(|v| v.as_str().map(|p| glob_match_like(p, user)).unwrap_or(false)),
+                        .any(|v| v.as_str().map(|p| glob_match_like(p, actual)).unwrap_or(false)),
                     None => false,
                 },
                 "IpAddress" => match ctx.source_ip {
@@ -1609,7 +1770,8 @@ fn string_or_array(v: &Value) -> Option<Vec<String>> {
 }
 
 /// Structural validation of a bucket policy document. Condition blocks
-/// are supported for StringEquals/StringLike (aws:username),
+/// are supported for StringEquals/StringLike (aws:username, aws:Referer,
+/// aws:UserAgent, s3:prefix, s3:delimiter),
 /// IpAddress/NotIpAddress (aws:SourceIp) and Bool (aws:SecureTransport);
 /// any other operator/key/value is rejected rather than silently ignored
 /// (which would widen the grant).
@@ -2214,23 +2376,66 @@ impl AppState {
         Ok(())
     }
 
-    /// SSE data key: generated once and persisted in system_settings so
-    /// encrypted blobs stay readable across restarts. Never rotated here.
-    pub async fn ensure_sse_key(&self) -> anyhow::Result<[u8; 32]> {
+    pub fn sse_active_version(&self) -> i32 {
+        (*self.sse_key_version.read().unwrap()).max(1)
+    }
+
+    fn parse_sse_key_hex(v: &str) -> Option<[u8; 32]> {
+        let bytes = hex::decode(v.trim()).ok()?;
+        if bytes.len() != 32 {
+            return None;
+        }
+        let mut k = [0u8; 32];
+        k.copy_from_slice(&bytes);
+        Some(k)
+    }
+
+    /// Key for one generation: v1 = `sse_key` (fallback `sse_key_old`
+    /// when v1 is no longer active and the legacy row was cleared),
+    /// v>=2 = `sse_key_v{n}`. Retained after rotation so blobs that have
+    /// not been re-encrypted yet stay readable.
+    pub async fn sse_key_for_version(&self, version: i32) -> Option<[u8; 32]> {
+        if version == self.sse_active_version() {
+            if let Some(k) = *self.sse_key.read().unwrap() {
+                return Some(k);
+            }
+        }
+        if version <= 1 {
+            if let Some(k) = self.get_setting("sse_key").await.as_deref().and_then(Self::parse_sse_key_hex) {
+                return Some(k);
+            }
+            return self.get_setting("sse_key_old").await.as_deref().and_then(Self::parse_sse_key_hex);
+        }
+        self.get_setting(&format!("sse_key_v{}", version))
+            .await
+            .as_deref()
+            .and_then(Self::parse_sse_key_hex)
+    }
+
+    /// Active SSE data key + generation. v1 is generated once and
+    /// persisted in system_settings `sse_key`; after POST
+    /// /api/admin/sse/rotate the active key is `sse_key_v{n}` and new
+    /// writes use it immediately, while old blobs decrypt with their
+    /// recorded enc_key_version.
+    pub async fn ensure_sse_key_versioned(&self) -> anyhow::Result<([u8; 32], i32)> {
+        let version = self.sse_active_version();
         {
             let cached = *self.sse_key.read().unwrap();
             if let Some(k) = cached {
-                return Ok(k);
+                return Ok((k, version));
             }
         }
+        if version > 1 {
+            if let Some(k) = self.sse_key_for_version(version).await {
+                *self.sse_key.write().unwrap() = Some(k);
+                return Ok((k, version));
+            }
+            anyhow::bail!("active SSE key v{} is missing from system_settings", version);
+        }
         if let Some(existing) = self.get_setting("sse_key").await {
-            if let Ok(bytes) = hex::decode(existing.trim()) {
-                if bytes.len() == 32 {
-                    let mut k = [0u8; 32];
-                    k.copy_from_slice(&bytes);
-                    *self.sse_key.write().unwrap() = Some(k);
-                    return Ok(k);
-                }
+            if let Some(k) = Self::parse_sse_key_hex(&existing) {
+                *self.sse_key.write().unwrap() = Some(k);
+                return Ok((k, 1));
             }
         }
         let candidate = util::random_hex(32);
@@ -2245,21 +2450,32 @@ impl AppState {
             .get_setting("sse_key")
             .await
             .ok_or_else(|| anyhow::anyhow!("failed to persist SSE key"))?;
-        let bytes = hex::decode(stored.trim())?;
-        anyhow::ensure!(bytes.len() == 32, "stored SSE key has wrong length");
-        let mut k = [0u8; 32];
-        k.copy_from_slice(&bytes);
+        let k = Self::parse_sse_key_hex(&stored)
+            .ok_or_else(|| anyhow::anyhow!("stored SSE key has wrong length"))?;
         *self.sse_key.write().unwrap() = Some(k);
-        Ok(k)
+        Ok((k, 1))
+    }
+
+    pub async fn ensure_sse_key(&self) -> anyhow::Result<[u8; 32]> {
+        Ok(self.ensure_sse_key_versioned().await?.0)
     }
 
     /// Encrypt a plaintext temp file into a new temp file:
     /// magic(8) || nonce_prefix(8) || per 1MiB chunk: u32be ct_len || ct.
     /// Chunk nonce = nonce_prefix || u32be counter.
     pub async fn encrypt_file_to_temp(&self, src: &Path) -> anyhow::Result<PathBuf> {
+        let key = self.ensure_sse_key().await?;
+        self.encrypt_file_to_temp_with_key(src, &key).await
+    }
+
+    pub async fn encrypt_file_to_temp_with_key(
+        &self,
+        src: &Path,
+        key: &[u8; 32],
+    ) -> anyhow::Result<PathBuf> {
         use aes_gcm::aead::{Aead, KeyInit};
         use tokio::io::AsyncReadExt;
-        let key = self.ensure_sse_key().await?;
+        let key = *key;
         tokio::fs::create_dir_all(self.tmp_dir()).await?;
         let path = self.tmp_dir().join(format!("enc-{}.tmp", util::random_hex(16)));
         let mut input = tokio::fs::File::open(src).await?;
@@ -2304,6 +2520,53 @@ impl AppState {
         Ok(path)
     }
 
+    /// Decrypt an encrypted blob file to a plaintext temp file with an
+    /// explicit key (SSE rotation / integrity verification).
+    pub async fn decrypt_file_to_temp(
+        &self,
+        src: &Path,
+        key: &[u8; 32],
+    ) -> anyhow::Result<PathBuf> {
+        use aes_gcm::aead::{Aead, KeyInit};
+        use tokio::io::AsyncReadExt;
+        tokio::fs::create_dir_all(self.tmp_dir()).await?;
+        let path = self.tmp_dir().join(format!("dec-{}.tmp", util::random_hex(16)));
+        let mut input = tokio::fs::File::open(src).await?;
+        let mut header = [0u8; 16];
+        input.read_exact(&mut header).await?;
+        anyhow::ensure!(&header[..8] == SSE_MAGIC, "corrupt encrypted blob (bad magic)");
+        let nonce_prefix: [u8; 8] = header[8..16].try_into().unwrap();
+        let mut out = tokio::fs::File::create(&path).await?;
+        let mut counter: u32 = 0;
+        loop {
+            let mut len_buf = [0u8; 4];
+            match input.read_exact(&mut len_buf).await {
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                Err(e) => return Err(e.into()),
+            }
+            let ct_len = u32::from_be_bytes(len_buf) as usize;
+            anyhow::ensure!(ct_len <= SSE_CHUNK + 16, "corrupt encrypted blob (chunk too large)");
+            let mut ct = vec![0u8; ct_len];
+            input.read_exact(&mut ct).await?;
+            let mut nonce = [0u8; 12];
+            nonce[..8].copy_from_slice(&nonce_prefix);
+            nonce[8..].copy_from_slice(&counter.to_be_bytes());
+            counter += 1;
+            let pt = {
+                let cipher = aes_gcm::Aes256Gcm::new(
+                    aes_gcm::Key::<aes_gcm::Aes256Gcm>::from_slice(key),
+                );
+                cipher
+                    .decrypt(aes_gcm::Nonce::from_slice(&nonce), ct.as_ref())
+                    .map_err(|_| anyhow::anyhow!("SSE decrypt failed (wrong key or corrupt blob)"))?
+            };
+            out.write_all(&pt).await?;
+        }
+        out.flush().await?;
+        Ok(path)
+    }
+
     /// Plaintext byte stream for an object (decrypting when needed),
     /// optionally restricted to an inclusive byte range.
     pub async fn object_body_stream(
@@ -2327,7 +2590,10 @@ impl AppState {
         file.read_exact(&mut header).await?;
         anyhow::ensure!(&header[..8] == SSE_MAGIC, "corrupt encrypted blob (bad magic)");
         let nonce_prefix: [u8; 8] = header[8..16].try_into().unwrap();
-        let key = self.ensure_sse_key().await?;
+        let key = match self.sse_key_for_version(meta.enc_key_version).await {
+            Some(k) => k,
+            None => self.ensure_sse_key().await?,
+        };
         let first_chunk = (start as usize) / SSE_CHUNK;
         // Each full chunk on disk: 4-byte len + chunk + 16-byte tag.
         let chunk_disk = (4 + SSE_CHUNK + 16) as u64;
@@ -2418,6 +2684,7 @@ impl AppState {
 
     /// Audit log insert (fire-and-forget; never blocks the operation).
     pub fn audit(&self, action: &str, target: &str, detail: &str) {
+        log_line("info", format!("audit {} {} {}", action, target, detail).trim_end().to_string());
         let (actor, ip) = audit_actor_ip();
         let db = self.db.clone();
         let (action, target, detail) = (action.to_string(), target.to_string(), detail.to_string());
@@ -2435,7 +2702,30 @@ impl AppState {
         });
     }
 
-    /// Webhook notification for put/delete (async, failures only logged).
+    /// One webhook delivery attempt. Ok = 2xx.
+    pub async fn deliver_notification(url: &str, payload: &Value) -> Result<(), String> {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .map_err(|e| format!("webhook client error: {}", e))?;
+        match client.post(url).json(payload).send().await {
+            Ok(resp) if resp.status().is_success() => Ok(()),
+            Ok(resp) => Err(format!("webhook {} -> HTTP {}", url, resp.status())),
+            Err(e) => Err(format!("webhook {} failed: {}", url, e)),
+        }
+    }
+
+    /// Backoff before retry attempt `attempts` (1-based failure count):
+    /// 60s, 120s, 240s, 480s ... capped at 1h. Max 5 attempts total
+    /// (initial try counts as attempt 1 when it lands in the queue).
+    pub fn notification_backoff_secs(attempts: i32) -> i64 {
+        (60i64 << attempts.saturating_sub(1).clamp(0, 6)).min(3600)
+    }
+
+    /// Webhook notification for put/delete (async). Config may carry
+    /// prefix/suffix key filters. A failed first attempt is queued in
+    /// notification_queue and retried with exponential backoff (max 5
+    /// attempts) by the background worker in extra.rs.
     pub async fn notify_event(&self, bucket: &str, event: &str, key: &str, size: i64, etag: &str) {
         let Ok(Some(info)) = self.get_bucket(bucket).await else { return };
         let Some(cfg) = info.notification else { return };
@@ -2451,25 +2741,29 @@ impl AppState {
         if !events.iter().any(|e| e == event) {
             return;
         }
+        let prefix = cfg.get("prefix").and_then(|v| v.as_str()).unwrap_or("");
+        let suffix = cfg.get("suffix").and_then(|v| v.as_str()).unwrap_or("");
+        if !key.starts_with(prefix) || !key.ends_with(suffix) {
+            return;
+        }
         let payload = json!({
             "event": event, "bucket": bucket, "key": key,
             "size": size, "etag": etag, "time": util::iso8601(Utc::now()),
         });
+        let state = self.clone();
+        let (bucket, event, key) = (bucket.to_string(), event.to_string(), key.to_string());
         tokio::spawn(async move {
-            let client = match reqwest::Client::builder()
-                .timeout(Duration::from_secs(10))
-                .build()
-            {
-                Ok(c) => c,
-                Err(e) => {
-                    eprintln!("webhook client error: {}", e);
-                    return;
-                }
-            };
-            match client.post(&url).json(&payload).send().await {
-                Ok(resp) if resp.status().is_success() => {}
-                Ok(resp) => eprintln!("webhook {} -> HTTP {}", url, resp.status()),
-                Err(e) => eprintln!("webhook {} failed: {}", url, e),
+            if let Err(e) = Self::deliver_notification(&url, &payload).await {
+                log_line("warn", format!("notification {} {}/{} failed, queued for retry: {}", event, bucket, key, e));
+                let next = Utc::now() + chrono::Duration::seconds(Self::notification_backoff_secs(1));
+                let _ = sqlx::query(
+                    "INSERT INTO notification_queue(bucket,key,event,url,payload,attempts,next_retry_at,status,last_error) \
+                     VALUES($1,$2,$3,$4,$5,1,$6,'pending',$7)",
+                )
+                .bind(&bucket).bind(&key).bind(&event).bind(&url).bind(&payload)
+                .bind(next).bind(&e)
+                .execute(&state.db)
+                .await;
             }
         });
     }
@@ -2522,10 +2816,27 @@ impl AppState {
                     &target, &meta.key, &tmp, size, &meta.etag, &meta.content_type, &meta.metadata, &opts,
                 ))
                 .await?;
+                // Mark the source version replicated (etag guard so a
+                // newer overwrite in the meantime is not mislabelled).
+                let _ = sqlx::query(
+                    "UPDATE objects SET replicated_at=now() WHERE bucket=$1 AND key=$2 AND etag=$3 AND NOT is_delete_marker",
+                )
+                .bind(&src_bucket).bind(&meta.key).bind(&meta.etag)
+                .execute(&state.db).await;
+                if let Some(vid) = &meta.version_id {
+                    let _ = sqlx::query(
+                        "UPDATE object_versions SET replicated_at=now() WHERE bucket=$1 AND key=$2 AND version_id=$3",
+                    )
+                    .bind(&src_bucket).bind(&meta.key).bind(vid)
+                    .execute(&state.db).await;
+                }
+                state.invalidate_object(&src_bucket, &meta.key).await;
+                log_line("info", format!("replicated {}/{} -> {}", src_bucket, meta.key, target));
                 Ok::<(), anyhow::Error>(())
             }
             .await;
             if let Err(e) = result {
+                log_line("warn", format!("replication {}/{} -> {} failed: {}", src_bucket, meta.key, target, e));
                 eprintln!("replication {}/{} -> {} failed: {}", src_bucket, meta.key, target, e);
             }
         });
@@ -2617,7 +2928,7 @@ pub fn cors_match<'a>(cors: Option<&'a Value>, origin: &str, method: Option<&str
     None
 }
 
-fn crc32(data: &[u8], mut crc: u32) -> u32 {
+pub fn crc32(data: &[u8], mut crc: u32) -> u32 {
     const TABLE: [u32; 256] = {
         let mut table = [0u32; 256];
         let mut i = 0;
@@ -2740,6 +3051,19 @@ pub async fn throttled_download_stream(state: &AppState, stream: ByteStream) -> 
             }
         }
     }))
+}
+
+/// (total_bytes, free_bytes) of the volume holding `path` via statvfs;
+/// free is f_bavail (available to unprivileged users).
+pub fn disk_total_free(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::ffi::OsStrExt;
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) } != 0 {
+        return None;
+    }
+    let block = stat.f_frsize as u64;
+    Some((stat.f_blocks as u64 * block, stat.f_bavail as u64 * block))
 }
 
 /// Filesystem usage of the volume holding `path` via statvfs.

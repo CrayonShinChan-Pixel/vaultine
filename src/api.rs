@@ -21,10 +21,10 @@ pub fn err(status: StatusCode, message: &str) -> Response {
     )
         .into_response()
 }
-fn db_err(e: sqlx::Error) -> Response {
+pub(crate) fn db_err(e: sqlx::Error) -> Response {
     err(StatusCode::INTERNAL_SERVER_ERROR, &format!("database error: {}", e))
 }
-fn any_err(e: anyhow::Error) -> Response {
+pub(crate) fn any_err(e: anyhow::Error) -> Response {
     let msg = format!("{}", e);
     if msg.starts_with("quota exceeded") || msg.starts_with("object locked")
         || msg.starts_with("InvalidObjectState") {
@@ -45,7 +45,7 @@ fn bearer(headers: &HeaderMap) -> Option<String> {
 /// Bucket authorization for REST: admin sees all; a user only their own
 /// buckets. Non-owner access returns 404 (same as a missing bucket) so
 /// other users' bucket names cannot be probed.
-async fn authorize_bucket(
+pub(crate) async fn authorize_bucket(
     state: &AppState,
     user: &UserInfo,
     name: &str,
@@ -63,7 +63,7 @@ async fn authorize_bucket(
     }
 }
 
-fn require_admin(user: &UserInfo) -> Result<(), Response> {
+pub(crate) fn require_admin(user: &UserInfo) -> Result<(), Response> {
     if user.is_admin() {
         Ok(())
     } else {
@@ -82,7 +82,7 @@ fn policy_allows(user: &UserInfo, action: &str, bucket: &str, key: Option<&str>)
         == store::PolicyDecision::Allow
 }
 
-fn check_iam(user: &UserInfo, action: &str, bucket: &str, key: Option<&str>) -> Result<(), Response> {
+pub(crate) fn check_iam(user: &UserInfo, action: &str, bucket: &str, key: Option<&str>) -> Result<(), Response> {
     if policy_allows(user, action, bucket, key) {
         Ok(())
     } else {
@@ -93,7 +93,7 @@ fn check_iam(user: &UserInfo, action: &str, bucket: &str, key: Option<&str>) -> 
     }
 }
 
-async fn authorize_bucket_action(
+pub(crate) async fn authorize_bucket_action(
     state: &AppState,
     user: &UserInfo,
     name: &str,
@@ -105,7 +105,7 @@ async fn authorize_bucket_action(
     Ok(info)
 }
 
-fn glacier_err(meta: &store::ObjectMeta) -> Response {
+pub(crate) fn glacier_err(meta: &store::ObjectMeta) -> Response {
     err(
         StatusCode::FORBIDDEN,
         &format!(
@@ -350,10 +350,10 @@ pub async fn create_bucket(State(state): State<AppState>, Extension(user): Exten
     if let Err(resp) = check_iam(&user, "s3:CreateBucket", &req.name, None) {
         return resp;
     }
-    if !util::valid_bucket_name(&req.name) {
+    if !util::valid_bucket_name(&req.name) || req.name == "metrics" {
         return err(
             StatusCode::BAD_REQUEST,
-            "invalid bucket name: 3-63 chars, lowercase letters/digits/hyphen/dot, start/end alphanumeric (api/assets/health are reserved)",
+            "invalid bucket name: 3-63 chars, lowercase letters/digits/hyphen/dot, start/end alphanumeric (api/assets/health/metrics are reserved)",
         );
     }
     match sqlx::query("INSERT INTO buckets(name,owner_id) VALUES($1,$2)")
@@ -1992,6 +1992,15 @@ pub async fn settings_json(state: &AppState) -> Value {
         "oidc_redirect_uri": state.get_setting("oidc_redirect_uri").await.unwrap_or_default(),
         "upload_rate_mbps": state.setting_f64("upload_rate_mbps", 0.0).await,
         "download_rate_mbps": state.setting_f64("download_rate_mbps", 0.0).await,
+        "recycle_retention_days": state.setting_i64("recycle_retention_days", 0).await,
+        "integrity_interval_hours": state.setting_i64("integrity_interval_hours", 0).await,
+        "external_backup_endpoint": state.get_setting("external_backup_endpoint").await.unwrap_or_default(),
+        "external_backup_bucket": state.get_setting("external_backup_bucket").await.unwrap_or_default(),
+        "external_backup_access_key": state.get_setting("external_backup_access_key").await.unwrap_or_default(),
+        "external_backup_has_secret": !state.get_setting("external_backup_secret").await.unwrap_or_default().is_empty(),
+        "external_backup_prefix": state.get_setting("external_backup_prefix").await.unwrap_or_default(),
+        "external_backup_region": state.get_setting("external_backup_region").await.filter(|v| !v.is_empty()).unwrap_or_else(|| "us-east-1".to_string()),
+        "external_backup_interval_hours": state.setting_i64("external_backup_interval_hours", 0).await,
     })
 }
 
@@ -2016,6 +2025,15 @@ pub struct SettingsReq {
     oidc_redirect_uri: Option<String>,
     upload_rate_mbps: Option<f64>,
     download_rate_mbps: Option<f64>,
+    recycle_retention_days: Option<i64>,
+    integrity_interval_hours: Option<i64>,
+    external_backup_endpoint: Option<String>,
+    external_backup_bucket: Option<String>,
+    external_backup_access_key: Option<String>,
+    external_backup_secret: Option<String>,
+    external_backup_prefix: Option<String>,
+    external_backup_region: Option<String>,
+    external_backup_interval_hours: Option<i64>,
 }
 
 pub async fn put_settings(
@@ -2088,6 +2106,54 @@ pub async fn put_settings(
     set_num!(req.alert_quota_pct, "alert_quota_pct", 0.0, 100.0);
     set_num!(req.upload_rate_mbps, "upload_rate_mbps", 0.0, 100000.0);
     set_num!(req.download_rate_mbps, "download_rate_mbps", 0.0, 100000.0);
+    set_num!(req.recycle_retention_days, "recycle_retention_days", 0, 3650);
+    set_num!(req.integrity_interval_hours, "integrity_interval_hours", 0, 8760);
+    set_num!(req.external_backup_interval_hours, "external_backup_interval_hours", 0, 8760);
+    if let Some(endpoint) = &req.external_backup_endpoint {
+        let endpoint = endpoint.trim().trim_end_matches('/').to_string();
+        if !endpoint.is_empty() && !(endpoint.starts_with("http://") || endpoint.starts_with("https://")) {
+            return err(StatusCode::BAD_REQUEST, "external_backup_endpoint must start with http:// or https:// or be empty");
+        }
+        if let Err(e) = state.set_setting("external_backup_endpoint", &endpoint).await {
+            return db_err(e);
+        }
+    }
+    if let Some(bucket) = &req.external_backup_bucket {
+        let bucket = bucket.trim().to_string();
+        if !bucket.is_empty() && !util::valid_bucket_name(&bucket) {
+            return err(StatusCode::BAD_REQUEST, "external_backup_bucket must be a valid bucket name or empty");
+        }
+        if let Err(e) = state.set_setting("external_backup_bucket", &bucket).await {
+            return db_err(e);
+        }
+    }
+    for (value, key) in [
+        (&req.external_backup_access_key, "external_backup_access_key"),
+        (&req.external_backup_prefix, "external_backup_prefix"),
+        (&req.external_backup_region, "external_backup_region"),
+    ] {
+        if let Some(v) = value {
+            let v = v.trim().trim_start_matches('/').to_string();
+            if key == "external_backup_prefix" && v.contains("..") {
+                return err(StatusCode::BAD_REQUEST, "external_backup_prefix must not contain ..");
+            }
+            if let Err(e) = state.set_setting(key, &v).await {
+                return db_err(e);
+            }
+        }
+    }
+    if let Some(secret) = &req.external_backup_secret {
+        // Encrypted with the master key; empty clears. Never echoed back
+        // (settings only report external_backup_has_secret).
+        let stored = if secret.is_empty() {
+            String::new()
+        } else {
+            auth::encrypt_secret(&state.master_key, secret)
+        };
+        if let Err(e) = state.set_setting("external_backup_secret", &stored).await {
+            return db_err(e);
+        }
+    }
     if let Some(bucket) = &req.backup_target_bucket {
         let bucket = bucket.trim().to_string();
         if !bucket.is_empty() && !util::valid_bucket_name(&bucket) {
@@ -2751,6 +2817,11 @@ pub async fn put_bucket_config(
     }
     if let Some(rep) = req.replication {
         if let Some(r) = &rep {
+            if let Some(ds) = r.get("delete_sync") {
+                if !ds.is_boolean() {
+                    return err(StatusCode::BAD_REQUEST, "replication.delete_sync must be a boolean");
+                }
+            }
             let target = r.get("target_bucket").and_then(|v| v.as_str()).unwrap_or("");
             if target.is_empty() || target == name {
                 return err(StatusCode::BAD_REQUEST, "replication.target_bucket must be another bucket");
@@ -2799,6 +2870,13 @@ pub async fn put_bucket_config(
             let url = n.get("url").and_then(|v| v.as_str()).unwrap_or("");
             if !(url.starts_with("http://") || url.starts_with("https://")) {
                 return err(StatusCode::BAD_REQUEST, "notification.url must start with http:// or https://");
+            }
+            for field in ["prefix", "suffix"] {
+                if let Some(v) = n.get(field) {
+                    if !v.is_string() {
+                        return err(StatusCode::BAD_REQUEST, &format!("notification.{} must be a string", field));
+                    }
+                }
             }
         }
         if let Err(e) = sqlx::query("UPDATE buckets SET notification=$1 WHERE name=$2")
@@ -4021,20 +4099,22 @@ async fn migration_progress(state: &AppState, job_id: i64, done: i64, errors: &[
 
 async fn upsert_pointer_sql(state: &AppState, m: &store::ObjectMeta) -> anyhow::Result<()> {
     sqlx::query(
-        "INSERT INTO objects(bucket,key,size,etag,content_type,metadata,storage_path,version_id,is_delete_marker,created_at,updated_at,tags,retain_until,legal_hold,encrypted,storage_class,restore_until,acl) \
-         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,now(),$10,$11,$12,$13,$14,$15,$16,$17) \
+        "INSERT INTO objects(bucket,key,size,etag,content_type,metadata,storage_path,version_id,is_delete_marker,created_at,updated_at,tags,retain_until,legal_hold,encrypted,storage_class,restore_until,acl,enc_key_version,replicated_at) \
+         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,now(),$10,$11,$12,$13,$14,$15,$16,$17,$18,$19) \
          ON CONFLICT(bucket,key) DO UPDATE SET size=EXCLUDED.size,etag=EXCLUDED.etag, \
            content_type=EXCLUDED.content_type,metadata=EXCLUDED.metadata, \
            storage_path=EXCLUDED.storage_path,version_id=EXCLUDED.version_id, \
            is_delete_marker=EXCLUDED.is_delete_marker,updated_at=EXCLUDED.updated_at, \
            tags=EXCLUDED.tags,retain_until=EXCLUDED.retain_until,legal_hold=EXCLUDED.legal_hold, \
            encrypted=EXCLUDED.encrypted,storage_class=EXCLUDED.storage_class, \
-           restore_until=EXCLUDED.restore_until,acl=EXCLUDED.acl",
+           restore_until=EXCLUDED.restore_until,acl=EXCLUDED.acl, \
+           enc_key_version=EXCLUDED.enc_key_version,replicated_at=EXCLUDED.replicated_at",
     )
     .bind(&m.bucket).bind(&m.key).bind(m.size).bind(&m.etag).bind(&m.content_type)
     .bind(&m.metadata).bind(&m.storage_path).bind(&m.version_id).bind(m.is_delete_marker)
     .bind(m.updated_at).bind(&m.tags).bind(m.retain_until).bind(m.legal_hold)
     .bind(m.encrypted).bind(&m.storage_class).bind(m.restore_until).bind(&m.acl)
+    .bind(m.enc_key_version).bind(m.replicated_at)
     .execute(&state.db)
     .await?;
     Ok(())
@@ -4127,14 +4207,14 @@ async fn run_migration(
         }
         // Synthesized "null" versions for pre-versioning live objects.
         let synth_rows = sqlx::query(
-            "SELECT bucket,key,size,etag,content_type,metadata,storage_path,updated_at,version_id,is_delete_marker,tags,retain_until,legal_hold,encrypted,storage_class,restore_until,acl \
+            "SELECT bucket,key,size,etag,content_type,metadata,storage_path,updated_at,version_id,is_delete_marker,tags,retain_until,legal_hold,encrypted,storage_class,restore_until,acl,enc_key_version,replicated_at \
              FROM objects WHERE bucket=$1 AND version_id IS NULL AND NOT is_delete_marker ORDER BY key",
         )
         .bind(&source)
         .fetch_all(&state.db)
         .await?;
         let version_rows = sqlx::query(
-            "SELECT bucket,key,size,etag,content_type,metadata,storage_path,created_at AS updated_at,version_id,is_delete_marker,tags,retain_until,legal_hold,encrypted,storage_class,restore_until,acl \
+            "SELECT bucket,key,size,etag,content_type,metadata,storage_path,created_at AS updated_at,version_id,is_delete_marker,tags,retain_until,legal_hold,encrypted,storage_class,restore_until,acl,enc_key_version,replicated_at \
              FROM object_versions WHERE bucket=$1 ORDER BY id ASC",
         )
         .bind(&source)
@@ -4170,6 +4250,8 @@ async fn run_migration(
                 restore_until: r.try_get("restore_until").ok().flatten(),
                 acl: r.try_get::<Option<String>, _>("acl").ok().flatten()
                     .unwrap_or_else(|| "private".to_string()),
+                enc_key_version: r.try_get::<Option<i32>, _>("enc_key_version").ok().flatten().unwrap_or(1),
+                replicated_at: r.try_get("replicated_at").ok().flatten(),
             };
             if m.version_id.is_none() {
                 m.version_id = Some("null".to_string());
@@ -4218,6 +4300,12 @@ async fn run_migration(
                     }
                     new_meta.storage_path = rel;
                     new_meta.encrypted = target_encrypt;
+                    new_meta.enc_key_version = if target_encrypt {
+                        state.sse_active_version()
+                    } else {
+                        1
+                    };
+                    new_meta.replicated_at = None;
                 }
                 let old_path: Option<String> = sqlx::query_scalar(
                     "SELECT storage_path FROM object_versions WHERE bucket=$1 AND key=$2 AND version_id=$3",
@@ -4228,20 +4316,22 @@ async fn run_migration(
                 .ok()
                 .flatten();
                 sqlx::query(
-                    "INSERT INTO object_versions(bucket,key,version_id,size,etag,content_type,metadata,storage_path,is_delete_marker,created_at,tags,retain_until,legal_hold,encrypted,storage_class,restore_until,acl) \
-                     VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17) \
+                    "INSERT INTO object_versions(bucket,key,version_id,size,etag,content_type,metadata,storage_path,is_delete_marker,created_at,tags,retain_until,legal_hold,encrypted,storage_class,restore_until,acl,enc_key_version,replicated_at) \
+                     VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19) \
                      ON CONFLICT(bucket,key,version_id) DO UPDATE SET size=EXCLUDED.size,etag=EXCLUDED.etag, \
                        content_type=EXCLUDED.content_type,metadata=EXCLUDED.metadata, \
                        storage_path=EXCLUDED.storage_path,is_delete_marker=EXCLUDED.is_delete_marker, \
                        created_at=EXCLUDED.created_at,tags=EXCLUDED.tags,retain_until=EXCLUDED.retain_until, \
                        legal_hold=EXCLUDED.legal_hold,encrypted=EXCLUDED.encrypted, \
-                       storage_class=EXCLUDED.storage_class,restore_until=EXCLUDED.restore_until,acl=EXCLUDED.acl",
+                       storage_class=EXCLUDED.storage_class,restore_until=EXCLUDED.restore_until,acl=EXCLUDED.acl, \
+                       enc_key_version=EXCLUDED.enc_key_version,replicated_at=EXCLUDED.replicated_at",
                 )
                 .bind(&target).bind(&key).bind(&vid).bind(new_meta.size).bind(&new_meta.etag)
                 .bind(&new_meta.content_type).bind(&new_meta.metadata).bind(&new_meta.storage_path)
                 .bind(new_meta.is_delete_marker).bind(new_meta.updated_at).bind(&new_meta.tags)
                 .bind(new_meta.retain_until).bind(new_meta.legal_hold).bind(new_meta.encrypted)
                 .bind(&new_meta.storage_class).bind(new_meta.restore_until).bind(&new_meta.acl)
+                .bind(new_meta.enc_key_version).bind(new_meta.replicated_at)
                 .execute(&state.db)
                 .await?;
                 if is_latest {
@@ -13947,7 +14037,7 @@ const OPENAPI_JSON: &str = r##"{
       },
       "put": {
         "summary": "修改系统设置",
-        "description": "仅 admin；修改只影响新上传对象，已有对象按原路径读取",
+        "description": "仅 admin；修改只影响新上传对象，已有对象按原路径读取。另支持字段：recycle_retention_days 回收站保留天数（0=不清理）、integrity_interval_hours 定时巡检间隔、external_backup_endpoint/bucket/access_key/secret（加密存、不回显，只报 external_backup_has_secret）/prefix/region/interval_hours 外部增量备份；字段缺省=不变，空字符串清字符串字段",
         "tags": [
           "系统"
         ],
@@ -15660,7 +15750,7 @@ const OPENAPI_JSON: &str = r##"{
         "tags": [
           "桶"
         ],
-        "description": "部分更新：字段缺省=不变，null=清空。quota_bytes/quota_objects 配额；cors 规则数组；website {enabled,index,error}；object_lock_days 默认保留天数；encryption 桶加密开关（仅影响新写入）；replication {enabled,target_bucket,prefix}；notification {url,events:[put,delete]}。",
+        "description": "部分更新：字段缺省=不变，null=清空。quota_bytes/quota_objects 配额；cors 规则数组；website {enabled,index,error}；object_lock_days 默认保留天数；encryption 桶加密开关（仅影响新写入）；replication {enabled,target_bucket,prefix,delete_sync}；notification {url,events:[put,delete],prefix,suffix}（失败入重试队列）。",
         "parameters": [
           {
             "name": "name",
@@ -18348,7 +18438,1920 @@ const OPENAPI_JSON: &str = r##"{
                       }
                 ]
           }
-    }
+    },
+      "/api/buckets/{name}/thumbnail": {
+        "get": {
+          "summary": "图片缩略图",
+          "description": "按宽度等比缩小（不放大），PNG 源输出 PNG、其余输出 JPEG；按 etag+宽度缓存到 data_dir/thumbs。源图上限 64MB。直接返回图片字节（不套信封）。",
+          "parameters": [
+            {
+              "name": "name",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string"
+              },
+              "description": "桶名"
+            },
+            {
+              "name": "key",
+              "in": "query",
+              "required": true,
+              "schema": {
+                "type": "string"
+              },
+              "description": "对象 key"
+            },
+            {
+              "name": "w",
+              "in": "query",
+              "required": false,
+              "schema": {
+                "type": "integer"
+              },
+              "description": "目标宽度 px，默认 320，范围 16-2048"
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "图片字节"
+            },
+            "400": {
+              "description": "参数错误"
+            },
+            "401": {
+              "description": "未登录或 session 失效"
+            },
+            "403": {
+              "description": "无权限"
+            },
+            "404": {
+              "description": "不存在或无权访问"
+            },
+            "413": {
+              "description": "源图超过 64MB"
+            }
+          },
+          "tags": [
+            "对象"
+          ]
+        }
+      },
+      "/api/buckets/{name}/image-transform": {
+        "post": {
+          "summary": "图片变换（裁剪/压缩/缩放）",
+          "description": "op=crop 需 x/y/width/height；resize 需 width 和/或 height（只给一个等比）；compress 可选 width 下采样+quality 重编码。output_key 缺省为原名加 _transformed 后缀，overwrite=true 时覆盖原对象；目标已存在且未 overwrite 返回 409。保持源格式（GIF 等转 PNG），经 finalize 写入（版本/加密/复制钩子照常）。",
+          "parameters": [
+            {
+              "name": "name",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string"
+              },
+              "description": "桶名"
+            }
+          ],
+          "requestBody": {
+            "required": true,
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "key": {
+                      "type": "string",
+                      "description": "源对象 key"
+                    },
+                    "op": {
+                      "type": "string",
+                      "description": "crop|compress|resize"
+                    },
+                    "x": {
+                      "type": "integer",
+                      "description": "裁剪左上角 x"
+                    },
+                    "y": {
+                      "type": "integer",
+                      "description": "裁剪左上角 y"
+                    },
+                    "width": {
+                      "type": "integer",
+                      "description": "目标/裁剪宽度"
+                    },
+                    "height": {
+                      "type": "integer",
+                      "description": "目标/裁剪高度"
+                    },
+                    "quality": {
+                      "type": "integer",
+                      "description": "JPEG 质量 1-100，compress 默认 70、其余默认 85"
+                    },
+                    "output_key": {
+                      "type": "string",
+                      "description": "输出 key，缺省自动生成"
+                    },
+                    "overwrite": {
+                      "type": "boolean",
+                      "description": "是否覆盖已有输出对象"
+                    }
+                  },
+                  "required": [
+                    "key",
+                    "op"
+                  ]
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "description": "成功",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "type": "object",
+                    "description": "统一返回信封",
+                    "properties": {
+                      "code": {
+                        "type": "integer",
+                        "description": "状态码，0 成功"
+                      },
+                      "message": {
+                        "type": "string",
+                        "description": "提示信息"
+                      },
+                      "data": {
+                        "type": "object",
+                        "description": "业务数据",
+                        "properties": {
+                          "key": {
+                            "description": "输出 key"
+                          },
+                          "etag": {
+                            "description": "新对象 ETag"
+                          },
+                          "size": {
+                            "description": "字节数"
+                          },
+                          "width": {
+                            "description": "输出宽"
+                          },
+                          "height": {
+                            "description": "输出高"
+                          },
+                          "content_type": {
+                            "description": "输出类型"
+                          },
+                          "version_id": {
+                            "description": "版本 ID"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "400": {
+              "description": "参数错误"
+            },
+            "401": {
+              "description": "未登录或 session 失效"
+            },
+            "403": {
+              "description": "无权限"
+            },
+            "404": {
+              "description": "不存在或无权访问"
+            },
+            "409": {
+              "description": "输出已存在"
+            },
+            "413": {
+              "description": "源图超过 64MB"
+            }
+          },
+          "tags": [
+            "对象"
+          ]
+        }
+      },
+      "/api/buckets/{name}/exif": {
+        "get": {
+          "summary": "图片 EXIF 与元信息",
+          "description": "返回格式/尺寸/大小与 EXIF 字段表（kamadak-exif 解析）；无 EXIF 或解析失败时 exif 为空对象，尺寸格式照常返回。",
+          "parameters": [
+            {
+              "name": "name",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string"
+              },
+              "description": "桶名"
+            },
+            {
+              "name": "key",
+              "in": "query",
+              "required": true,
+              "schema": {
+                "type": "string"
+              },
+              "description": "对象 key"
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "成功",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "type": "object",
+                    "description": "统一返回信封",
+                    "properties": {
+                      "code": {
+                        "type": "integer",
+                        "description": "状态码，0 成功"
+                      },
+                      "message": {
+                        "type": "string",
+                        "description": "提示信息"
+                      },
+                      "data": {
+                        "type": "object",
+                        "description": "业务数据",
+                        "properties": {
+                          "key": {
+                            "description": "对象 key"
+                          },
+                          "format": {
+                            "description": "图片格式"
+                          },
+                          "width": {
+                            "description": "宽"
+                          },
+                          "height": {
+                            "description": "高"
+                          },
+                          "size": {
+                            "description": "字节数"
+                          },
+                          "content_type": {
+                            "description": "类型"
+                          },
+                          "exif": {
+                            "description": "EXIF 字段名到值的映射"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "400": {
+              "description": "参数错误"
+            },
+            "401": {
+              "description": "未登录或 session 失效"
+            },
+            "403": {
+              "description": "无权限"
+            },
+            "404": {
+              "description": "不存在或无权访问"
+            }
+          },
+          "tags": [
+            "对象"
+          ]
+        }
+      },
+      "/api/buckets/{name}/content": {
+        "get": {
+          "summary": "在线编辑：读取文本内容",
+          "description": "上限 2MB，超限 413；非 UTF-8 返回 415。",
+          "parameters": [
+            {
+              "name": "name",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string"
+              },
+              "description": "桶名"
+            },
+            {
+              "name": "key",
+              "in": "query",
+              "required": true,
+              "schema": {
+                "type": "string"
+              },
+              "description": "对象 key"
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "成功",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "type": "object",
+                    "description": "统一返回信封",
+                    "properties": {
+                      "code": {
+                        "type": "integer",
+                        "description": "状态码，0 成功"
+                      },
+                      "message": {
+                        "type": "string",
+                        "description": "提示信息"
+                      },
+                      "data": {
+                        "type": "object",
+                        "description": "业务数据",
+                        "properties": {
+                          "content": {
+                            "description": "文本内容"
+                          },
+                          "size": {
+                            "description": "字节数"
+                          },
+                          "etag": {
+                            "description": "ETag"
+                          },
+                          "content_type": {
+                            "description": "类型"
+                          },
+                          "version_id": {
+                            "description": "版本 ID"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "400": {
+              "description": "参数错误"
+            },
+            "401": {
+              "description": "未登录或 session 失效"
+            },
+            "403": {
+              "description": "无权限"
+            },
+            "404": {
+              "description": "不存在或无权访问"
+            },
+            "413": {
+              "description": "超过 2MB"
+            },
+            "415": {
+              "description": "非 UTF-8 文本"
+            }
+          },
+          "tags": [
+            "对象"
+          ]
+        },
+        "put": {
+          "summary": "在线编辑：保存文本内容",
+          "description": "上限 2MB；经 finalize 保存产生新版本，保留原 content_type/metadata/tags/存储级别/ACL；对象不存在时新建 text/plain。",
+          "parameters": [
+            {
+              "name": "name",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string"
+              },
+              "description": "桶名"
+            },
+            {
+              "name": "key",
+              "in": "query",
+              "required": true,
+              "schema": {
+                "type": "string"
+              },
+              "description": "对象 key"
+            }
+          ],
+          "requestBody": {
+            "required": true,
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "content": {
+                      "type": "string",
+                      "description": "完整文本内容"
+                    }
+                  },
+                  "required": [
+                    "content"
+                  ]
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "description": "成功",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "type": "object",
+                    "description": "统一返回信封",
+                    "properties": {
+                      "code": {
+                        "type": "integer",
+                        "description": "状态码，0 成功"
+                      },
+                      "message": {
+                        "type": "string",
+                        "description": "提示信息"
+                      },
+                      "data": {
+                        "type": "object",
+                        "description": "业务数据",
+                        "properties": {
+                          "key": {
+                            "description": "对象 key"
+                          },
+                          "size": {
+                            "description": "字节数"
+                          },
+                          "etag": {
+                            "description": "新 ETag"
+                          },
+                          "version_id": {
+                            "description": "新版本 ID"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "400": {
+              "description": "参数错误"
+            },
+            "401": {
+              "description": "未登录或 session 失效"
+            },
+            "403": {
+              "description": "无权限"
+            },
+            "404": {
+              "description": "不存在或无权访问"
+            },
+            "413": {
+              "description": "超过 2MB"
+            }
+          },
+          "tags": [
+            "对象"
+          ]
+        }
+      },
+      "/api/admin/recycle/cleanup": {
+        "post": {
+          "summary": "手动清理过期回收站（仅 admin）",
+          "description": "按系统设置 recycle_retention_days（0=不清理）彻底删除过期删除标记及其全部版本与 blob；对象锁保护的跳过。后台每小时自动执行。",
+          "responses": {
+            "200": {
+              "description": "成功",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "type": "object",
+                    "description": "统一返回信封",
+                    "properties": {
+                      "code": {
+                        "type": "integer",
+                        "description": "状态码，0 成功"
+                      },
+                      "message": {
+                        "type": "string",
+                        "description": "提示信息"
+                      },
+                      "data": {
+                        "type": "object",
+                        "description": "业务数据",
+                        "properties": {
+                          "cleaned": {
+                            "description": "清理数量"
+                          },
+                          "retention_days": {
+                            "description": "当前保留天数"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "400": {
+              "description": "参数错误"
+            },
+            "401": {
+              "description": "未登录或 session 失效"
+            },
+            "403": {
+              "description": "无权限"
+            },
+            "404": {
+              "description": "不存在或无权访问"
+            }
+          },
+          "tags": [
+            "系统"
+          ]
+        }
+      },
+      "/api/admin/integrity": {
+        "get": {
+          "summary": "最近一次巡检报告（仅 admin）",
+          "description": "report 为最近报告（未跑过为 null），含 interval_hours 与 last_run_at。",
+          "responses": {
+            "200": {
+              "description": "成功",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "type": "object",
+                    "description": "统一返回信封",
+                    "properties": {
+                      "code": {
+                        "type": "integer",
+                        "description": "状态码，0 成功"
+                      },
+                      "message": {
+                        "type": "string",
+                        "description": "提示信息"
+                      },
+                      "data": {
+                        "type": "object",
+                        "description": "业务数据",
+                        "properties": {
+                          "report": {
+                            "description": "巡检报告"
+                          },
+                          "interval_hours": {
+                            "description": "定时巡检间隔小时（0=关）"
+                          },
+                          "last_run_at": {
+                            "description": "上次运行 unix 时间"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "400": {
+              "description": "参数错误"
+            },
+            "401": {
+              "description": "未登录或 session 失效"
+            },
+            "403": {
+              "description": "无权限"
+            },
+            "404": {
+              "description": "不存在或无权访问"
+            }
+          },
+          "tags": [
+            "系统"
+          ]
+        }
+      },
+      "/api/admin/integrity/run": {
+        "post": {
+          "summary": "立即巡检（仅 admin，同步执行）",
+          "description": "校验 objects+object_versions 的 blob 存在/大小/ETag（加密对象解密后重算 ETag，分片 ETag 跳过）；孤儿为 storage_prefix 下无 DB 引用且超过 1 小时的文件，clean_orphans=true 才删除。报告同时存为最近报告；定时由 integrity_interval_hours 控制（只报告不删孤儿）。",
+          "requestBody": {
+            "required": true,
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "clean_orphans": {
+                      "type": "boolean",
+                      "description": "是否删除孤儿文件，默认 false"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "description": "成功",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "type": "object",
+                    "description": "统一返回信封",
+                    "properties": {
+                      "code": {
+                        "type": "integer",
+                        "description": "状态码，0 成功"
+                      },
+                      "message": {
+                        "type": "string",
+                        "description": "提示信息"
+                      },
+                      "data": {
+                        "type": "object",
+                        "description": "业务数据",
+                        "properties": {
+                          "checked": {
+                            "description": "检查的 blob 数"
+                          },
+                          "missing": {
+                            "description": "缺失列表"
+                          },
+                          "missing_count": {
+                            "description": "缺失数"
+                          },
+                          "size_mismatch": {
+                            "description": "大小不符列表"
+                          },
+                          "size_mismatch_count": {
+                            "description": "大小不符数"
+                          },
+                          "etag_mismatch": {
+                            "description": "ETag 不符列表"
+                          },
+                          "etag_mismatch_count": {
+                            "description": "ETag 不符数"
+                          },
+                          "orphans": {
+                            "description": "孤儿文件路径（最多 200）"
+                          },
+                          "orphans_count": {
+                            "description": "孤儿总数"
+                          },
+                          "orphans_cleaned": {
+                            "description": "已删除孤儿数"
+                          },
+                          "duration_ms": {
+                            "description": "耗时毫秒"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "400": {
+              "description": "参数错误"
+            },
+            "401": {
+              "description": "未登录或 session 失效"
+            },
+            "403": {
+              "description": "无权限"
+            },
+            "404": {
+              "description": "不存在或无权访问"
+            }
+          },
+          "tags": [
+            "系统"
+          ]
+        }
+      },
+      "/api/admin/backup/external/run": {
+        "post": {
+          "summary": "外部增量备份立即运行（仅 admin）",
+          "description": "按 external_backup_* 设置把全部 live 对象 SigV4 PUT（path-style）到外部 S3，清单表 external_backup_manifest 比对 etag+size 只传变化对象，目标 key 为 {prefix}/{源桶}/{key}；后台按 external_backup_interval_hours 定时。未配置返回 400。",
+          "responses": {
+            "200": {
+              "description": "成功",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "type": "object",
+                    "description": "统一返回信封",
+                    "properties": {
+                      "code": {
+                        "type": "integer",
+                        "description": "状态码，0 成功"
+                      },
+                      "message": {
+                        "type": "string",
+                        "description": "提示信息"
+                      },
+                      "data": {
+                        "type": "object",
+                        "description": "业务数据",
+                        "properties": {
+                          "uploaded": {
+                            "description": "上传数"
+                          },
+                          "skipped": {
+                            "description": "未变化跳过数"
+                          },
+                          "errors": {
+                            "description": "失败列表"
+                          },
+                          "total": {
+                            "description": "对象总数"
+                          },
+                          "endpoint": {
+                            "description": "目标端点"
+                          },
+                          "bucket": {
+                            "description": "目标桶"
+                          },
+                          "prefix": {
+                            "description": "目标前缀"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "400": {
+              "description": "参数错误"
+            },
+            "401": {
+              "description": "未登录或 session 失效"
+            },
+            "403": {
+              "description": "无权限"
+            },
+            "404": {
+              "description": "不存在或无权访问"
+            }
+          },
+          "tags": [
+            "系统"
+          ]
+        }
+      },
+      "/api/buckets/{name}/restore-zip": {
+        "post": {
+          "summary": "上传 zip 还原到桶",
+          "description": "multipart 字段 file（zip，上限 512MB）与 conflict=skip|overwrite（默认 skip）。自研 central directory 解析，支持 store+deflate，校验 CRC；目录/不安全路径跳过，ZIP64 不支持。逐文件经 finalize 写入。",
+          "parameters": [
+            {
+              "name": "name",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string"
+              },
+              "description": "桶名"
+            }
+          ],
+          "requestBody": {
+            "required": true,
+            "content": {
+              "multipart/form-data": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "file": {
+                      "type": "string",
+                      "format": "binary",
+                      "description": "zip 文件"
+                    },
+                    "conflict": {
+                      "type": "string",
+                      "description": "skip（默认）或 overwrite"
+                    }
+                  },
+                  "required": [
+                    "file"
+                  ]
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "description": "成功",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "type": "object",
+                    "description": "统一返回信封",
+                    "properties": {
+                      "code": {
+                        "type": "integer",
+                        "description": "状态码，0 成功"
+                      },
+                      "message": {
+                        "type": "string",
+                        "description": "提示信息"
+                      },
+                      "data": {
+                        "type": "object",
+                        "description": "业务数据",
+                        "properties": {
+                          "restored": {
+                            "description": "还原数"
+                          },
+                          "skipped": {
+                            "description": "跳过数"
+                          },
+                          "errors": {
+                            "description": "失败列表"
+                          },
+                          "total": {
+                            "description": "条目总数"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "400": {
+              "description": "参数错误"
+            },
+            "401": {
+              "description": "未登录或 session 失效"
+            },
+            "403": {
+              "description": "无权限"
+            },
+            "404": {
+              "description": "不存在或无权访问"
+            },
+            "413": {
+              "description": "zip 超过 512MB"
+            }
+          },
+          "tags": [
+            "对象"
+          ]
+        }
+      },
+      "/api/buckets/{name}/restore-from-object": {
+        "post": {
+          "summary": "从已有 zip 对象还原到桶",
+          "description": "source_bucket/source_key 指向已有 zip 对象，其余同 restore-zip。",
+          "parameters": [
+            {
+              "name": "name",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string"
+              },
+              "description": "桶名"
+            }
+          ],
+          "requestBody": {
+            "required": true,
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "source_bucket": {
+                      "type": "string",
+                      "description": "zip 所在桶"
+                    },
+                    "source_key": {
+                      "type": "string",
+                      "description": "zip 对象 key"
+                    },
+                    "conflict": {
+                      "type": "string",
+                      "description": "skip（默认）或 overwrite"
+                    }
+                  },
+                  "required": [
+                    "source_bucket",
+                    "source_key"
+                  ]
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "description": "成功",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "type": "object",
+                    "description": "统一返回信封",
+                    "properties": {
+                      "code": {
+                        "type": "integer",
+                        "description": "状态码，0 成功"
+                      },
+                      "message": {
+                        "type": "string",
+                        "description": "提示信息"
+                      },
+                      "data": {
+                        "type": "object",
+                        "description": "业务数据",
+                        "properties": {
+                          "restored": {
+                            "description": "还原数"
+                          },
+                          "skipped": {
+                            "description": "跳过数"
+                          },
+                          "errors": {
+                            "description": "失败列表"
+                          },
+                          "total": {
+                            "description": "条目总数"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "400": {
+              "description": "参数错误"
+            },
+            "401": {
+              "description": "未登录或 session 失效"
+            },
+            "403": {
+              "description": "无权限"
+            },
+            "404": {
+              "description": "不存在或无权访问"
+            }
+          },
+          "tags": [
+            "对象"
+          ]
+        }
+      },
+      "/api/admin/sse/rotate": {
+        "post": {
+          "summary": "SSE 密钥轮换（仅 admin）",
+          "description": "生成新密钥存 sse_key_v{n}、旧密钥保留 sse_key_old（历代密钥均保留），新写入立即用新密钥，后台把全部加密 blob 解密后用新密钥重加密并更新 enc_key_version；进行中重复调用返回 409。进度查 /api/admin/sse/status。",
+          "responses": {
+            "200": {
+              "description": "成功",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "type": "object",
+                    "description": "统一返回信封",
+                    "properties": {
+                      "code": {
+                        "type": "integer",
+                        "description": "状态码，0 成功"
+                      },
+                      "message": {
+                        "type": "string",
+                        "description": "提示信息"
+                      },
+                      "data": {
+                        "type": "object",
+                        "description": "业务数据",
+                        "properties": {
+                          "rotating": {
+                            "description": "是否轮换中"
+                          },
+                          "from_version": {
+                            "description": "旧密钥版本"
+                          },
+                          "to_version": {
+                            "description": "新密钥版本"
+                          },
+                          "total": {
+                            "description": "待重加密 blob 数"
+                          },
+                          "done": {
+                            "description": "已完成数"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "400": {
+              "description": "参数错误"
+            },
+            "401": {
+              "description": "未登录或 session 失效"
+            },
+            "403": {
+              "description": "无权限"
+            },
+            "404": {
+              "description": "不存在或无权访问"
+            },
+            "409": {
+              "description": "轮换已在进行"
+            }
+          },
+          "tags": [
+            "系统"
+          ]
+        }
+      },
+      "/api/admin/sse/status": {
+        "get": {
+          "summary": "SSE 轮换状态（仅 admin）",
+          "responses": {
+            "200": {
+              "description": "成功",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "type": "object",
+                    "description": "统一返回信封",
+                    "properties": {
+                      "code": {
+                        "type": "integer",
+                        "description": "状态码，0 成功"
+                      },
+                      "message": {
+                        "type": "string",
+                        "description": "提示信息"
+                      },
+                      "data": {
+                        "type": "object",
+                        "description": "业务数据",
+                        "properties": {
+                          "rotating": {
+                            "description": "是否轮换中"
+                          },
+                          "done": {
+                            "description": "已重加密数"
+                          },
+                          "total": {
+                            "description": "总数"
+                          },
+                          "errors": {
+                            "description": "失败数"
+                          },
+                          "has_key": {
+                            "description": "是否存在当前密钥"
+                          },
+                          "key_version": {
+                            "description": "当前密钥版本"
+                          },
+                          "last_error": {
+                            "description": "最近错误"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "400": {
+              "description": "参数错误"
+            },
+            "401": {
+              "description": "未登录或 session 失效"
+            },
+            "403": {
+              "description": "无权限"
+            },
+            "404": {
+              "description": "不存在或无权访问"
+            }
+          },
+          "tags": [
+            "系统"
+          ]
+        }
+      },
+      "/api/admin/sse/export-key": {
+        "get": {
+          "summary": "导出当前 SSE 密钥（仅 admin）",
+          "description": "返回当前密钥 hex 与警告字段；操作记审计与日志。拿到密钥即可解密全部加密对象，仅限离线备份。",
+          "responses": {
+            "200": {
+              "description": "成功",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "type": "object",
+                    "description": "统一返回信封",
+                    "properties": {
+                      "code": {
+                        "type": "integer",
+                        "description": "状态码，0 成功"
+                      },
+                      "message": {
+                        "type": "string",
+                        "description": "提示信息"
+                      },
+                      "data": {
+                        "type": "object",
+                        "description": "业务数据",
+                        "properties": {
+                          "key_hex": {
+                            "description": "密钥 hex"
+                          },
+                          "key_version": {
+                            "description": "密钥版本"
+                          },
+                          "warning": {
+                            "description": "安全警告"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "400": {
+              "description": "参数错误"
+            },
+            "401": {
+              "description": "未登录或 session 失效"
+            },
+            "403": {
+              "description": "无权限"
+            },
+            "404": {
+              "description": "不存在或无权访问"
+            }
+          },
+          "tags": [
+            "系统"
+          ]
+        }
+      },
+      "/api/batch-jobs": {
+        "get": {
+          "summary": "批量任务列表",
+          "description": "admin 看全部，普通用户只看自己创建的。",
+          "parameters": [
+            {
+              "name": "limit",
+              "in": "query",
+              "required": false,
+              "schema": {
+                "type": "integer"
+              },
+              "description": "条数，默认 50，上限 200"
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "成功",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "type": "object",
+                    "description": "统一返回信封",
+                    "properties": {
+                      "code": {
+                        "type": "integer",
+                        "description": "状态码，0 成功"
+                      },
+                      "message": {
+                        "type": "string",
+                        "description": "提示信息"
+                      },
+                      "data": {
+                        "type": "object",
+                        "description": "业务数据",
+                        "properties": {
+                          "items": {
+                            "description": "任务列表"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "400": {
+              "description": "参数错误"
+            },
+            "401": {
+              "description": "未登录或 session 失效"
+            },
+            "403": {
+              "description": "无权限"
+            },
+            "404": {
+              "description": "不存在或无权访问"
+            }
+          },
+          "tags": [
+            "对象"
+          ]
+        },
+        "post": {
+          "summary": "创建批量任务（异步）",
+          "description": "kind=copy（target_bucket 缺省同桶，目标 key=target_prefix+原 key）|tag（tags 合并到现有标签）|restore（restore_days 开 GLACIER 还原窗口，默认 7 天）。keys 上限 10000，进度查 GET /api/batch-jobs/{id}。",
+          "requestBody": {
+            "required": true,
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "kind": {
+                      "type": "string",
+                      "description": "copy|tag|restore"
+                    },
+                    "bucket": {
+                      "type": "string",
+                      "description": "源桶"
+                    },
+                    "keys": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      },
+                      "description": "对象 key 数组"
+                    },
+                    "target_bucket": {
+                      "type": "string",
+                      "description": "copy 目标桶，缺省同桶"
+                    },
+                    "target_prefix": {
+                      "type": "string",
+                      "description": "copy 目标前缀"
+                    },
+                    "tags": {
+                      "type": "object",
+                      "description": "tag 任务要合并的标签"
+                    },
+                    "restore_days": {
+                      "type": "integer",
+                      "description": "restore 还原窗口天数"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "bucket",
+                    "keys"
+                  ]
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "description": "成功",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "type": "object",
+                    "description": "统一返回信封",
+                    "properties": {
+                      "code": {
+                        "type": "integer",
+                        "description": "状态码，0 成功"
+                      },
+                      "message": {
+                        "type": "string",
+                        "description": "提示信息"
+                      },
+                      "data": {
+                        "type": "object",
+                        "description": "业务数据",
+                        "properties": {
+                          "id": {
+                            "description": "任务 ID"
+                          },
+                          "kind": {
+                            "description": "类型"
+                          },
+                          "status": {
+                            "description": "running"
+                          },
+                          "total": {
+                            "description": "总数"
+                          },
+                          "done": {
+                            "description": "已完成"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "400": {
+              "description": "参数错误"
+            },
+            "401": {
+              "description": "未登录或 session 失效"
+            },
+            "403": {
+              "description": "无权限"
+            },
+            "404": {
+              "description": "不存在或无权访问"
+            }
+          },
+          "tags": [
+            "对象"
+          ]
+        }
+      },
+      "/api/batch-jobs/{id}": {
+        "get": {
+          "summary": "批量任务详情",
+          "parameters": [
+            {
+              "name": "id",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "integer"
+              },
+              "description": "任务 ID"
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "成功",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "type": "object",
+                    "description": "统一返回信封",
+                    "properties": {
+                      "code": {
+                        "type": "integer",
+                        "description": "状态码，0 成功"
+                      },
+                      "message": {
+                        "type": "string",
+                        "description": "提示信息"
+                      },
+                      "data": {
+                        "type": "object",
+                        "description": "业务数据",
+                        "properties": {
+                          "id": {
+                            "description": "任务 ID"
+                          },
+                          "kind": {
+                            "description": "类型"
+                          },
+                          "bucket": {
+                            "description": "源桶"
+                          },
+                          "params": {
+                            "description": "任务参数"
+                          },
+                          "status": {
+                            "description": "running|completed|completed_with_errors"
+                          },
+                          "total": {
+                            "description": "总数"
+                          },
+                          "done": {
+                            "description": "已完成"
+                          },
+                          "errors": {
+                            "description": "失败列表"
+                          },
+                          "error_count": {
+                            "description": "失败数"
+                          },
+                          "created_by": {
+                            "description": "创建者"
+                          },
+                          "created_at": {
+                            "description": "创建时间"
+                          },
+                          "finished_at": {
+                            "description": "完成时间"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "400": {
+              "description": "参数错误"
+            },
+            "401": {
+              "description": "未登录或 session 失效"
+            },
+            "403": {
+              "description": "无权限"
+            },
+            "404": {
+              "description": "不存在或无权访问"
+            }
+          },
+          "tags": [
+            "对象"
+          ]
+        }
+      },
+      "/api/buckets/{name}/replication-status": {
+        "get": {
+          "summary": "对象复制状态",
+          "parameters": [
+            {
+              "name": "name",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string"
+              },
+              "description": "桶名"
+            },
+            {
+              "name": "key",
+              "in": "query",
+              "required": true,
+              "schema": {
+                "type": "string"
+              },
+              "description": "对象 key"
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "成功",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "type": "object",
+                    "description": "统一返回信封",
+                    "properties": {
+                      "code": {
+                        "type": "integer",
+                        "description": "状态码，0 成功"
+                      },
+                      "message": {
+                        "type": "string",
+                        "description": "提示信息"
+                      },
+                      "data": {
+                        "type": "object",
+                        "description": "业务数据",
+                        "properties": {
+                          "replicated": {
+                            "description": "是否已复制成功"
+                          },
+                          "replicated_at": {
+                            "description": "复制成功时间"
+                          },
+                          "target_bucket": {
+                            "description": "复制目标桶"
+                          },
+                          "delete_sync": {
+                            "description": "是否开启删除同步"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "400": {
+              "description": "参数错误"
+            },
+            "401": {
+              "description": "未登录或 session 失效"
+            },
+            "403": {
+              "description": "无权限"
+            },
+            "404": {
+              "description": "不存在或无权访问"
+            }
+          },
+          "tags": [
+            "桶"
+          ]
+        }
+      },
+      "/api/admin/notification-queue": {
+        "get": {
+          "summary": "通知重试队列（仅 admin）",
+          "description": "Webhook 首次投递失败入队，后台指数退避重试（60s 起翻倍，上限 1h），最多 5 次后 status=failed。通知配置支持 prefix/suffix key 过滤。",
+          "parameters": [
+            {
+              "name": "status",
+              "in": "query",
+              "required": false,
+              "schema": {
+                "type": "string"
+              },
+              "description": "pending|done|failed 过滤"
+            },
+            {
+              "name": "limit",
+              "in": "query",
+              "required": false,
+              "schema": {
+                "type": "integer"
+              },
+              "description": "条数，默认 100，上限 500"
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "成功",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "type": "object",
+                    "description": "统一返回信封",
+                    "properties": {
+                      "code": {
+                        "type": "integer",
+                        "description": "状态码，0 成功"
+                      },
+                      "message": {
+                        "type": "string",
+                        "description": "提示信息"
+                      },
+                      "data": {
+                        "type": "object",
+                        "description": "业务数据",
+                        "properties": {
+                          "items": {
+                            "description": "队列条目列表"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "400": {
+              "description": "参数错误"
+            },
+            "401": {
+              "description": "未登录或 session 失效"
+            },
+            "403": {
+              "description": "无权限"
+            },
+            "404": {
+              "description": "不存在或无权访问"
+            }
+          },
+          "tags": [
+            "系统"
+          ]
+        }
+      },
+      "/api/admin/notification-queue/{id}/retry": {
+        "post": {
+          "summary": "立即重试一条通知（仅 admin）",
+          "description": "failed 条目重试会重置 5 次预算。返回更新后的条目。",
+          "parameters": [
+            {
+              "name": "id",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "integer"
+              },
+              "description": "队列条目 ID"
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "成功",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "type": "object",
+                    "description": "统一返回信封",
+                    "properties": {
+                      "code": {
+                        "type": "integer",
+                        "description": "状态码，0 成功"
+                      },
+                      "message": {
+                        "type": "string",
+                        "description": "提示信息"
+                      },
+                      "data": {
+                        "type": "object",
+                        "description": "业务数据",
+                        "properties": {
+                          "id": {
+                            "description": "条目 ID"
+                          },
+                          "status": {
+                            "description": "pending|done|failed"
+                          },
+                          "attempts": {
+                            "description": "已尝试次数"
+                          },
+                          "next_retry_at": {
+                            "description": "下次重试时间"
+                          },
+                          "last_error": {
+                            "description": "最近错误"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "400": {
+              "description": "参数错误"
+            },
+            "401": {
+              "description": "未登录或 session 失效"
+            },
+            "403": {
+              "description": "无权限"
+            },
+            "404": {
+              "description": "不存在或无权访问"
+            }
+          },
+          "tags": [
+            "系统"
+          ]
+        }
+      },
+      "/api/admin/health-detail": {
+        "get": {
+          "summary": "健康详情（仅 admin）",
+          "responses": {
+            "200": {
+              "description": "成功",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "type": "object",
+                    "description": "统一返回信封",
+                    "properties": {
+                      "code": {
+                        "type": "integer",
+                        "description": "状态码，0 成功"
+                      },
+                      "message": {
+                        "type": "string",
+                        "description": "提示信息"
+                      },
+                      "data": {
+                        "type": "object",
+                        "description": "业务数据",
+                        "properties": {
+                          "pg": {
+                            "description": "PostgreSQL 是否可用"
+                          },
+                          "pg_latency_ms": {
+                            "description": "PG 延迟毫秒"
+                          },
+                          "redis": {
+                            "description": "Redis 是否可用"
+                          },
+                          "redis_configured": {
+                            "description": "是否配置 Redis"
+                          },
+                          "disk_total": {
+                            "description": "磁盘总字节"
+                          },
+                          "disk_free": {
+                            "description": "磁盘可用字节"
+                          },
+                          "disk_pct": {
+                            "description": "磁盘使用百分比"
+                          },
+                          "version": {
+                            "description": "版本号"
+                          },
+                          "uptime_secs": {
+                            "description": "运行秒数"
+                          },
+                          "buckets": {
+                            "description": "桶数"
+                          },
+                          "objects": {
+                            "description": "live 对象数"
+                          },
+                          "total_bytes": {
+                            "description": "live 总字节"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "400": {
+              "description": "参数错误"
+            },
+            "401": {
+              "description": "未登录或 session 失效"
+            },
+            "403": {
+              "description": "无权限"
+            },
+            "404": {
+              "description": "不存在或无权访问"
+            }
+          },
+          "tags": [
+            "系统"
+          ]
+        }
+      },
+      "/api/admin/logs": {
+        "get": {
+          "summary": "内存日志（仅 admin）",
+          "description": "内存环形缓冲上限 2000 条，重启丢失；持久历史见审计日志。",
+          "parameters": [
+            {
+              "name": "level",
+              "in": "query",
+              "required": false,
+              "schema": {
+                "type": "string"
+              },
+              "description": "debug|info|warn|error 过滤"
+            },
+            {
+              "name": "limit",
+              "in": "query",
+              "required": false,
+              "schema": {
+                "type": "integer"
+              },
+              "description": "条数，默认 200，上限 2000"
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "成功",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "type": "object",
+                    "description": "统一返回信封",
+                    "properties": {
+                      "code": {
+                        "type": "integer",
+                        "description": "状态码，0 成功"
+                      },
+                      "message": {
+                        "type": "string",
+                        "description": "提示信息"
+                      },
+                      "data": {
+                        "type": "object",
+                        "description": "业务数据",
+                        "properties": {
+                          "items": {
+                            "description": "日志行（time/level/message）"
+                          },
+                          "total_buffered": {
+                            "description": "缓冲总条数"
+                          },
+                          "note": {
+                            "description": "说明"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "400": {
+              "description": "参数错误"
+            },
+            "401": {
+              "description": "未登录或 session 失效"
+            },
+            "403": {
+              "description": "无权限"
+            },
+            "404": {
+              "description": "不存在或无权访问"
+            }
+          },
+          "tags": [
+            "系统"
+          ]
+        }
+      },
+      "/api/admin/update-check": {
+        "get": {
+          "summary": "检查更新（仅 admin，只查不更新）",
+          "description": "查 GitHub repos/nana-2503/vaultine 最新提交；失败时返回 error 字段（仍 200）。构建未注入 VAULTINE_GIT_SHA 时 update_available=false 并在 note 说明。",
+          "responses": {
+            "200": {
+              "description": "成功",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "type": "object",
+                    "description": "统一返回信封",
+                    "properties": {
+                      "code": {
+                        "type": "integer",
+                        "description": "状态码，0 成功"
+                      },
+                      "message": {
+                        "type": "string",
+                        "description": "提示信息"
+                      },
+                      "data": {
+                        "type": "object",
+                        "description": "业务数据",
+                        "properties": {
+                          "current_version": {
+                            "description": "当前版本"
+                          },
+                          "latest_sha": {
+                            "description": "最新提交 SHA"
+                          },
+                          "latest_date": {
+                            "description": "最新提交时间"
+                          },
+                          "html_url": {
+                            "description": "提交页面"
+                          },
+                          "update_available": {
+                            "description": "是否有更新"
+                          },
+                          "error": {
+                            "description": "失败原因（成功时无此字段）"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "400": {
+              "description": "参数错误"
+            },
+            "401": {
+              "description": "未登录或 session 失效"
+            },
+            "403": {
+              "description": "无权限"
+            },
+            "404": {
+              "description": "不存在或无权访问"
+            }
+          },
+          "tags": [
+            "系统"
+          ]
+        }
+      },
+      "/metrics": {
+        "get": {
+          "summary": "Prometheus 指标（公开）",
+          "description": "vaultine_buckets/objects/total_bytes gauge、vaultine_requests_total counter、uptime 与 db_up。文本格式，不套信封，无需登录。",
+          "security": [],
+          "responses": {
+            "200": {
+              "description": "Prometheus 文本指标"
+            }
+          },
+          "tags": [
+            "系统"
+          ]
+        }
+      }
   },
   "components": {
     "securitySchemes": {

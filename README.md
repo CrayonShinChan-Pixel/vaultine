@@ -27,3 +27,14 @@ PORT=9000 DATA_DIR=/opt/object-store/data DIST_DIR=web/dist \
 ```
 
 首次启动自动建表并创建管理员 `admin`（密码随机生成并打印一次，或用 `--reset-admin` 重置）。更新部署不会覆盖数据目录与已有配置。
+
+### Docker Compose（推荐）
+
+仓库根目录自带多阶段 `Dockerfile`（Node 构建前端 + Rust 构建后端 + slim 运行镜像）与 `docker-compose.yml`（app + PostgreSQL 17 + Redis 8，数据卷持久化）：
+
+```bash
+POSTGRES_PASSWORD=换成强密码 docker compose up -d --build
+docker compose logs app | grep ADMIN_PASSWORD   # 首次启动打印一次管理员密码
+```
+
+控制台与 API 在 `http://<host>:9000`，Prometheus 指标在公开的 `GET /metrics`。数据卷：`app-data`（对象 blob 与主密钥文件，`DATA_DIR=/data`）、`pg-data`（元数据）、`redis-data`（缓存）。升级：`docker compose up -d --build` 重建镜像即可，卷内数据与配置不被覆盖；迁移均为幂等 `IF NOT EXISTS`。不用 Compose 时也可单独 `docker build -t vaultine .` 后以 `DATABASE_URL`/`REDIS_URL` 环境变量运行，挂载 `/data` 卷。

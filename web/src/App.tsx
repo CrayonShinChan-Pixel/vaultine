@@ -9,6 +9,7 @@ import {
   BookOpen, Link2, Tags, Globe, Archive, ScrollText, KeySquare, Bell, CopyCheck,
   ScanSearch, Recycle, Share2, ChartColumn, Menu, FolderDown, FolderInput, Move,
   Snowflake, Gauge, Table as TableIcon, Play, ArrowRightLeft, Flame,
+  ArchiveRestore, Keyboard, ListChecks,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from '@/components/ui/card';
@@ -43,6 +44,11 @@ import {
   type FolderOpResult, type MigrateJob, type SelectResult, type ResumeRecord,
 } from '@/lib/api';
 import { cn, fmtSize, fmtNum, fmtDate } from '@/lib/utils';
+import {
+  AdminExtras, BatchJobsDialog, ContextMenu, ImageTools, InlinePreview,
+  ObjectThumb, ReplicationStatusLine, RestoreZipDialog, ShortcutHelpDialog,
+  TextEditor, isImageKey, isTextKey, type ContextMenuItem,
+} from '@/batch3';
 
 /*
  * Visual system (ui-frontend-craft): object browser modelled on MinIO
@@ -1052,6 +1058,16 @@ function BucketPage({ bucket, prefix }: { bucket: string; prefix: string }) {
   const [selectResult, setSelectResult] = React.useState<SelectResult | null>(null);
   const [selectErr, setSelectErr] = React.useState('');
   const [selectBusy, setSelectBusy] = React.useState(false);
+  type DetailTab = 'detail' | 'preview' | 'edit' | 'image' | 'tags' | 'versions' | 'share';
+  const [detailTab, setDetailTab] = React.useState<DetailTab>('detail');
+  const [ctxMenu, setCtxMenu] = React.useState<{ x: number; y: number; obj: ObjectItem } | null>(null);
+  const [dragOverFolder, setDragOverFolder] = React.useState<string | null>(null);
+  const [restoreOpen, setRestoreOpen] = React.useState(false);
+  const [batchJobsOpen, setBatchJobsOpen] = React.useState(false);
+  const [helpOpen, setHelpOpen] = React.useState(false);
+  const [swipe, setSwipe] = React.useState<{ key: string; dx: number } | null>(null);
+  const swipeStart = React.useRef<{ x: number; y: number; key: string; active: boolean } | null>(null);
+  const searchWrapRef = React.useRef<HTMLDivElement>(null);
   const fileRef = React.useRef<HTMLInputElement>(null);
   const resumeFileRef = React.useRef<HTMLInputElement>(null);
   const taskId = React.useRef(0);
@@ -1205,8 +1221,10 @@ function BucketPage({ bucket, prefix }: { bucket: string; prefix: string }) {
     } catch (e) { setNameErr((e as Error).message); } finally { setBusy(false); }
   };
 
-  const openDetail = async (obj: ObjectItem) => {
-    setDetailKey(obj.key); setDetail(null); setDetailErr(''); setTagErr('');
+  const openDetail = async (obj: ObjectItem, tab: DetailTab = 'detail') => {
+    setDetailKey(obj.key); setDetailTab(tab);
+    setPresignKey(obj.key); setPresignUrl(''); setPresignErr('');
+    setDetail(null); setDetailErr(''); setTagErr('');
     setAcl(''); setAclErr(''); setSelectResult(null); setSelectErr('');
     setSelectSql('SELECT * FROM s3object LIMIT 10');
     try {
@@ -1234,6 +1252,9 @@ function BucketPage({ bucket, prefix }: { bucket: string; prefix: string }) {
   const detailExt = (detailKey ?? '').split('.').pop()?.toLowerCase() ?? '';
   const detailSelectable = ['csv', 'json', 'jsonl', 'ndjson'].includes(detailExt)
     || /csv|json/.test(detail?.content_type ?? '');
+  const detailIsImage = !!detailKey && isImageKey(detailKey, detail?.content_type);
+  const detailIsText = !!detailKey && !detailIsImage
+    && isTextKey(detailKey, detail?.content_type);
 
   const doDownload = async (obj: ObjectItem) => {
     setNotice('');
@@ -1292,6 +1313,113 @@ function BucketPage({ bucket, prefix }: { bucket: string; prefix: string }) {
     } catch (e) { setTagErr((e as Error).message); } finally { setBusy(false); }
   };
 
+  // Drag object row onto a folder row (HTML5 drag, desktop).
+  const moveToFolder = async (key: string, folderPrefix: string) => {
+    const base = key.split('/').filter(Boolean).pop() ?? key;
+    const to = `${folderPrefix}${base}`;
+    if (to === key) { setNotice(`「${key}」已在该目录中`); return; }
+    setBusy(true); setErr('');
+    try {
+      await api(`${bucketPath(bucket)}/move`, { method: 'POST', body: { from: key, to } });
+      setNotice(`已移动「${key}」到「${to}」`);
+      await load();
+    } catch (e) { setErr((e as Error).message); } finally { setBusy(false); }
+  };
+  const folderDropProps = (folderPrefix: string) => ({
+    onDragOver: (e: React.DragEvent) => {
+      if (!e.dataTransfer.types.includes('application/x-os-object')) return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = 'move';
+      setDragOverFolder(folderPrefix);
+    },
+    onDragLeave: () => setDragOverFolder((cur) => (cur === folderPrefix ? null : cur)),
+    onDrop: (e: React.DragEvent) => {
+      const key = e.dataTransfer.getData('application/x-os-object');
+      if (!key) return;
+      e.preventDefault();
+      e.stopPropagation();
+      setDragOverFolder(null);
+      void moveToFolder(key, folderPrefix);
+    },
+  });
+
+  const contextItems = (o: ObjectItem): ContextMenuItem[] => [
+    { label: '详情', icon: <Info />, onClick: () => openDetail(o) },
+    { label: '预览', icon: <Eye />, onClick: () => openDetail(o, 'preview') },
+    ...(isTextKey(o.key, o.content_type)
+      ? [{ label: '在线编辑', icon: <Pencil />, onClick: () => openDetail(o, 'edit') }]
+      : []),
+    ...(isImageKey(o.key, o.content_type)
+      ? [{ label: '图片处理 / EXIF', icon: <FileImage />, onClick: () => openDetail(o, 'image') }]
+      : []),
+    { label: '下载', icon: <Download />, onClick: () => doDownload(o) },
+    { label: '复制链接（预签名）', icon: <Link2 />, onClick: () => openDetail(o, 'share') },
+    {
+      label: '重命名 / 移动', icon: <Pencil />,
+      onClick: () => { setNameErr(''); setNameAction({ mode: 'rename', obj: o, value: o.key }); },
+    },
+    {
+      label: '复制', icon: <Copy />,
+      onClick: () => { setNameErr(''); setNameAction({ mode: 'copy', obj: o, value: copyTargetKey(o.key) }); },
+    },
+    ...(versioning !== 'disabled'
+      ? [{ label: '版本历史', icon: <History />, onClick: () => setVersionsKey(o.key) }]
+      : []),
+    { label: '删除', icon: <Trash2 />, danger: true, onClick: () => setDeleting(o) },
+  ];
+
+  // Mobile swipe-left on object rows reveals a delete button.
+  const swipeProps = (o: ObjectItem) => ({
+    onTouchStart: (e: React.TouchEvent) => {
+      const t = e.touches[0];
+      swipeStart.current = { x: t.clientX, y: t.clientY, key: o.key, active: false };
+    },
+    onTouchMove: (e: React.TouchEvent) => {
+      const start = swipeStart.current;
+      if (!start || start.key !== o.key) return;
+      const t = e.touches[0];
+      const dx = t.clientX - start.x;
+      const dy = t.clientY - start.y;
+      if (!start.active) {
+        if (Math.abs(dy) > Math.abs(dx) || dx > -12) return;
+        start.active = true;
+      }
+      setSwipe({ key: o.key, dx: Math.max(-88, Math.min(0, dx)) });
+    },
+    onTouchEnd: () => {
+      const start = swipeStart.current;
+      swipeStart.current = null;
+      if (!start?.active) return;
+      setSwipe((cur) => (cur && cur.key === o.key && cur.dx < -44
+        ? { key: o.key, dx: -88 }
+        : null));
+    },
+  });
+
+  // Keyboard shortcuts (bucket page only; ignored while typing / dialog open).
+  React.useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      const target = e.target as HTMLElement | null;
+      if (target?.closest('input, textarea, select, [contenteditable="true"]')) return;
+      if (document.querySelector('[data-slot="dialog-content"], [data-slot="sheet-content"]')) return;
+      if (e.key === '/') {
+        e.preventDefault();
+        searchWrapRef.current?.querySelector('input')?.focus();
+      } else if (e.key === 'u' || e.key === 'U') {
+        fileRef.current?.click();
+      } else if (e.key === 'r' || e.key === 'R') {
+        load();
+      } else if (e.key === 'Delete' && selected.size > 0) {
+        setBatchDeleting(true);
+      } else if (e.key === '?') {
+        setHelpOpen(true);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [load, selected]);
+
   const folders = data?.folders ?? [];
   // Hide zero-byte folder placeholder objects (key ends with '/').
   const objects = (data?.objects ?? []).filter((o) => !(o.key.endsWith('/') && o.size === 0));
@@ -1323,7 +1451,7 @@ function BucketPage({ bucket, prefix }: { bucket: string; prefix: string }) {
 
       {/* Toolbar */}
       <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center">
-        <div className="relative w-full sm:max-w-xs sm:flex-1">
+        <div ref={searchWrapRef} className="relative w-full sm:max-w-xs sm:flex-1">
           <Search className="text-muted-foreground absolute top-1/2 left-3 size-4 -translate-y-1/2" />
           <Input className="pl-9" placeholder="跨目录搜索对象 key…" value={searchInput}
             onChange={(e) => setSearchInput(e.target.value)} aria-label="搜索对象" />
@@ -1344,6 +1472,11 @@ function BucketPage({ bucket, prefix }: { bucket: string; prefix: string }) {
           <Button variant="outline" onClick={() => { setFolderErr(''); setFolderOpen(true); }}>
             <FolderPlus />新建目录
           </Button>
+          <Button variant="outline" onClick={() => setRestoreOpen(true)}>
+            <ArchiveRestore />从 zip 还原
+          </Button>
+          <Button variant="ghost" size="icon" aria-label="键盘快捷键帮助" title="键盘快捷键（?）"
+            onClick={() => setHelpOpen(true)}><Keyboard /></Button>
           <Button onClick={() => fileRef.current?.click()}><Upload />上传文件</Button>
           <input ref={fileRef} type="file" multiple className="hidden" aria-label="选择要上传的文件"
             onChange={(e) => { if (e.target.files) handleFiles(e.target.files); e.target.value = ''; }} />
@@ -1401,6 +1534,10 @@ function BucketPage({ bucket, prefix }: { bucket: string; prefix: string }) {
               catch (e) { setErr((e as Error).message); } finally { setBusy(false); }
             }}>
             <Archive />打包下载 zip
+          </Button>
+          <Button variant="outline" size="sm" disabled={busy}
+            onClick={() => setBatchJobsOpen(true)}>
+            <ListChecks />批量操作
           </Button>
           <Button variant="outline" size="sm" className="text-destructive" disabled={busy}
             onClick={() => setBatchDeleting(true)}>
@@ -1466,10 +1603,17 @@ function BucketPage({ bucket, prefix }: { bucket: string; prefix: string }) {
       {/* List with drag-drop target */}
       <div
         className="relative"
-        onDragEnter={(e) => { e.preventDefault(); dragDepth.current += 1; setDrag(true); }}
-        onDragOver={(e) => e.preventDefault()}
+        onDragEnter={(e) => {
+          if (!e.dataTransfer.types.includes('Files')) return;
+          e.preventDefault(); dragDepth.current += 1; setDrag(true);
+        }}
+        onDragOver={(e) => { if (e.dataTransfer.types.includes('Files')) e.preventDefault(); }}
         onDragLeave={() => { dragDepth.current -= 1; if (dragDepth.current <= 0) { dragDepth.current = 0; setDrag(false); } }}
-        onDrop={(e) => { e.preventDefault(); dragDepth.current = 0; setDrag(false); handleFiles(e.dataTransfer.files); }}
+        onDrop={(e) => {
+          if (!e.dataTransfer.types.includes('Files')) return;
+          e.preventDefault(); dragDepth.current = 0; setDrag(false);
+          handleFiles(e.dataTransfer.files);
+        }}
       >
         {drag && (
           <div className="bg-accent/80 pointer-events-none absolute inset-0 z-10 flex flex-col items-center justify-center gap-2 rounded-lg border-2 border-dashed border-foreground/50 text-center">
@@ -1507,7 +1651,9 @@ function BucketPage({ bucket, prefix }: { bucket: string; prefix: string }) {
                   </TableHeader>
                   <TableBody>
                     {folders.map((f) => (
-                      <TableRow key={f.prefix}>
+                      <TableRow key={f.prefix} {...folderDropProps(f.prefix)}
+                        className={cn(dragOverFolder === f.prefix
+                          && 'bg-accent outline-2 -outline-offset-2 outline-foreground/40')}>
                         <TableCell className="pl-4" />
                         <TableCell>
                           <button type="button" onClick={() => go(bucketHash(bucket, f.prefix))}
@@ -1574,7 +1720,23 @@ function BucketPage({ bucket, prefix }: { bucket: string; prefix: string }) {
                       </TableRow>
                     ))}
                     {objects.map((o) => (
-                      <TableRow key={o.key}>
+                      <TableRow key={o.key}
+                        draggable
+                        onDragStart={(e) => {
+                          e.dataTransfer.setData('application/x-os-object', o.key);
+                          e.dataTransfer.effectAllowed = 'move';
+                        }}
+                        onDragEnd={() => setDragOverFolder(null)}
+                        onContextMenu={(e) => {
+                          e.preventDefault();
+                          setCtxMenu({ x: e.clientX, y: e.clientY, obj: o });
+                        }}
+                        {...swipeProps(o)}
+                        className={cn('touch-pan-y',
+                          swipe?.key === o.key && 'bg-card relative z-[1]')}
+                        style={swipe?.key === o.key
+                          ? { transform: `translateX(${swipe.dx}px)` }
+                          : undefined}>
                         <TableCell className="pl-4">
                           <input type="checkbox" aria-label={`选择 ${o.key}`}
                             className="size-4.5 cursor-pointer align-middle"
@@ -1584,7 +1746,9 @@ function BucketPage({ bucket, prefix }: { bucket: string; prefix: string }) {
                         <TableCell>
                           <button type="button" onClick={() => openDetail(o)}
                             className="flex min-h-11 cursor-pointer items-center gap-2.5 text-left">
-                            {fileIcon(o.name || o.key)}
+                            {isImageKey(o.key, o.content_type)
+                              ? <ObjectThumb bucket={bucket} objectKey={o.key} />
+                              : fileIcon(o.name || o.key)}
                             <span className="min-w-0">
                               <span className="block max-w-[46vw] truncate font-medium sm:max-w-md">
                                 {search ? o.key : (o.name || o.key)}
@@ -1604,7 +1768,15 @@ function BucketPage({ bucket, prefix }: { bucket: string; prefix: string }) {
                         </TableCell>
                         <TableCell className="text-right tabular-nums">{fmtSize(o.size)}</TableCell>
                         <TableCell className="text-muted-foreground hidden tabular-nums lg:table-cell">{fmtDate(o.last_modified)}</TableCell>
-                        <TableCell className="pr-4">
+                        <TableCell className="relative pr-4">
+                          {swipe?.key === o.key && swipe.dx < 0 && (
+                            <button type="button" aria-label={`删除 ${o.key}`}
+                              onClick={() => { setSwipe(null); setDeleting(o); }}
+                              style={{ width: -swipe.dx, transform: `translateX(${-swipe.dx}px)` }}
+                              className="bg-destructive absolute top-0 right-0 z-10 flex h-full cursor-pointer flex-col items-center justify-center gap-0.5 overflow-hidden text-sm font-medium whitespace-nowrap text-[color:var(--background)]">
+                              <Trash2 className="size-5 shrink-0" />删除
+                            </button>
+                          )}
                           <div className="flex items-center justify-end gap-1">
                             {versioning !== 'disabled' && (
                               <Button variant="ghost" size="icon" aria-label={`查看版本 ${o.key}`} title="版本历史"
@@ -1617,11 +1789,21 @@ function BucketPage({ bucket, prefix }: { bucket: string; prefix: string }) {
                                 <Ellipsis className="size-5" />
                               </DropdownMenuTrigger>
                               <DropdownMenuContent>
-                                <DropdownMenuItem onClick={() => setPreviewKey(o.key)}><Eye />预览</DropdownMenuItem>
+                                <DropdownMenuItem onClick={() => openDetail(o, 'preview')}><Eye />预览</DropdownMenuItem>
                                 <DropdownMenuItem onClick={() => openDetail(o)}><Info />详情</DropdownMenuItem>
-                                <DropdownMenuItem onClick={() => {
-                                  setPresignKey(o.key); setPresignUrl(''); setPresignErr('');
-                                }}><Link2 />预签名链接</DropdownMenuItem>
+                                {isTextKey(o.key, o.content_type) && (
+                                  <DropdownMenuItem onClick={() => openDetail(o, 'edit')}>
+                                    <Pencil />在线编辑
+                                  </DropdownMenuItem>
+                                )}
+                                {isImageKey(o.key, o.content_type) && (
+                                  <DropdownMenuItem onClick={() => openDetail(o, 'image')}>
+                                    <FileImage />图片处理 / EXIF
+                                  </DropdownMenuItem>
+                                )}
+                                <DropdownMenuItem onClick={() => openDetail(o, 'share')}>
+                                  <Link2 />预签名链接
+                                </DropdownMenuItem>
                                 {versioning !== 'disabled' && (
                                   <DropdownMenuItem onClick={() => setVersionsKey(o.key)}><History />版本历史</DropdownMenuItem>
                                 )}
@@ -1709,273 +1891,379 @@ function BucketPage({ bucket, prefix }: { bucket: string; prefix: string }) {
         </DialogContent>
       </Dialog>
 
-      {/* Detail */}
-      <Dialog open={!!detailKey} onOpenChange={(o) => !o && setDetailKey(null)}>
-        <DialogContent className="sm:max-w-xl">
-          <DialogHeader>
-            <DialogTitle className="pr-8 break-all">{detailKey}</DialogTitle>
-            <DialogDescription>对象详情</DialogDescription>
-          </DialogHeader>
-          {detailErr && <p role="alert" className="text-destructive text-sm">{detailErr}</p>}
-          {!detail && !detailErr && (
-            <p className="text-muted-foreground flex items-center gap-2 text-sm">
-              <LoaderCircle className="size-4 animate-spin" />加载详情…
-            </p>
-          )}
-          {detail && (
-            <dl className="space-y-2.5 text-[15px]">
-              {[
-                ['大小', `${fmtSize(detail.size)}（${fmtNum(detail.size)} B）`],
-                ['类型', detail.content_type || '—'],
-                ['修改时间', fmtDate(detail.last_modified)],
-              ].map(([k, v]) => (
-                <div key={k} className="flex gap-3">
-                  <dt className="text-muted-foreground w-20 shrink-0">{k}</dt>
-                  <dd className="min-w-0 flex-1 break-all tabular-nums">{v}</dd>
-                </div>
-              ))}
-              <div className="flex items-start gap-3">
-                <dt className="text-muted-foreground w-20 shrink-0 pt-1.5">ETag</dt>
-                <dd className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
-                  <span className="min-w-0 flex-1 font-mono text-sm break-all">{detail.etag || '—'}</span>
-                  {detail.etag && <CopyBtn text={detail.etag} />}
-                </dd>
-              </div>
-              {(detail.encrypted || detail.legal_hold || detail.retain_until) && (
-                <div className="flex flex-wrap items-center gap-1.5">
-                  {detail.encrypted && <Badge variant="secondary">SSE 已加密</Badge>}
-                  {detail.legal_hold && <Badge variant="destructive">法律保全中</Badge>}
-                  {detail.retain_until && (
-                    <Badge variant="outline">保留至 {fmtDate(detail.retain_until)}</Badge>
-                  )}
-                </div>
-              )}
-              {detail.metadata && Object.keys(detail.metadata).length > 0 && (
-                <div className="flex gap-3">
-                  <dt className="text-muted-foreground w-20 shrink-0">元数据</dt>
-                  <dd className="min-w-0 flex-1 space-y-1">
-                    {Object.entries(detail.metadata).map(([k, v]) => (
-                      <p key={k} className="font-mono text-sm break-all">{k}: {String(v)}</p>
-                    ))}
-                  </dd>
-                </div>
-              )}
-            </dl>
-          )}
-          {detail && (
-            <div className="space-y-2">
-              <p className="flex items-center gap-1.5 text-sm font-medium"><Tags className="size-4" />标签</p>
-              {tagDraft.map((t, i) => (
-                <div key={i} className="flex items-center gap-2">
-                  <Input aria-label="标签键" placeholder="键" value={t.k} className="flex-1"
-                    onChange={(e) => setTagDraft((x) => x.map((y, j) => (j === i ? { ...y, k: e.target.value } : y)))} />
-                  <Input aria-label="标签值" placeholder="值" value={t.v} className="flex-1"
-                    onChange={(e) => setTagDraft((x) => x.map((y, j) => (j === i ? { ...y, v: e.target.value } : y)))} />
-                  <Button variant="ghost" size="icon" aria-label="删除标签"
-                    onClick={() => setTagDraft((x) => x.filter((_, j) => j !== i))}><Trash2 /></Button>
-                </div>
-              ))}
-              {tagErr && <p role="alert" className="text-destructive text-sm">{tagErr}</p>}
-              <div className="flex flex-wrap gap-2">
-                <Button variant="outline" size="sm" disabled={tagDraft.length >= 10}
-                  onClick={() => setTagDraft((x) => [...x, { k: '', v: '' }])}>
-                  <Plus />添加标签
-                </Button>
-                <Button size="sm" disabled={busy} onClick={saveTags}>
-                  {busy && <LoaderCircle className="animate-spin" />}保存标签
-                </Button>
-              </div>
-            </div>
-          )}
-          {detail && (
-            <div className="space-y-2.5 border-t pt-3">
-              <p className="flex flex-wrap items-center gap-2 text-sm font-medium">
-                <Snowflake className="size-4" />存储类型
-                <StorageClassBadge sc={detail.storage_class} restored={detailRestored} always />
-                {detail.storage_class && (
-                  <span className="text-muted-foreground font-mono text-sm">{detail.storage_class}</span>
-                )}
-              </p>
-              {detailArchived && !detailRestored && (
-                <p className="text-muted-foreground text-sm leading-relaxed">
-                  归档对象不能直接下载/预览，需先解冻（生成临时副本），解冻有效期内可正常下载。
-                </p>
-              )}
-              {detailArchived && detailRestored && (
-                <p className="text-muted-foreground text-sm leading-relaxed">
-                  已解冻，可正常下载
-                  {(detail.restored_until ?? detail.restore_expires_at)
-                    ? <>，有效期至 {fmtDate(detail.restored_until ?? detail.restore_expires_at)}</>
-                    : null}。
-                </p>
-              )}
-              <div className="flex flex-wrap items-end gap-2">
-                {!detailArchived && (
-                  <Button variant="outline" size="sm" disabled={busy} onClick={async () => {
-                    if (!detailKey) return;
-                    setBusy(true); setDetailErr('');
-                    try {
-                      await api(`${bucketPath(bucket)}/storage-class`, {
-                        method: 'PUT', body: { key: detailKey, storage_class: 'GLACIER' },
-                      });
-                      await reloadDetail(); await load();
-                      setNotice(`「${detailKey}」已转入归档存储`);
-                    } catch (e) { setDetailErr((e as Error).message); }
-                    finally { setBusy(false); }
-                  }}><Snowflake />转归档</Button>
-                )}
-                {detailArchived && (
-                  <Button variant="outline" size="sm" disabled={busy} onClick={async () => {
-                    if (!detailKey) return;
-                    setBusy(true); setDetailErr('');
-                    try {
-                      await api(`${bucketPath(bucket)}/storage-class`, {
-                        method: 'PUT', body: { key: detailKey, storage_class: 'STANDARD' },
-                      });
-                      await reloadDetail(); await load();
-                      setNotice(`「${detailKey}」已转回标准存储`);
-                    } catch (e) { setDetailErr((e as Error).message); }
-                    finally { setBusy(false); }
-                  }}><Archive />转标准</Button>
-                )}
-                {detailArchived && !detailRestored && (
-                  <>
-                    <div className="space-y-1.5">
-                      <label htmlFor="restore-days" className="text-sm font-medium">解冻有效期（天）</label>
-                      <Input id="restore-days" type="number" min={1} max={365} value={restoreDays}
-                        className="w-28" onChange={(e) => setRestoreDays(e.target.value)} />
-                    </div>
-                    <Button size="sm" disabled={busy} onClick={async () => {
-                      if (!detailKey) return;
-                      const days = Number.parseInt(restoreDays, 10);
-                      if (!Number.isInteger(days) || days < 1 || days > 365) {
-                        setDetailErr('解冻有效期须为 1–365 天');
-                        return;
-                      }
-                      setBusy(true); setDetailErr('');
-                      try {
-                        await api(`${bucketPath(bucket)}/restore`, {
-                          method: 'POST', body: { key: detailKey, days },
-                        });
-                        await reloadDetail(); await load();
-                        setNotice(`「${detailKey}」已解冻，有效期 ${days} 天`);
-                      } catch (e) { setDetailErr((e as Error).message); }
-                      finally { setBusy(false); }
-                    }}><Flame />解冻</Button>
-                  </>
-                )}
-              </div>
-            </div>
-          )}
-          {detail && (
-            <div className="space-y-2.5 border-t pt-3">
-              <p className="flex flex-wrap items-center gap-2 text-sm font-medium">
-                <Lock className="size-4" />对象 ACL
-                {acl && <Badge variant={acl === 'private' ? 'outline' : 'secondary'}>{acl}</Badge>}
-              </p>
-              <FormSelect id="object-acl" label="访问权限" value={aclDraft}
-                onChange={setAclDraft}
-                options={[
-                  { value: 'private', label: '私有（仅所有者与管理员）' },
-                  { value: 'public-read', label: '公开读（任何人可下载）' },
-                  { value: 'public-read-write', label: '公开读写（任何人可下载与覆盖）' },
-                  ...(!['private', 'public-read', 'public-read-write'].includes(aclDraft)
-                    ? [{ value: aclDraft, label: `当前值：${aclDraft}` }] : []),
-                ]}
-                hint={aclDraft === 'private'
-                  ? '私有：只有桶所有者、管理员与持有密钥者可访问。'
-                  : '公开意味着任何人无需登录、知道 key 即可访问该对象，公开读写还允许他人覆盖内容，请谨慎。'} />
-              {aclErr && <p role="alert" className="text-destructive text-sm">{aclErr}</p>}
-              <Button size="sm" disabled={busy || aclDraft === acl || (!acl && !!aclErr)}
-                onClick={async () => {
-                if (!detailKey) return;
-                setBusy(true); setAclErr('');
-                try {
-                  await api(`${bucketPath(bucket)}/acl?key=${encodeURIComponent(detailKey)}`, {
-                    method: 'PUT', body: { acl: aclDraft },
-                  });
-                  setAcl(aclDraft);
-                  setNotice(`「${detailKey}」ACL 已更新为 ${aclDraft}`);
-                } catch (e) { setAclErr((e as Error).message); }
-                finally { setBusy(false); }
-              }}>
-                {busy && <LoaderCircle className="animate-spin" />}保存 ACL
-              </Button>
-            </div>
-          )}
-          {detail && detailSelectable && (
-            <div className="space-y-2.5 border-t pt-3">
-              <p className="flex items-center gap-1.5 text-sm font-medium">
-                <TableIcon className="size-4" />S3 Select 试查
-              </p>
-              <p className="text-muted-foreground text-sm leading-relaxed">
-                对 CSV / JSON 对象跑 SQL，只返回匹配的行，不必整文件下载。表名固定为 s3object。
-              </p>
-              <div className="space-y-2">
-                <label htmlFor="select-sql" className="text-sm font-medium">SQL</label>
-                <textarea id="select-sql" value={selectSql} spellCheck={false}
-                  onChange={(e) => setSelectSql(e.target.value)}
-                  className="border-input bg-card focus-visible:border-ring focus-visible:ring-ring/50 min-h-20 w-full rounded-md border px-3 py-2.5 font-mono text-base leading-relaxed outline-none focus-visible:ring-[3px] sm:text-sm" />
-              </div>
-              {selectErr && <p role="alert" className="text-destructive text-sm leading-relaxed">{selectErr}</p>}
-              <Button size="sm" disabled={selectBusy || !selectSql.trim()} onClick={async () => {
-                if (!detailKey) return;
-                setSelectBusy(true); setSelectErr(''); setSelectResult(null);
-                try {
-                  setSelectResult(await api<SelectResult>(`${bucketPath(bucket)}/select`, {
-                    method: 'POST', body: { key: detailKey, sql: selectSql.trim() },
-                  }));
-                } catch (e) { setSelectErr((e as Error).message); }
-                finally { setSelectBusy(false); }
-              }}>
-                {selectBusy ? <LoaderCircle className="animate-spin" /> : <Play />}执行查询
-              </Button>
-              {selectResult && (
-                <div className="space-y-2">
-                  <p className="text-muted-foreground text-sm tabular-nums">
-                    返回 {fmtNum(selectResult.row_count ?? selectResult.rows.length)} 行
-                    {selectResult.truncated ? '（结果已截断，请加 LIMIT 或缩小条件）' : ''}
+      {/* Detail: unified right drawer with tabs */}
+      <Sheet open={!!detailKey} onOpenChange={(o) => !o && setDetailKey(null)}>
+        <SheetContent className="sm:max-w-xl">
+          <SheetHeader>
+            <SheetTitle className="pr-8 break-all">{detailKey}</SheetTitle>
+            <SheetDescription>对象详情</SheetDescription>
+          </SheetHeader>
+          <Tabs value={detailTab}
+            onValueChange={(v) => setDetailTab(String(v) as DetailTab)}
+            className="min-h-0 flex-1">
+            <TabsList aria-label="对象详情分类" className="w-full shrink-0 justify-start">
+              <TabsTrigger value="detail"><Info />详情</TabsTrigger>
+              <TabsTrigger value="preview"><Eye />预览</TabsTrigger>
+              {detailIsText && <TabsTrigger value="edit"><Pencil />编辑</TabsTrigger>}
+              {detailIsImage && <TabsTrigger value="image"><FileImage />图片</TabsTrigger>}
+              <TabsTrigger value="tags"><Tags />标签与权限</TabsTrigger>
+              <TabsTrigger value="versions"><History />版本</TabsTrigger>
+              <TabsTrigger value="share"><Link2 />分享</TabsTrigger>
+            </TabsList>
+            <div className="min-h-0 flex-1 overflow-y-auto pr-0.5">
+              <TabsContent value="detail" className="space-y-4 pt-2">
+                {detailErr && <p role="alert" className="text-destructive text-sm leading-relaxed">{detailErr}</p>}
+                {!detail && !detailErr && (
+                  <p className="text-muted-foreground flex items-center gap-2 text-sm">
+                    <LoaderCircle className="size-4 animate-spin" />加载详情…
                   </p>
-                  <div className="max-h-72 overflow-auto rounded-md border">
-                    <Table>
-                      <TableHeader>
-                        <TableRow>
-                          {(selectResult.columns ?? []).map((c, i) => (
-                            <TableHead key={i} className="whitespace-nowrap">{c}</TableHead>
+                )}
+                {detail && (
+                  <dl className="space-y-2.5 text-[15px]">
+                    {[
+                      ['大小', `${fmtSize(detail.size)}（${fmtNum(detail.size)} B）`],
+                      ['类型', detail.content_type || '—'],
+                      ['修改时间', fmtDate(detail.last_modified)],
+                    ].map(([k, v]) => (
+                      <div key={k} className="flex gap-3">
+                        <dt className="text-muted-foreground w-20 shrink-0">{k}</dt>
+                        <dd className="min-w-0 flex-1 break-all tabular-nums">{v}</dd>
+                      </div>
+                    ))}
+                    <div className="flex items-start gap-3">
+                      <dt className="text-muted-foreground w-20 shrink-0 pt-1.5">ETag</dt>
+                      <dd className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+                        <span className="min-w-0 flex-1 font-mono text-sm break-all">{detail.etag || '—'}</span>
+                        {detail.etag && <CopyBtn text={detail.etag} />}
+                      </dd>
+                    </div>
+                    {(detail.encrypted || detail.legal_hold || detail.retain_until) && (
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {detail.encrypted && <Badge variant="secondary">SSE 已加密</Badge>}
+                        {detail.legal_hold && <Badge variant="destructive">法律保全中</Badge>}
+                        {detail.retain_until && (
+                          <Badge variant="outline">保留至 {fmtDate(detail.retain_until)}</Badge>
+                        )}
+                      </div>
+                    )}
+                    {detail.metadata && Object.keys(detail.metadata).length > 0 && (
+                      <div className="flex gap-3">
+                        <dt className="text-muted-foreground w-20 shrink-0">元数据</dt>
+                        <dd className="min-w-0 flex-1 space-y-1">
+                          {Object.entries(detail.metadata).map(([k, v]) => (
+                            <p key={k} className="font-mono text-sm break-all">{k}: {String(v)}</p>
                           ))}
-                        </TableRow>
-                      </TableHeader>
-                      <TableBody>
-                        {(selectResult.rows ?? []).map((row, ri) => (
-                          <TableRow key={ri}>
-                            {(Array.isArray(row) ? row : [row]).map((cell, ci) => (
-                              <TableCell key={ci} className="max-w-64 truncate text-sm whitespace-nowrap"
-                                title={cell == null ? '' : String(cell)}>
-                                {cell == null ? '—' : String(cell)}
-                              </TableCell>
-                            ))}
-                          </TableRow>
-                        ))}
-                      </TableBody>
-                    </Table>
+                        </dd>
+                      </div>
+                    )}
+                  </dl>
+                )}
+                {detailKey && <ReplicationStatusLine bucket={bucket} objectKey={detailKey} />}
+                {detail && (
+                  <div className="space-y-2.5 border-t pt-3">
+                    <p className="flex flex-wrap items-center gap-2 text-sm font-medium">
+                      <Snowflake className="size-4" />存储类型
+                      <StorageClassBadge sc={detail.storage_class} restored={detailRestored} always />
+                      {detail.storage_class && (
+                        <span className="text-muted-foreground font-mono text-sm">{detail.storage_class}</span>
+                      )}
+                    </p>
+                    {detailArchived && !detailRestored && (
+                      <p className="text-muted-foreground text-sm leading-relaxed">
+                        归档对象不能直接下载/预览，需先解冻（生成临时副本），解冻有效期内可正常下载。
+                      </p>
+                    )}
+                    {detailArchived && detailRestored && (
+                      <p className="text-muted-foreground text-sm leading-relaxed">
+                        已解冻，可正常下载
+                        {(detail.restored_until ?? detail.restore_expires_at)
+                          ? <>，有效期至 {fmtDate(detail.restored_until ?? detail.restore_expires_at)}</>
+                          : null}。
+                      </p>
+                    )}
+                    <div className="flex flex-wrap items-end gap-2">
+                      {!detailArchived && (
+                        <Button variant="outline" size="sm" disabled={busy} onClick={async () => {
+                          if (!detailKey) return;
+                          setBusy(true); setDetailErr('');
+                          try {
+                            await api(`${bucketPath(bucket)}/storage-class`, {
+                              method: 'PUT', body: { key: detailKey, storage_class: 'GLACIER' },
+                            });
+                            await reloadDetail(); await load();
+                            setNotice(`「${detailKey}」已转入归档存储`);
+                          } catch (e) { setDetailErr((e as Error).message); }
+                          finally { setBusy(false); }
+                        }}><Snowflake />转归档</Button>
+                      )}
+                      {detailArchived && (
+                        <Button variant="outline" size="sm" disabled={busy} onClick={async () => {
+                          if (!detailKey) return;
+                          setBusy(true); setDetailErr('');
+                          try {
+                            await api(`${bucketPath(bucket)}/storage-class`, {
+                              method: 'PUT', body: { key: detailKey, storage_class: 'STANDARD' },
+                            });
+                            await reloadDetail(); await load();
+                            setNotice(`「${detailKey}」已转回标准存储`);
+                          } catch (e) { setDetailErr((e as Error).message); }
+                          finally { setBusy(false); }
+                        }}><Archive />转标准</Button>
+                      )}
+                      {detailArchived && !detailRestored && (
+                        <>
+                          <div className="space-y-1.5">
+                            <label htmlFor="restore-days" className="text-sm font-medium">解冻有效期（天）</label>
+                            <Input id="restore-days" type="number" min={1} max={365} value={restoreDays}
+                              className="w-28" onChange={(e) => setRestoreDays(e.target.value)} />
+                          </div>
+                          <Button size="sm" disabled={busy} onClick={async () => {
+                            if (!detailKey) return;
+                            const days = Number.parseInt(restoreDays, 10);
+                            if (!Number.isInteger(days) || days < 1 || days > 365) {
+                              setDetailErr('解冻有效期须为 1–365 天');
+                              return;
+                            }
+                            setBusy(true); setDetailErr('');
+                            try {
+                              await api(`${bucketPath(bucket)}/restore`, {
+                                method: 'POST', body: { key: detailKey, days },
+                              });
+                              await reloadDetail(); await load();
+                              setNotice(`「${detailKey}」已解冻，有效期 ${days} 天`);
+                            } catch (e) { setDetailErr((e as Error).message); }
+                            finally { setBusy(false); }
+                          }}><Flame />解冻</Button>
+                        </>
+                      )}
+                    </div>
                   </div>
-                </div>
+                )}
+              </TabsContent>
+
+              <TabsContent value="preview" className="pt-2">
+                {detailTab === 'preview' && detailKey && (
+                  <InlinePreview bucket={bucket} objectKey={detailKey} />
+                )}
+              </TabsContent>
+
+              {detailIsText && (
+                <TabsContent value="edit" className="pt-2">
+                  {detailTab === 'edit' && detailKey && (
+                    <TextEditor bucket={bucket} objectKey={detailKey}
+                      onSaved={async () => { await reloadDetail(); await load(); }} />
+                  )}
+                </TabsContent>
               )}
+
+              {detailIsImage && (
+                <TabsContent value="image" className="pt-2">
+                  {detailTab === 'image' && detailKey && (
+                    <ImageTools bucket={bucket} objectKey={detailKey} onDone={load} />
+                  )}
+                </TabsContent>
+              )}
+
+              <TabsContent value="tags" className="space-y-5 pt-2">
+                {detail && (
+                  <div className="space-y-2">
+                    <p className="flex items-center gap-1.5 text-sm font-medium"><Tags className="size-4" />标签</p>
+                    {tagDraft.map((t, i) => (
+                      <div key={i} className="flex items-center gap-2">
+                        <Input aria-label="标签键" placeholder="键" value={t.k} className="flex-1"
+                          onChange={(e) => setTagDraft((x) => x.map((y, j) => (j === i ? { ...y, k: e.target.value } : y)))} />
+                        <Input aria-label="标签值" placeholder="值" value={t.v} className="flex-1"
+                          onChange={(e) => setTagDraft((x) => x.map((y, j) => (j === i ? { ...y, v: e.target.value } : y)))} />
+                        <Button variant="ghost" size="icon" aria-label="删除标签"
+                          onClick={() => setTagDraft((x) => x.filter((_, j) => j !== i))}><Trash2 /></Button>
+                      </div>
+                    ))}
+                    {tagErr && <p role="alert" className="text-destructive text-sm">{tagErr}</p>}
+                    <div className="flex flex-wrap gap-2">
+                      <Button variant="outline" size="sm" disabled={tagDraft.length >= 10}
+                        onClick={() => setTagDraft((x) => [...x, { k: '', v: '' }])}>
+                        <Plus />添加标签
+                      </Button>
+                      <Button size="sm" disabled={busy} onClick={saveTags}>
+                        {busy && <LoaderCircle className="animate-spin" />}保存标签
+                      </Button>
+                    </div>
+                  </div>
+                )}
+                {detail && (
+                  <div className="space-y-2.5 border-t pt-3">
+                    <p className="flex flex-wrap items-center gap-2 text-sm font-medium">
+                      <Lock className="size-4" />对象 ACL
+                      {acl && <Badge variant={acl === 'private' ? 'outline' : 'secondary'}>{acl}</Badge>}
+                    </p>
+                    <FormSelect id="object-acl" label="访问权限" value={aclDraft}
+                      onChange={setAclDraft}
+                      options={[
+                        { value: 'private', label: '私有（仅所有者与管理员）' },
+                        { value: 'public-read', label: '公开读（任何人可下载）' },
+                        { value: 'public-read-write', label: '公开读写（任何人可下载与覆盖）' },
+                        ...(!['private', 'public-read', 'public-read-write'].includes(aclDraft)
+                          ? [{ value: aclDraft, label: `当前值：${aclDraft}` }] : []),
+                      ]}
+                      hint={aclDraft === 'private'
+                        ? '私有：只有桶所有者、管理员与持有密钥者可访问。'
+                        : '公开意味着任何人无需登录、知道 key 即可访问该对象，公开读写还允许他人覆盖内容，请谨慎。'} />
+                    {aclErr && <p role="alert" className="text-destructive text-sm">{aclErr}</p>}
+                    <Button size="sm" disabled={busy || aclDraft === acl || (!acl && !!aclErr)}
+                      onClick={async () => {
+                      if (!detailKey) return;
+                      setBusy(true); setAclErr('');
+                      try {
+                        await api(`${bucketPath(bucket)}/acl?key=${encodeURIComponent(detailKey)}`, {
+                          method: 'PUT', body: { acl: aclDraft },
+                        });
+                        setAcl(aclDraft);
+                        setNotice(`「${detailKey}」ACL 已更新为 ${aclDraft}`);
+                      } catch (e) { setAclErr((e as Error).message); }
+                      finally { setBusy(false); }
+                    }}>
+                      {busy && <LoaderCircle className="animate-spin" />}保存 ACL
+                    </Button>
+                  </div>
+                )}
+                {detail && (
+                  <div className="space-y-2 border-t pt-3">
+                    <p className="flex items-center gap-1.5 text-sm font-medium">
+                      <ShieldCheck className="size-4" />对象锁
+                    </p>
+                    {detail.legal_hold || detail.retain_until
+                      ? (
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {detail.legal_hold && <Badge variant="destructive">法律保全中，禁止删除/覆盖</Badge>}
+                          {detail.retain_until && (
+                            <Badge variant="outline">保留至 {fmtDate(detail.retain_until)}，保留期内禁止删除/覆盖</Badge>
+                          )}
+                        </div>
+                      )
+                      : (
+                        <p className="text-muted-foreground text-sm leading-relaxed">
+                          该对象未被对象锁锁定。默认保留天数在桶设置「高级 → 对象锁与加密」中配置，
+                          对新写入对象生效。
+                        </p>
+                      )}
+                  </div>
+                )}
+                {detail && detailSelectable && (
+                  <div className="space-y-2.5 border-t pt-3">
+                    <p className="flex items-center gap-1.5 text-sm font-medium">
+                      <TableIcon className="size-4" />S3 Select 试查
+                    </p>
+                    <p className="text-muted-foreground text-sm leading-relaxed">
+                      对 CSV / JSON 对象跑 SQL，只返回匹配的行，不必整文件下载。表名固定为 s3object。
+                    </p>
+                    <div className="space-y-2">
+                      <label htmlFor="select-sql" className="text-sm font-medium">SQL</label>
+                      <textarea id="select-sql" value={selectSql} spellCheck={false}
+                        onChange={(e) => setSelectSql(e.target.value)}
+                        className="border-input bg-card focus-visible:border-ring focus-visible:ring-ring/50 min-h-20 w-full rounded-md border px-3 py-2.5 font-mono text-base leading-relaxed outline-none focus-visible:ring-[3px] sm:text-sm" />
+                    </div>
+                    {selectErr && <p role="alert" className="text-destructive text-sm leading-relaxed">{selectErr}</p>}
+                    <Button size="sm" disabled={selectBusy || !selectSql.trim()} onClick={async () => {
+                      if (!detailKey) return;
+                      setSelectBusy(true); setSelectErr(''); setSelectResult(null);
+                      try {
+                        setSelectResult(await api<SelectResult>(`${bucketPath(bucket)}/select`, {
+                          method: 'POST', body: { key: detailKey, sql: selectSql.trim() },
+                        }));
+                      } catch (e) { setSelectErr((e as Error).message); }
+                      finally { setSelectBusy(false); }
+                    }}>
+                      {selectBusy ? <LoaderCircle className="animate-spin" /> : <Play />}执行查询
+                    </Button>
+                    {selectResult && (
+                      <div className="space-y-2">
+                        <p className="text-muted-foreground text-sm tabular-nums">
+                          返回 {fmtNum(selectResult.row_count ?? selectResult.rows.length)} 行
+                          {selectResult.truncated ? '（结果已截断，请加 LIMIT 或缩小条件）' : ''}
+                        </p>
+                        <div className="max-h-72 overflow-auto rounded-md border">
+                          <Table>
+                            <TableHeader>
+                              <TableRow>
+                                {(selectResult.columns ?? []).map((c, i) => (
+                                  <TableHead key={i} className="whitespace-nowrap">{c}</TableHead>
+                                ))}
+                              </TableRow>
+                            </TableHeader>
+                            <TableBody>
+                              {(selectResult.rows ?? []).map((row, ri) => (
+                                <TableRow key={ri}>
+                                  {(Array.isArray(row) ? row : [row]).map((cell, ci) => (
+                                    <TableCell key={ci} className="max-w-64 truncate text-sm whitespace-nowrap"
+                                      title={cell == null ? '' : String(cell)}>
+                                      {cell == null ? '—' : String(cell)}
+                                    </TableCell>
+                                  ))}
+                                </TableRow>
+                              ))}
+                            </TableBody>
+                          </Table>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </TabsContent>
+
+              <TabsContent value="versions" className="space-y-3 pt-2">
+                <p className="text-muted-foreground text-[15px] leading-relaxed">
+                  {versioning === 'disabled'
+                    ? '本桶未启用版本控制，覆盖与删除不保留历史版本。可在桶设置中启用版本控制。'
+                    : '查看该对象的全部历史版本，可下载、恢复为当前版本或彻底删除单个版本。'}
+                </p>
+                <Button variant="outline" disabled={!detailKey}
+                  onClick={() => detailKey && setVersionsKey(detailKey)}>
+                  <History />打开版本历史
+                </Button>
+              </TabsContent>
+
+              <TabsContent value="share" className="space-y-3 pt-2">
+                <p className="text-muted-foreground text-[15px] leading-relaxed break-all">
+                  为 <span className="font-mono">{detailKey}</span> 生成免登录下载链接（预签名），
+                  有效期内任何人可打开。
+                </p>
+                <div className="space-y-2">
+                  <label htmlFor="presign-hours" className="text-sm font-medium">有效期（小时，1–168）</label>
+                  <Input id="presign-hours" type="number" min={1} max={168} value={presignHours}
+                    className="max-w-40" onChange={(e) => setPresignHours(e.target.value)} />
+                </div>
+                {presignUrl && (
+                  <div className="space-y-2">
+                    <label htmlFor="presign-url" className="text-sm font-medium">链接</label>
+                    <div className="flex items-center gap-2">
+                      <Input id="presign-url" readOnly value={presignUrl} className="flex-1 font-mono text-sm"
+                        onFocus={(e) => e.target.select()} />
+                      <CopyBtn text={presignUrl} label="复制链接" />
+                    </div>
+                  </div>
+                )}
+                {presignErr && <p role="alert" className="text-destructive text-sm">{presignErr}</p>}
+                <Button disabled={busy} onClick={doPresign}>
+                  {busy && <LoaderCircle className="animate-spin" />}生成链接
+                </Button>
+              </TabsContent>
             </div>
-          )}
-          <DialogFooter>
+          </Tabs>
+          <SheetFooter>
             <Button variant="outline" onClick={() => setDetailKey(null)}>关闭</Button>
-            <Button variant="outline" disabled={!detailKey}
-              onClick={() => detailKey && setPreviewKey(detailKey)}><Eye />预览</Button>
             <Button disabled={!detailKey} onClick={() => {
-              if (detailArchived && !detailRestored) { setDetailErr(ARCHIVED_HINT); return; }
+              if (detailArchived && !detailRestored) {
+                setDetailTab('detail');
+                setDetailErr(ARCHIVED_HINT);
+                return;
+              }
               const obj = objects.find((o) => o.key === detailKey);
               if (obj) doDownload(obj);
               else if (detailKey) downloadObject(bucket, detailKey).catch((e) => setErr((e as Error).message));
             }}><Download />下载</Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+          </SheetFooter>
+        </SheetContent>
+      </Sheet>
 
       <ConfirmDialog
         open={!!deleting}
@@ -2071,41 +2359,6 @@ function BucketPage({ bucket, prefix }: { bucket: string; prefix: string }) {
 
       <PreviewDialog bucket={bucket} objectKey={previewKey} onClose={() => setPreviewKey(null)} />
 
-      <Dialog open={!!presignKey} onOpenChange={(o) => !o && setPresignKey(null)}>
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>预签名链接</DialogTitle>
-            <DialogDescription className="text-[15px] leading-relaxed break-all">
-              为 <span className="font-mono">{presignKey}</span> 生成免登录下载链接，有效期内任何人可打开。
-            </DialogDescription>
-          </DialogHeader>
-          <div className="space-y-3">
-            <div className="space-y-2">
-              <label htmlFor="presign-hours" className="text-sm font-medium">有效期（小时，1–168）</label>
-              <Input id="presign-hours" type="number" min={1} max={168} value={presignHours}
-                className="max-w-40" onChange={(e) => setPresignHours(e.target.value)} />
-            </div>
-            {presignUrl && (
-              <div className="space-y-2">
-                <label htmlFor="presign-url" className="text-sm font-medium">链接</label>
-                <div className="flex items-center gap-2">
-                  <Input id="presign-url" readOnly value={presignUrl} className="flex-1 font-mono text-sm"
-                    onFocus={(e) => e.target.select()} />
-                  <CopyBtn text={presignUrl} label="复制链接" />
-                </div>
-              </div>
-            )}
-            {presignErr && <p role="alert" className="text-destructive text-sm">{presignErr}</p>}
-          </div>
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setPresignKey(null)}>关闭</Button>
-            <Button disabled={busy} onClick={doPresign}>
-              {busy && <LoaderCircle className="animate-spin" />}生成链接
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
-
       <Dialog open={!!folderOp} onOpenChange={(o) => !o && !busy && setFolderOp(null)}>
         <DialogContent>
           <DialogHeader>
@@ -2167,6 +2420,18 @@ function BucketPage({ bucket, prefix }: { bucket: string; prefix: string }) {
       <VersionsDialog bucket={bucket} objectKey={versionsKey}
         onClose={() => setVersionsKey(null)}
         onChanged={async (msg) => { setNotice(msg); await load(); }} />
+
+      <RestoreZipDialog bucket={bucket} open={restoreOpen}
+        onClose={() => setRestoreOpen(false)}
+        onDone={async (msg) => { setNotice(msg); await load(); }} />
+      <BatchJobsDialog bucket={bucket} keys={[...selected]} open={batchJobsOpen}
+        onClose={() => setBatchJobsOpen(false)}
+        onCreated={(msg) => setNotice(msg)} />
+      <ShortcutHelpDialog open={helpOpen} onClose={() => setHelpOpen(false)} />
+      {ctxMenu && (
+        <ContextMenu x={ctxMenu.x} y={ctxMenu.y} items={contextItems(ctxMenu.obj)}
+          onClose={() => setCtxMenu(null)} />
+      )}
     </div>
   );
 }
@@ -3796,7 +4061,10 @@ function BucketSettingsPage({ bucket, tab }: { bucket: string; tab: string }) {
   const [repEnabled, setRepEnabled] = React.useState(false);
   const [repTarget, setRepTarget] = React.useState('');
   const [repPrefix, setRepPrefix] = React.useState('');
+  const [repDeleteSync, setRepDeleteSync] = React.useState(false);
   const [hookUrl, setHookUrl] = React.useState('');
+  const [hookPrefix, setHookPrefix] = React.useState('');
+  const [hookSuffix, setHookSuffix] = React.useState('');
   const [hookPut, setHookPut] = React.useState(true);
   const [hookDelete, setHookDelete] = React.useState(true);
   const [invEnabled, setInvEnabled] = React.useState(false);
@@ -3827,7 +4095,10 @@ function BucketSettingsPage({ bucket, tab }: { bucket: string; tab: string }) {
       setRepEnabled(!!cfg.replication && cfg.replication.enabled !== false);
       setRepTarget(cfg.replication?.target_bucket ?? '');
       setRepPrefix(cfg.replication?.prefix ?? '');
+      setRepDeleteSync(!!cfg.replication?.delete_sync);
       setHookUrl(cfg.notification?.url ?? '');
+      setHookPrefix(cfg.notification?.prefix ?? '');
+      setHookSuffix(cfg.notification?.suffix ?? '');
       setHookPut((cfg.notification?.events ?? ['put', 'delete']).includes('put'));
       setHookDelete((cfg.notification?.events ?? ['put', 'delete']).includes('delete'));
       setInvEnabled(!!cfg.inventory && cfg.inventory.enabled !== false);
@@ -4294,7 +4565,8 @@ function BucketSettingsPage({ bucket, tab }: { bucket: string; tab: string }) {
                 <CardHeader>
                   <CardTitle className="flex items-center gap-2 text-base"><CopyCheck className="size-4.5" />复制（Replication）</CardTitle>
                   <CardDescription className="text-[15px] leading-relaxed">
-                    新对象写入后异步复制到目标桶同名 key（可按前缀过滤）；删除不复制，历史对象不回填。
+                    新对象写入后异步复制到目标桶同名 key（可按前缀过滤）；历史对象不回填。
+                    打开「同步删除」后，本桶删除也会删掉目标桶的副本。
                   </CardDescription>
                 </CardHeader>
                 <CardContent className="space-y-3">
@@ -4316,10 +4588,21 @@ function BucketSettingsPage({ bucket, tab }: { bucket: string; tab: string }) {
                         placeholder="空 = 全部对象" onChange={(e) => setRepPrefix(e.target.value)} />
                     </div>
                   </div>
+                  <label className="flex min-h-11 cursor-pointer items-center gap-3 text-[15px] font-medium">
+                    <Switch checked={repDeleteSync} onCheckedChange={setRepDeleteSync}
+                      aria-label="复制同步删除" />
+                    同步删除（delete_sync）
+                    <span className="text-muted-foreground text-sm font-normal">
+                      本桶删对象时一并删除目标桶副本
+                    </span>
+                  </label>
                   <Button disabled={busy === 'replication' || (repEnabled && !repTarget)}
                     onClick={() => saveConfig('replication', {
                       replication: repEnabled
-                        ? { enabled: true, target_bucket: repTarget, prefix: repPrefix.trim() }
+                        ? {
+                          enabled: true, target_bucket: repTarget,
+                          prefix: repPrefix.trim(), delete_sync: repDeleteSync,
+                        }
                         : null,
                     }, repEnabled ? '复制规则已保存' : '复制已停用')}>
                     {busy === 'replication' && <LoaderCircle className="animate-spin" />}保存复制规则
@@ -4348,9 +4631,28 @@ function BucketSettingsPage({ bucket, tab }: { bucket: string; tab: string }) {
                       <Switch checked={hookDelete} onCheckedChange={setHookDelete} aria-label="通知删除事件" />删除（delete）
                     </label>
                   </div>
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <div className="space-y-2">
+                      <label htmlFor="hook-prefix" className="text-sm font-medium">key 前缀过滤（可空）</label>
+                      <Input id="hook-prefix" value={hookPrefix} autoComplete="off" spellCheck={false}
+                        placeholder="如：photos/（空 = 全部）"
+                        onChange={(e) => setHookPrefix(e.target.value)} />
+                    </div>
+                    <div className="space-y-2">
+                      <label htmlFor="hook-suffix" className="text-sm font-medium">key 后缀过滤（可空）</label>
+                      <Input id="hook-suffix" value={hookSuffix} autoComplete="off" spellCheck={false}
+                        placeholder="如：.jpg（空 = 全部）"
+                        onChange={(e) => setHookSuffix(e.target.value)} />
+                    </div>
+                  </div>
                   <Button disabled={busy === 'notification'} onClick={() => saveConfig('notification', {
                     notification: hookUrl.trim()
-                      ? { url: hookUrl.trim(), events: [...(hookPut ? ['put'] : []), ...(hookDelete ? ['delete'] : [])] }
+                      ? {
+                        url: hookUrl.trim(),
+                        events: [...(hookPut ? ['put'] : []), ...(hookDelete ? ['delete'] : [])],
+                        prefix: hookPrefix.trim(),
+                        suffix: hookSuffix.trim(),
+                      }
                       : null,
                   }, hookUrl.trim() ? 'Webhook 已保存' : 'Webhook 已停用')}>
                     {busy === 'notification' && <LoaderCircle className="animate-spin" />}保存 Webhook
@@ -5705,6 +6007,8 @@ function SettingsPage() {
           </Button>
         </CardContent>
       </Card>
+
+      <AdminExtras />
 
       <Card>
         <CardHeader>

@@ -1,0 +1,64 @@
+# Vaultine: app + PostgreSQL + Redis, persistent volumes.
+#   docker compose up -d --build
+# First start prints the generated admin password once:
+#   docker compose logs app | grep ADMIN_PASSWORD
+# Change POSTGRES_PASSWORD (and the matching DATABASE_URL) before
+# exposing this anywhere; object data lives in the app-data volume
+# (DATA_DIR=/data, blobs under /data/objects by default).
+
+services:
+  app:
+    build: .
+    image: vaultine:latest
+    restart: unless-stopped
+    ports:
+      - "9000:9000"
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "9000"
+      DATA_DIR: /data
+      DIST_DIR: /app/web/dist
+      DATABASE_URL: postgres://vaultine:${POSTGRES_PASSWORD:-vaultine}@postgres:5432/vaultine
+      REDIS_URL: redis://redis:6379
+      # MASTER_KEY: set a stable secret to encrypt stored credentials;
+      # when unset a key file is generated under DATA_DIR (.master_key),
+      # which the app-data volume persists.
+    volumes:
+      - app-data:/data
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: vaultine
+      POSTGRES_USER: vaultine
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-vaultine}
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U vaultine -d vaultine"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  redis:
+    image: redis:8-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+volumes:
+  app-data:
+  pg-data:
+  redis-data:

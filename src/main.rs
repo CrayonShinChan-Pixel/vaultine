@@ -1,5 +1,6 @@
 mod api;
 mod auth;
+mod extra;
 mod s3;
 mod store;
 mod util;
@@ -227,6 +228,50 @@ CREATE TABLE IF NOT EXISTS oidc_states(
     state TEXT PRIMARY KEY,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+-- ===== v5 migration (idempotent): image/edit/recycle/integrity/external
+-- backup/zip-restore/SSE rotation/batch/replication-status/notification
+-- queue/health/logs/update-check/metrics =====
+ALTER TABLE objects ADD COLUMN IF NOT EXISTS enc_key_version INT NOT NULL DEFAULT 1;
+ALTER TABLE objects ADD COLUMN IF NOT EXISTS replicated_at TIMESTAMPTZ;
+ALTER TABLE object_versions ADD COLUMN IF NOT EXISTS enc_key_version INT NOT NULL DEFAULT 1;
+ALTER TABLE object_versions ADD COLUMN IF NOT EXISTS replicated_at TIMESTAMPTZ;
+CREATE TABLE IF NOT EXISTS external_backup_manifest(
+    bucket TEXT NOT NULL,
+    key TEXT NOT NULL,
+    etag TEXT NOT NULL,
+    size BIGINT NOT NULL,
+    backed_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY(bucket, key)
+);
+CREATE TABLE IF NOT EXISTS batch_jobs(
+    id BIGSERIAL PRIMARY KEY,
+    kind TEXT NOT NULL,
+    bucket TEXT NOT NULL,
+    params JSONB NOT NULL DEFAULT '{}'::jsonb,
+    status TEXT NOT NULL DEFAULT 'pending',
+    total BIGINT NOT NULL DEFAULT 0,
+    done BIGINT NOT NULL DEFAULT 0,
+    errors JSONB NOT NULL DEFAULT '[]'::jsonb,
+    created_by TEXT NOT NULL DEFAULT '',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    finished_at TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS idx_batch_jobs_created ON batch_jobs(created_at DESC, id DESC);
+CREATE TABLE IF NOT EXISTS notification_queue(
+    id BIGSERIAL PRIMARY KEY,
+    bucket TEXT NOT NULL DEFAULT '',
+    key TEXT NOT NULL DEFAULT '',
+    event TEXT NOT NULL DEFAULT '',
+    url TEXT NOT NULL,
+    payload JSONB NOT NULL DEFAULT '{}'::jsonb,
+    attempts INT NOT NULL DEFAULT 0,
+    next_retry_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    status TEXT NOT NULL DEFAULT 'pending',
+    last_error TEXT NOT NULL DEFAULT '',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_notification_queue_due ON notification_queue(status, next_retry_at);
 "#;
 
 const BACKFILL: &str = r#"
@@ -322,6 +367,12 @@ async fn auth_middleware(
 
 async fn health() -> Response {
     Json(serde_json::json!({"status": "ok"})).into_response()
+}
+
+/// Prometheus request counter (GET /metrics reads it).
+async fn count_requests(req: Request, next: Next) -> Response {
+    store::inc_request_count();
+    next.run(req).await
 }
 
 /// Fallback dispatch: /api (unknown) > static files > S3.
@@ -536,9 +587,27 @@ async fn main() {
     .ok()
     .flatten()
     .unwrap_or_default();
-    let sse_key: Option<[u8; 32]> = sqlx::query_scalar::<_, String>(
-        "SELECT value FROM system_settings WHERE key='sse_key'",
+    // Active SSE key generation: v1 = sse_key, v>=2 = sse_key_v{n}
+    // (sse_key_version records n after a rotation).
+    let sse_key_version: i32 = sqlx::query_scalar::<_, String>(
+        "SELECT value FROM system_settings WHERE key='sse_key_version'",
     )
+    .fetch_optional(&db)
+    .await
+    .ok()
+    .flatten()
+    .and_then(|v| v.trim().parse::<i32>().ok())
+    .filter(|v| *v >= 1)
+    .unwrap_or(1);
+    let sse_setting_key = if sse_key_version > 1 {
+        format!("sse_key_v{}", sse_key_version)
+    } else {
+        "sse_key".to_string()
+    };
+    let sse_key: Option<[u8; 32]> = sqlx::query_scalar::<_, String>(
+        "SELECT value FROM system_settings WHERE key=$1",
+    )
+    .bind(&sse_setting_key)
     .fetch_optional(&db)
     .await
     .ok()
@@ -560,7 +629,19 @@ async fn main() {
         storage_prefix: std::sync::Arc::new(std::sync::RwLock::new(storage_prefix)),
         virtual_host_domain: std::sync::Arc::new(std::sync::RwLock::new(virtual_host_domain)),
         sse_key: std::sync::Arc::new(std::sync::RwLock::new(sse_key)),
+        sse_key_version: std::sync::Arc::new(std::sync::RwLock::new(sse_key_version)),
     };
+    store::touch_start_time();
+    store::log_line(
+        "info",
+        format!(
+            "vaultine {} starting (data_dir={}, dist_dir={}, sse_key_version={})",
+            env!("CARGO_PKG_VERSION"),
+            config.data_dir.display(),
+            config.dist_dir.display(),
+            sse_key_version
+        ),
+    );
 
     // Background lifecycle + incomplete-multipart cleanup.
     {
@@ -619,7 +700,17 @@ async fn main() {
             loop {
                 api::run_inventory_due(&hourly_state).await;
                 api::run_backup_due(&hourly_state).await;
+                // Recycle retention + scheduled integrity/external backup.
+                extra::hourly_maintenance(&hourly_state).await;
                 tokio::time::sleep(Duration::from_secs(3600)).await;
+            }
+        });
+        // Notification webhook retries (exponential backoff, max 5).
+        let notif_state = state.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                extra::process_notification_queue(&notif_state).await;
             }
         });
     }
@@ -740,10 +831,56 @@ async fn main() {
         .route("/api/admin/backup/run", post(api::run_backup))
         .route("/api/admin/alerts/check", post(api::check_alerts_handler))
         .route("/api/admin/audit/export.csv", get(api::export_audit_csv))
+        // v5: image / online edit / recycle / integrity / external backup /
+        // zip restore / SSE rotation / batch / replication status /
+        // notification queue / health / logs / update check
+        .route("/api/buckets/{name}/thumbnail", get(extra::thumbnail))
+        .route("/api/buckets/{name}/image-transform", post(extra::image_transform))
+        .route("/api/buckets/{name}/exif", get(extra::exif_info))
+        .route(
+            "/api/buckets/{name}/content",
+            get(extra::get_content).put(extra::put_content),
+        )
+        .route("/api/admin/recycle/cleanup", post(extra::recycle_cleanup_handler))
+        .route(
+            "/api/admin/integrity",
+            get(extra::integrity_last),
+        )
+        .route("/api/admin/integrity/run", post(extra::integrity_run))
+        .route("/api/admin/backup/external/run", post(extra::external_backup_run))
+        .route("/api/buckets/{name}/restore-zip", post(extra::restore_zip))
+        .route(
+            "/api/buckets/{name}/restore-from-object",
+            post(extra::restore_from_object),
+        )
+        .route("/api/admin/sse/rotate", post(extra::sse_rotate))
+        .route("/api/admin/sse/status", get(extra::sse_status))
+        .route("/api/admin/sse/export-key", get(extra::sse_export_key))
+        .route(
+            "/api/batch-jobs",
+            get(extra::batch_list).post(extra::batch_create),
+        )
+        .route("/api/batch-jobs/{id}", get(extra::batch_get))
+        .route(
+            "/api/buckets/{name}/replication-status",
+            get(extra::replication_status),
+        )
+        .route(
+            "/api/admin/notification-queue",
+            get(extra::notification_queue_list),
+        )
+        .route(
+            "/api/admin/notification-queue/{id}/retry",
+            post(extra::notification_queue_retry),
+        )
+        .route("/api/admin/health-detail", get(extra::health_detail))
+        .route("/api/admin/logs", get(extra::logs_list))
+        .route("/api/admin/update-check", get(extra::update_check))
         .layer(middleware::from_fn_with_state(state.clone(), auth_middleware));
 
     let app = Router::new()
         .route("/health", get(health))
+        .route("/metrics", get(extra::metrics))
         .route("/api/auth/login", post(api::login))
         .route("/api/auth/oidc/config", get(api::oidc_config))
         .route("/api/auth/oidc/login", get(api::oidc_login))
@@ -755,12 +892,14 @@ async fn main() {
         .merge(protected)
         .fallback(fallback)
         .layer(DefaultBodyLimit::disable())
+        .layer(middleware::from_fn(count_requests))
         .with_state(state);
 
     let addr = format!("{}:{}", config.host, config.port);
     let listener = tokio::net::TcpListener::bind(&addr)
         .await
         .unwrap_or_else(|e| panic!("bind {}: {}", addr, e));
+    store::log_line("info", format!("listening on http://{}", addr));
     println!("object-store listening on http://{} (data_dir={}, dist_dir={})",
         addr, config.data_dir.display(), config.dist_dir.display());
     let _ = std::io::stdout().flush();

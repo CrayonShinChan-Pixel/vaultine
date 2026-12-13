@@ -29,6 +29,13 @@ struct Ctx {
     source_ip: Option<std::net::IpAddr>,
     /// aws:SecureTransport for policy Condition (see request_context).
     secure_transport: bool,
+    /// Referer header for policy Condition aws:Referer.
+    referer: Option<String>,
+    /// User-Agent header for policy Condition aws:UserAgent.
+    user_agent: Option<String>,
+    /// True for ListObjects/ListObjectsV2/ListObjectVersions, the only
+    /// operations where s3:prefix / s3:delimiter conditions apply.
+    is_list: bool,
 }
 
 impl Ctx {
@@ -43,6 +50,17 @@ impl Ctx {
             username: self.principal.as_ref().map(|p| p.username.clone()),
             source_ip: self.source_ip,
             secure_transport: self.secure_transport,
+            referer: self.referer.clone(),
+            user_agent: self.user_agent.clone(),
+            // Only listing carries s3:prefix / s3:delimiter; on a list
+            // request an absent parameter is "" (the value policies
+            // match for "list the bucket root"), elsewhere None.
+            prefix: self
+                .is_list
+                .then(|| self.q("prefix").unwrap_or("").to_string()),
+            delimiter: self
+                .is_list
+                .then(|| self.q("delimiter").unwrap_or("").to_string()),
         }
     }
 }
@@ -253,7 +271,44 @@ async fn handle_inner(state: &AppState, req: Request) -> Result<Response, S3Erro
         })
         .collect();
     let (source_ip, secure_transport) = request_context(&parts);
-    let ctx = Ctx { bucket, key, query, principal, source_ip, secure_transport };
+    let header_string = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    };
+    let referer = header_string("referer");
+    let user_agent = header_string("user-agent");
+    // s3:prefix / s3:delimiter are only meaningful on bucket listing;
+    // don't let a stray ?prefix= on another operation satisfy them.
+    let is_list = bucket.is_some()
+        && key.is_none()
+        && method == Method::GET
+        && !query.iter().any(|(k, _)| {
+            matches!(
+                k.as_str(),
+                "location"
+                    | "versioning"
+                    | "policy"
+                    | "lifecycle"
+                    | "cors"
+                    | "website"
+                    | "object-lock"
+                    | "encryption"
+            )
+        });
+    let ctx = Ctx {
+        bucket,
+        key,
+        query,
+        principal,
+        source_ip,
+        secure_transport,
+        referer,
+        user_agent,
+        is_list,
+    };
     let req = Request::from_parts(parts, body);
 
     match (&ctx.bucket, &ctx.key) {
@@ -370,7 +425,7 @@ async fn handle_inner(state: &AppState, req: Request) -> Result<Response, S3Erro
                 } else if ctx.has_q("uploadId") {
                     abort_multipart(state, bucket, key, &ctx).await
                 } else {
-                    delete_object(state, bucket, key, &ctx).await
+                    delete_object(state, bucket, key, &ctx, &headers).await
                 }
             }
             Method::POST => {
@@ -381,7 +436,7 @@ async fn handle_inner(state: &AppState, req: Request) -> Result<Response, S3Erro
                 } else if ctx.has_q("uploads") {
                     create_multipart(state, bucket, key, &ctx, &headers).await
                 } else if ctx.has_q("uploadId") {
-                    complete_multipart(state, bucket, key, &ctx, req).await
+                    complete_multipart(state, bucket, key, &ctx, &headers, req).await
                 } else {
                     Err(S3Error::new(400, "InvalidRequest", "unsupported POST operation"))
                 }
@@ -862,6 +917,290 @@ fn acl_header(headers: &HeaderMap) -> Result<Option<String>, S3Error> {
     }
 }
 
+// ---------- conditional requests ----------
+//
+// If-Match / If-None-Match / If-Modified-Since / If-Unmodified-Since
+// (RFC 9110 §13) on GET/HEAD/PUT/DELETE, destination conditions on
+// CopyObject/CompleteMultipartUpload, and x-amz-copy-source-if-* on
+// CopyObject/UploadPartCopy. Precedence follows RFC 9110 §13.2.2:
+// If-Match (else If-Unmodified-Since), then If-None-Match (else
+// If-Modified-Since); a present If-Match makes If-Unmodified-Since be
+// ignored and a present If-None-Match makes If-Modified-Since be ignored.
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CondMode {
+    /// GET/HEAD object: If-None-Match match / not modified => 304.
+    Read,
+    /// PUT/DELETE/copy destination: failures => 412; If-Modified-Since
+    /// is not evaluated (RFC 9110: ignore it for non-GET/HEAD).
+    Write,
+    /// x-amz-copy-source-if-*: every failure => 412, including
+    /// If-Modified-Since / If-None-Match (no 304 for a copy).
+    CopySource,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CondOutcome {
+    Proceed,
+    NotModified,
+    Failed,
+}
+
+/// All values of a header joined with ", " (a condition may be split
+/// across repeated header lines).
+fn joined_header(headers: &HeaderMap, name: &str) -> Option<String> {
+    let values: Vec<&str> = headers
+        .get_all(name)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .collect();
+    if values.is_empty() {
+        None
+    } else {
+        Some(values.join(", "))
+    }
+}
+
+struct ETagList {
+    star: bool,
+    /// (weak, opaque tag without quotes)
+    tags: Vec<(bool, String)>,
+}
+
+/// Parse an If-Match / If-None-Match value: `*`, or a comma-separated
+/// list of entity tags, each optionally weak (`W/"..."`). Bare unquoted
+/// tags are accepted too (some S3 clients send the ETag verbatim
+/// without quotes). Commas inside a quoted tag do not split the list.
+fn parse_etag_list(raw: &str) -> ETagList {
+    let mut out = ETagList { star: false, tags: Vec::new() };
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i] == b',' || bytes[i].is_ascii_whitespace()) {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i] == b'*' {
+            out.star = true;
+            i += 1;
+            continue;
+        }
+        let mut weak = false;
+        if raw[i..].starts_with("W/") || raw[i..].starts_with("w/") {
+            weak = true;
+            i += 2;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+        }
+        if i < bytes.len() && bytes[i] == b'"' {
+            // Quoted opaque tag; scan to the closing quote.
+            let start = i + 1;
+            let mut end = start;
+            while end < bytes.len() && bytes[end] != b'"' {
+                end += 1;
+            }
+            out.tags.push((weak, raw[start..end].to_string()));
+            i = if end < bytes.len() { end + 1 } else { end };
+        } else {
+            // Bare token up to the next comma/whitespace.
+            let start = i;
+            while i < bytes.len() && bytes[i] != b',' && !bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i > start {
+                out.tags.push((weak, raw[start..i].to_string()));
+            }
+        }
+    }
+    out
+}
+
+/// Normalize a stored ETag for comparison: strip a weak prefix and the
+/// surrounding quotes if present (stored ETags are bare MD5/multipart
+/// digests, but be liberal).
+fn normalize_etag(etag: &str) -> &str {
+    let e = etag.trim();
+    let e = e.strip_prefix("W/").or_else(|| e.strip_prefix("w/")).unwrap_or(e).trim();
+    e.strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(e)
+}
+
+/// Does an entity-tag condition match the current object? `*` matches
+/// any existing object. Strong comparison (If-Match) never matches a
+/// weak tag; weak comparison (If-None-Match) ignores weakness. Our
+/// ETags are strong, so only the client's tag can be weak.
+fn etag_list_matches(list: &ETagList, current: Option<&str>, strong: bool) -> bool {
+    let Some(current) = current else { return false };
+    if list.star {
+        return true;
+    }
+    let current = normalize_etag(current);
+    list.tags
+        .iter()
+        .any(|(weak, tag)| tag == current && !(strong && *weak))
+}
+
+/// Parse an HTTP-date (IMF-fixdate, RFC 850, asctime), plus RFC 2822 /
+/// RFC 3339 fallbacks for clients that send ISO timestamps. An
+/// unparseable date yields None and the header is ignored (RFC 9110).
+fn parse_http_date(raw: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    let raw = raw.trim();
+    for fmt in [
+        "%a, %d %b %Y %H:%M:%S GMT",
+        "%a, %d %b %Y %H:%M:%S %Z",
+        "%A, %d-%b-%y %H:%M:%S GMT",
+        "%a %b %d %H:%M:%S %Y",
+    ] {
+        if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(raw, fmt) {
+            return Some(chrono::DateTime::<chrono::Utc>::from_naive_utc_and_offset(
+                dt,
+                chrono::Utc,
+            ));
+        }
+    }
+    // asctime pads single-digit days with a second space.
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed != raw {
+        if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(&collapsed, "%a %b %d %H:%M:%S %Y")
+        {
+            return Some(chrono::DateTime::<chrono::Utc>::from_naive_utc_and_offset(
+                dt,
+                chrono::Utc,
+            ));
+        }
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc2822(raw) {
+        return Some(dt.with_timezone(&chrono::Utc));
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(raw) {
+        return Some(dt.with_timezone(&chrono::Utc));
+    }
+    None
+}
+
+/// Evaluate the four condition headers (with `prefix`, "" or
+/// "x-amz-copy-source-") against the current object, if any. Dates
+/// compare at one-second granularity, matching HTTP-date precision.
+fn eval_conditions(
+    headers: &HeaderMap,
+    prefix: &str,
+    current: Option<(&str, chrono::DateTime<chrono::Utc>)>,
+    mode: CondMode,
+) -> CondOutcome {
+    let name = |suffix: &str| format!("{}{}", prefix, suffix);
+    let etag = current.map(|(e, _)| e);
+    let updated = current.map(|(_, t)| t.timestamp());
+
+    // 1. If-Match, else If-Unmodified-Since.
+    if let Some(raw) = joined_header(headers, &name("if-match")) {
+        if !etag_list_matches(&parse_etag_list(&raw), etag, true) {
+            return CondOutcome::Failed;
+        }
+    } else if let Some(date) = joined_header(headers, &name("if-unmodified-since"))
+        .and_then(|v| parse_http_date(&v))
+    {
+        // Modified after the given time (or no object at all) fails.
+        if updated.map(|u| u > date.timestamp()).unwrap_or(true) {
+            return CondOutcome::Failed;
+        }
+    }
+
+    // 2. If-None-Match, else If-Modified-Since.
+    if let Some(raw) = joined_header(headers, &name("if-none-match")) {
+        if etag_list_matches(&parse_etag_list(&raw), etag, false) {
+            return if mode == CondMode::Read {
+                CondOutcome::NotModified
+            } else {
+                CondOutcome::Failed
+            };
+        }
+    } else if mode != CondMode::Write {
+        if let Some(date) = joined_header(headers, &name("if-modified-since"))
+            .and_then(|v| parse_http_date(&v))
+        {
+            if let Some(u) = updated {
+                if u <= date.timestamp() {
+                    return if mode == CondMode::Read {
+                        CondOutcome::NotModified
+                    } else {
+                        CondOutcome::Failed
+                    };
+                }
+            }
+        }
+    }
+    CondOutcome::Proceed
+}
+
+fn has_condition_headers(headers: &HeaderMap, prefix: &str) -> bool {
+    [
+        "if-match",
+        "if-none-match",
+        "if-modified-since",
+        "if-unmodified-since",
+    ]
+    .iter()
+    .any(|s| headers.contains_key(format!("{}{}", prefix, s).as_str()))
+}
+
+fn precondition_failed() -> S3Error {
+    S3Error::new(
+        412,
+        "PreconditionFailed",
+        "At least one of the pre-conditions you specified did not hold",
+    )
+}
+
+/// Write-side conditions (PUT overwrite / DELETE / copy destination /
+/// complete-multipart) against the latest object. A delete marker
+/// counts as "does not exist": If-None-Match: * may create over it and
+/// If-Match fails. Reads the uncached row so a just-written object is
+/// seen. No condition headers => no extra query.
+async fn check_write_conditions(
+    state: &AppState,
+    bucket: &str,
+    key: &str,
+    headers: &HeaderMap,
+) -> Result<(), S3Error> {
+    if !has_condition_headers(headers, "") {
+        return Ok(());
+    }
+    let row = state.get_object_row(bucket, key).await?;
+    let current = row
+        .as_ref()
+        .filter(|m| !m.is_delete_marker)
+        .map(|m| (m.etag.as_str(), m.updated_at));
+    match eval_conditions(headers, "", current, CondMode::Write) {
+        CondOutcome::Proceed => Ok(()),
+        _ => Err(match current {
+            Some((etag, _)) => {
+                precondition_failed().with_header("etag", &format!("\"{}\"", etag))
+            }
+            None => precondition_failed(),
+        }),
+    }
+}
+
+/// Copy-source conditions (x-amz-copy-source-if-*): all failures 412.
+fn check_copy_source_conditions(
+    headers: &HeaderMap,
+    src: &store::ObjectMeta,
+) -> Result<(), S3Error> {
+    match eval_conditions(
+        headers,
+        "x-amz-copy-source-",
+        Some((src.etag.as_str(), src.updated_at)),
+        CondMode::CopySource,
+    ) {
+        CondOutcome::Proceed => Ok(()),
+        _ => Err(precondition_failed().with_header("etag", &format!("\"{}\"", src.etag))),
+    }
+}
+
 async fn put_object(
     state: &AppState,
     bucket: &str,
@@ -871,6 +1210,11 @@ async fn put_object(
     req: Request,
 ) -> Result<Response, S3Error> {
     authorize(state, ctx, bucket, "s3:PutObject", Some(key), true).await?;
+    // Conditional write: fail fast before streaming the body, then
+    // re-check just before finalize so an object created/changed while
+    // the body was in flight is still caught. (Check-then-write is not
+    // atomic against a writer racing the finalize itself.)
+    check_write_conditions(state, bucket, key, headers).await?;
     let stream = req.into_body().into_data_stream();
     let (tmp, size, etag) = if store::is_aws_chunked(headers) {
         store::stream_to_temp_aws_chunked(state, stream).await?
@@ -895,6 +1239,10 @@ async fn put_object(
         acl: acl_header(headers)?,
         ..Default::default()
     };
+    if let Err(e) = check_write_conditions(state, bucket, key, headers).await {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(e);
+    }
     let meta = state
         .finalize_object_ex(
             bucket,
@@ -985,6 +1333,33 @@ async fn get_object(
         }
     };
 
+    // Conditional GET/HEAD. Evaluated before Range and the GLACIER
+    // check; a missing object / delete marker already returned 404
+    // above (S3 does not turn that into 412/304).
+    match eval_conditions(
+        headers,
+        "",
+        Some((meta.etag.as_str(), meta.updated_at)),
+        CondMode::Read,
+    ) {
+        CondOutcome::Proceed => {}
+        CondOutcome::Failed => {
+            return Err(
+                precondition_failed().with_header("etag", &format!("\"{}\"", meta.etag))
+            );
+        }
+        CondOutcome::NotModified => {
+            let mut builder = Response::builder()
+                .status(StatusCode::NOT_MODIFIED)
+                .header(header::ETAG, format!("\"{}\"", meta.etag))
+                .header(header::LAST_MODIFIED, util::http_date(meta.updated_at));
+            if let Some(vid) = &meta.version_id {
+                builder = builder.header("x-amz-version-id", vid.as_str());
+            }
+            return Ok(builder.body(Body::empty()).unwrap());
+        }
+    }
+
     let mut builder = Response::builder()
         .header(header::CONTENT_TYPE, &meta.content_type)
         .header(header::ETAG, format!("\"{}\"", meta.etag))
@@ -1025,10 +1400,30 @@ async fn get_object(
         builder = builder.header("x-amz-tagging-count", tag_count.to_string());
     }
 
-    let range = headers
-        .get(header::RANGE)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| parse_range(v, meta.size));
+    // If-Range: honour Range only if the validator still matches
+    // (strong ETag comparison, or the exact Last-Modified second);
+    // otherwise ignore Range and return the whole object (200).
+    let if_range_ok = match headers.get(header::IF_RANGE).and_then(|v| v.to_str().ok()) {
+        None => true,
+        Some(raw) => {
+            let raw = raw.trim();
+            if raw.starts_with('"') || raw.starts_with("W/") || raw.starts_with("w/") {
+                etag_list_matches(&parse_etag_list(raw), Some(meta.etag.as_str()), true)
+            } else {
+                parse_http_date(raw)
+                    .map(|d| d.timestamp() == meta.updated_at.timestamp())
+                    .unwrap_or(false)
+            }
+        }
+    };
+    let range = if if_range_ok {
+        headers
+            .get(header::RANGE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| parse_range(v, meta.size))
+    } else {
+        None
+    };
 
     if head_only {
         return Ok(builder
@@ -1064,7 +1459,7 @@ async fn get_object(
                 .unwrap())
         }
         None => {
-            if headers.contains_key(header::RANGE) && meta.size > 0 {
+            if if_range_ok && headers.contains_key(header::RANGE) && meta.size > 0 {
                 return Err(S3Error::new(
                     416,
                     "InvalidObjectState",
@@ -1090,8 +1485,35 @@ async fn delete_object(
     bucket: &str,
     key: &str,
     ctx: &Ctx,
+    headers: &HeaderMap,
 ) -> Result<Response, S3Error> {
     authorize(state, ctx, bucket, "s3:DeleteObject", Some(key), true).await?;
+    // Conditional delete: If-Match mismatch (including no such object),
+    // If-None-Match match, or If-Unmodified-Since violated => 412 and
+    // nothing is deleted. Without conditions DELETE stays idempotent
+    // (204 even when the key does not exist). With ?versionId the
+    // condition is evaluated against that version; a latest delete
+    // marker counts as "does not exist".
+    if has_condition_headers(headers, "") {
+        let current_meta = match ctx.q("versionId") {
+            Some(vid) => state.get_object_version(bucket, key, vid).await?,
+            None => state
+                .get_object_row(bucket, key)
+                .await?
+                .filter(|m| !m.is_delete_marker),
+        };
+        let current = current_meta
+            .as_ref()
+            .map(|m| (m.etag.as_str(), m.updated_at));
+        if eval_conditions(headers, "", current, CondMode::Write) != CondOutcome::Proceed {
+            return Err(match current {
+                Some((etag, _)) => {
+                    precondition_failed().with_header("etag", &format!("\"{}\"", etag))
+                }
+                None => precondition_failed(),
+            });
+        }
+    }
     let mut builder = Response::builder().status(StatusCode::NO_CONTENT);
     if let Some(vid) = ctx.q("versionId") {
         // Permanent delete of one version (idempotent, like S3).
@@ -1245,6 +1667,7 @@ async fn copy_object(
         .collect::<Vec<_>>()
         .join("/");
     authorize(state, ctx, &src_bucket, "s3:GetObject", Some(&src_key), false).await?;
+    // Uncached row below: copy-source conditions must see the current ETag.
     let src = match &source_version {
         Some(vid) => state
             .get_object_version(&src_bucket, &src_key, vid)
@@ -1252,10 +1675,16 @@ async fn copy_object(
             .filter(|m| !m.is_delete_marker)
             .ok_or_else(|| S3Error::no_such_key(&src_key))?,
         None => state
-            .get_object_meta(&src_bucket, &src_key)
+            .get_object_row(&src_bucket, &src_key)
             .await?
+            .filter(|m| !m.is_delete_marker)
             .ok_or_else(|| S3Error::no_such_key(&src_key))?,
     };
+
+    // x-amz-copy-source-if-* against the source, plain If-* against
+    // the destination (conditional copy); all failures are 412.
+    check_copy_source_conditions(headers, &src)?;
+    check_write_conditions(state, bucket, key, headers).await?;
 
     let replace_meta = headers
         .get("x-amz-metadata-directive")
@@ -1298,6 +1727,10 @@ async fn copy_object(
         acl: Some(acl_header(headers)?.unwrap_or_else(|| src.acl.clone())),
         ..Default::default()
     };
+    if let Err(e) = check_write_conditions(state, bucket, key, headers).await {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(e);
+    }
     let meta = state
         .finalize_object_ex(bucket, key, &tmp, size, &src.etag, &content_type, &metadata, &opts)
         .await?;
@@ -1501,6 +1934,7 @@ async fn complete_multipart(
     bucket: &str,
     key: &str,
     ctx: &Ctx,
+    headers: &HeaderMap,
     req: Request,
 ) -> Result<Response, S3Error> {
     let upload_id = ctx.q("uploadId").unwrap_or("");
@@ -1508,6 +1942,10 @@ async fn complete_multipart(
     let (_upload_key, content_type, metadata, upload_user, storage_class, acl) =
         get_upload_s3(state, bucket, upload_id).await?;
     check_upload_owner(ctx, &info, upload_user)?;
+    // Conditional complete (If-Match / If-None-Match against the object
+    // being overwritten); on failure the upload is left intact so the
+    // client can retry or abort it.
+    check_write_conditions(state, bucket, key, headers).await?;
     let body = read_body(req, 16 * 1024 * 1024).await?;
     let text = String::from_utf8_lossy(&body);
     let mut requested = parse_complete_parts(&text);
@@ -1551,6 +1989,10 @@ async fn complete_multipart(
         acl: Some(acl),
         ..Default::default()
     };
+    if let Err(e) = check_write_conditions(state, bucket, key, headers).await {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(e);
+    }
     let meta = state
         .finalize_object_ex(bucket, key, &tmp, size, &etag, &content_type, &metadata, &opts)
         .await?;
@@ -2408,6 +2850,7 @@ async fn upload_part_copy(
         .collect::<Vec<_>>()
         .join("/");
     authorize(state, ctx, &src_bucket, "s3:GetObject", Some(&src_key), false).await?;
+    // Uncached row below: copy-source conditions must see the current ETag.
     let src = match &source_version {
         Some(vid) => state
             .get_object_version(&src_bucket, &src_key, vid)
@@ -2415,10 +2858,12 @@ async fn upload_part_copy(
             .filter(|m| !m.is_delete_marker)
             .ok_or_else(|| S3Error::no_such_key(&src_key))?,
         None => state
-            .get_object_meta(&src_bucket, &src_key)
+            .get_object_row(&src_bucket, &src_key)
             .await?
+            .filter(|m| !m.is_delete_marker)
             .ok_or_else(|| S3Error::no_such_key(&src_key))?,
     };
+    check_copy_source_conditions(headers, &src)?;
     if src.is_glacier_locked() {
         return Err(S3Error::new(
             403,
