@@ -149,7 +149,14 @@
   }
 }
 
-/* Mobile: default global zoom 88% (user preference). */
+/*
+ * Mobile density: root font-size 15px instead of the previous
+ * `html { zoom: 0.88 }`. CSS zoom scales rendered output but not the
+ * coordinates Base UI measures for floating elements (Select, menus,
+ * tooltips), so popups landed offset toward the top-left by 12% of
+ * their distance from the origin. rem-based sizing keeps most of the
+ * compact look without breaking popup positioning.
+ */
 @media (max-width: 767px) {
-  html { zoom: 0.88; }
+  html { font-size: 15px; }
 }

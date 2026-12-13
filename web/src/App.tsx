@@ -6422,11 +6422,12 @@ function Shell({ user, route, dark, onToggleTheme, onLogout }: {
               <li key={n.hash} className="flex-1">
                 <Button type="button" variant="ghost" aria-current={active ? 'page' : undefined}
                   onClick={() => go(n.hash)}
-                  className={cn('flex h-auto min-h-14 w-full flex-col items-center justify-center gap-0.5 rounded-none px-1 py-1.5 text-xs font-medium whitespace-normal [&_svg]:size-5',
+                  className={cn('relative flex h-auto min-h-14 w-full flex-col items-center justify-center gap-1 rounded-none px-1 py-2 text-xs font-medium whitespace-normal [&_svg]:size-5',
                     active ? 'text-foreground' : 'text-muted-foreground')}>
+                  <span aria-hidden className={cn('absolute top-0 h-0.5 w-10 rounded-full transition-opacity',
+                    active ? 'bg-foreground opacity-100' : 'bg-transparent opacity-0')} />
                   {n.icon}
                   <span className="max-w-full truncate">{n.label}</span>
-                  <span className={cn('h-1 w-1 rounded-full', active ? 'bg-foreground' : 'bg-transparent')} />
                 </Button>
               </li>
             );
@@ -6436,14 +6437,14 @@ function Shell({ user, route, dark, onToggleTheme, onLogout }: {
               aria-current={!['dashboard', 'buckets', 'bucket', 'bucket-settings', 'search', 'access-keys']
                 .includes(route.name) ? 'page' : undefined}
               onClick={() => setMoreOpen(true)}
-              className={cn('flex h-auto min-h-14 w-full flex-col items-center justify-center gap-0.5 rounded-none px-1 py-1.5 text-xs font-medium whitespace-normal [&_svg]:size-5',
+              className={cn('relative flex h-auto min-h-14 w-full flex-col items-center justify-center gap-1 rounded-none px-1 py-2 text-xs font-medium whitespace-normal [&_svg]:size-5',
                 !['dashboard', 'buckets', 'bucket', 'bucket-settings', 'search', 'access-keys']
                   .includes(route.name) ? 'text-foreground' : 'text-muted-foreground')}>
+              <span aria-hidden className={cn('absolute top-0 h-0.5 w-10 rounded-full transition-opacity',
+                !['dashboard', 'buckets', 'bucket', 'bucket-settings', 'search', 'access-keys']
+                  .includes(route.name) ? 'bg-foreground opacity-100' : 'bg-transparent opacity-0')} />
               <Menu />
               <span className="max-w-full truncate">更多</span>
-              <span className={cn('h-1 w-1 rounded-full',
-                !['dashboard', 'buckets', 'bucket', 'bucket-settings', 'search', 'access-keys']
-                  .includes(route.name) ? 'bg-foreground' : 'bg-transparent')} />
             </Button>
           </li>
         </ul>
