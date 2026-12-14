@@ -1935,7 +1935,7 @@ function BucketPage({ bucket, prefix }: { bucket: string; prefix: string }) {
                                   </DropdownMenuItem>
                                 )}
                                 <DropdownMenuItem onClick={() => openDetail(o, 'share')}>
-                                  <Link2 />预签名链接
+                                  <Link2 />复制链接（预签名）
                                 </DropdownMenuItem>
                                 {versioning !== 'disabled' && (
                                   <DropdownMenuItem onClick={() => setVersionsKey(o.key)}><History />版本历史</DropdownMenuItem>
@@ -3234,7 +3234,7 @@ function ShareLinksPage() {
         ? <SkeletonRows rows={5} />
         : items.length === 0 && !err
           ? <EmptyState icon={<Share2 />} title="还没有分享链接"
-              desc="在对象浏览器的对象菜单里点「预签名链接」生成，生成后会出现在这里。"
+              desc="在对象浏览器的对象菜单里点「复制链接（预签名）」生成，生成后会出现在这里。"
               action={<Button onClick={() => go('#/buckets')}><HardDrive />去存储桶</Button>} />
           : items.length > 0 && (
             <>
