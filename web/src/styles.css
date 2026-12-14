@@ -150,13 +150,14 @@
 }
 
 /*
- * Mobile density: root font-size 15px instead of the previous
- * `html { zoom: 0.88 }`. CSS zoom scales rendered output but not the
+ * Mobile: forced 90% global scale. Implemented as root font-size
+ * 14.4px (90% of 16px) so every rem-based size scales, NOT as
+ * `html { zoom: 0.9 }`: CSS zoom scales rendered output but not the
  * coordinates Base UI measures for floating elements (Select, menus,
- * tooltips), so popups landed offset toward the top-left by 12% of
- * their distance from the origin. rem-based sizing keeps most of the
- * compact look without breaking popup positioning.
+ * tooltips), which displaced popups toward the top-left. Fixed
+ * text-[15px] was converted to text-[0.9375rem] so it scales too.
  */
 @media (max-width: 767px) {
-  html { font-size: 15px; }
+  html { font-size: 14.4px; }
+  body { font-size: 14.4px; }
 }

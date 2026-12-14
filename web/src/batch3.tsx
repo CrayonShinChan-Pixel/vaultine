@@ -202,7 +202,7 @@ export function InlinePreview({ bucket, objectKey }: { bucket: string; objectKey
       <ScrollArea className="bg-muted/60 max-h-[55dvh] rounded-md border"><pre className="px-3.5 py-3 font-mono text-sm leading-relaxed whitespace-pre-wrap break-all">{text}</pre></ScrollArea>
     );
   }
-  return <p className="text-muted-foreground text-[15px] leading-relaxed">该类型不支持在线预览，请下载后查看。</p>;
+  return <p className="text-muted-foreground text-[0.9375rem] leading-relaxed">该类型不支持在线预览，请下载后查看。</p>;
 }
 
 // ---------- replication status line (drawer 详情 tab) ----------
@@ -220,7 +220,7 @@ export function ReplicationStatusLine({ bucket, objectKey }: { bucket: string; o
     return () => { alive = false; };
   }, [bucket, objectKey]);
   return (
-    <div className="flex flex-wrap items-center gap-2 text-[15px]">
+    <div className="flex flex-wrap items-center gap-2 text-[0.9375rem]">
       <span className="text-muted-foreground w-20 shrink-0">复制状态</span>
       {err && <span className="text-muted-foreground text-sm">暂不可用（{err}）</span>}
       {!err && !st && (
@@ -333,7 +333,7 @@ export function ImageTools({ bucket, objectKey, onDone }: {
         )}
         {exif && (
           <>
-            <dl className="space-y-2 text-[15px]">
+            <dl className="space-y-2 text-[0.9375rem]">
               <div className="flex gap-3">
                 <dt className="text-muted-foreground w-24 shrink-0">格式</dt>
                 <dd className="min-w-0 flex-1 break-all">{exif.format || '—'}</dd>
@@ -347,7 +347,7 @@ export function ImageTools({ bucket, objectKey, onDone }: {
             </dl>
             {exifEntries.length > 0
               ? (
-                <><Separator /><dl className="space-y-2 pt-1 text-[15px]">
+                <><Separator /><dl className="space-y-2 pt-1 text-[0.9375rem]">
                   {exifEntries.map(([k, v]) => (
                     <div key={k} className="flex gap-3">
                       <dt className="text-muted-foreground w-24 shrink-0 break-all">{k}</dt>
@@ -410,7 +410,7 @@ export function ImageTools({ bucket, objectKey, onDone }: {
               onChange={(e) => setQuality(e.target.value)} />
           </FormField>
         )}
-        <Label htmlFor="image-overwrite" className="flex min-h-11 cursor-pointer flex-wrap items-center gap-x-3 gap-y-1 text-[15px] font-medium">
+        <Label htmlFor="image-overwrite" className="flex min-h-11 cursor-pointer flex-wrap items-center gap-x-3 gap-y-1 text-[0.9375rem] font-medium">
           <Switch id="image-overwrite" checked={overwrite} onCheckedChange={setOverwrite} aria-label="覆盖原图" />
           覆盖原图
           <span className="text-muted-foreground text-sm font-normal">关 = 写入新的输出 key</span>
@@ -526,12 +526,12 @@ export function ShortcutHelpDialog({ open, onClose }: { open: boolean; onClose: 
       <DialogContent>
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2"><Keyboard className="size-5" />键盘快捷键</DialogTitle>
-          <DialogDescription className="text-[15px] leading-relaxed">
+          <DialogDescription className="text-[0.9375rem] leading-relaxed">
             在对象浏览器中可用；输入框聚焦时不会触发（Esc 除外）。
             对象行可拖到文件夹行移动，右键对象行打开操作菜单，移动端左滑对象行露出删除按钮。
           </DialogDescription>
         </DialogHeader>
-        <dl className="space-y-2.5 text-[15px]">
+        <dl className="space-y-2.5 text-[0.9375rem]">
           {rows.map(([k, v]) => (
             <div key={k} className="flex items-center gap-3">
               <dt className="w-24 shrink-0">
@@ -611,7 +611,7 @@ export function RestoreZipDialog({ bucket, open, onClose, onDone }: {
           <DialogTitle className="flex items-center gap-2">
             <ArchiveRestore className="size-5" />从 zip 还原到本桶
           </DialogTitle>
-          <DialogDescription className="text-[15px] leading-relaxed">
+          <DialogDescription className="text-[0.9375rem] leading-relaxed">
             把 zip 里的条目按原路径还原为桶「{bucket}」的对象（整桶备份 zip 可直接用）。
             与已有对象同名时按冲突策略处理。
           </DialogDescription>
@@ -683,7 +683,7 @@ function BatchJobLine({ job }: { job: BatchJob }) {
   const errs = jobErrorCount(job);
   return (
     <div className="bg-card rounded-lg border px-3.5 py-3">
-      <div className="flex flex-wrap items-center gap-2 text-[15px]">
+      <div className="flex flex-wrap items-center gap-2 text-[0.9375rem]">
         <span className="font-medium">{JOB_KIND_LABEL[job.kind] ?? job.kind}</span>
         <Badge variant={/fail|error/i.test(job.status) ? 'destructive' : 'secondary'}>
           {job.status}
@@ -780,7 +780,7 @@ export function BatchJobsDialog({ bucket, keys, open, onClose, onCreated }: {
           <DialogTitle className="flex items-center gap-2">
             <ListChecks className="size-5" />批量操作
           </DialogTitle>
-          <DialogDescription className="text-[15px] leading-relaxed">
+          <DialogDescription className="text-[0.9375rem] leading-relaxed">
             对已选中的 {keys.length} 个对象创建后台批量任务，任务进度在下方列表中刷新。
           </DialogDescription>
         </DialogHeader>
@@ -886,7 +886,7 @@ function AdminCard({ icon, title, desc, children }: {
         <CardTitle className="flex items-center gap-2 text-base">
           <span className="[&_svg]:size-4.5">{icon}</span>{title}
         </CardTitle>
-        <CardDescription className="text-[15px] leading-relaxed">{desc}</CardDescription>
+        <CardDescription className="text-[0.9375rem] leading-relaxed">{desc}</CardDescription>
       </CardHeader>
       <CardContent className="space-y-3">{children}</CardContent>
     </Card>
@@ -1080,7 +1080,7 @@ export function AdminExtras() {
         </div>
         {groupNote('recycle-clean')}
         <div className="space-y-2.5 pt-1"><Separator />
-          <Label htmlFor="clean-orphans" className="flex min-h-11 cursor-pointer flex-wrap items-center gap-x-3 gap-y-1 text-[15px] font-medium">
+          <Label htmlFor="clean-orphans" className="flex min-h-11 cursor-pointer flex-wrap items-center gap-x-3 gap-y-1 text-[0.9375rem] font-medium">
             <Switch id="clean-orphans" checked={cleanOrphans} onCheckedChange={setCleanOrphans}
               aria-label="巡检时清理孤儿文件" />
             巡检时清理孤儿文件
@@ -1243,12 +1243,12 @@ export function AdminExtras() {
         desc="事件通知（Webhook）发送失败后进入队列重试；可在这里查看积压并手动重试。">
         {queueErr && <ErrorText>队列加载失败：{queueErr}</ErrorText>}
         {!queueErr && queue.length === 0 && (
-          <p className="text-muted-foreground text-[15px]">队列为空，没有待重试的通知。</p>
+          <p className="text-muted-foreground text-[0.9375rem]">队列为空，没有待重试的通知。</p>
         )}
         {queue.slice(0, 20).map((item) => (
           <div key={String(item.id)} className="bg-card flex flex-wrap items-center gap-3 rounded-lg border px-3.5 py-3">
             <div className="min-w-0 flex-1">
-              <p className="text-[15px] font-medium break-all">
+              <p className="text-[0.9375rem] font-medium break-all">
                 {item.event ?? '通知'}{item.bucket ? ` · ${item.bucket}` : ''}
                 {item.key ? `/${item.key}` : ''}
               </p>
@@ -1306,7 +1306,7 @@ export function AdminExtras() {
             </p>
           )
           : logs.length === 0
-            ? <p className="text-muted-foreground text-[15px]">暂无符合条件的日志。</p>
+            ? <p className="text-muted-foreground text-[0.9375rem]">暂无符合条件的日志。</p>
             : (
               <div className="bg-muted/60 max-h-96 space-y-1 overflow-auto rounded-md border px-3.5 py-3 font-mono text-sm leading-relaxed">
                 {logs.map((l, i) => (
@@ -1324,7 +1324,7 @@ export function AdminExtras() {
       <AdminCard icon={<CircleArrowUp />} title="更新检查"
         desc="检查 GitHub 上是否有新版本。更新需在服务器上拉取代码并重新部署，本页只做检查。">
         {update && (
-          <div className="space-y-1.5 text-[15px] leading-relaxed">
+          <div className="space-y-1.5 text-[0.9375rem] leading-relaxed">
             {update.error
               ? <ErrorText>检查失败：{update.error}</ErrorText>
               : (
@@ -1365,7 +1365,7 @@ export function AdminExtras() {
         <DialogContent>
           <DialogHeader>
             <DialogTitle>{confirm === 'rotate' ? '轮换 SSE 密钥？' : '导出 SSE 主密钥？'}</DialogTitle>
-            <DialogDescription className="text-[15px] leading-relaxed">
+            <DialogDescription className="text-[0.9375rem] leading-relaxed">
               {confirm === 'rotate'
                 ? '将生成新主密钥并重新加密全部已加密对象，期间请勿重启服务。轮换完成后旧密钥失效，请重新导出并离线保管新密钥。'
                 : '主密钥可解密全部 SSE 加密对象，泄露等于数据泄露。只在需要离线备份 / 灾难恢复时导出，导出后请立即存入密码管理器或离线介质，不要截图或发送到聊天工具。'}

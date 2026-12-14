@@ -246,8 +246,8 @@ function ErrorBanner({ message, onRetry }: { message: string; onRetry?: () => vo
   return (
     <Alert variant="destructive" className="px-4 py-3">
       <TriangleAlert className="size-5" />
-      <AlertTitle className="text-[15px]">出错了</AlertTitle>
-      <AlertDescription className="text-[15px]">{message}</AlertDescription>
+      <AlertTitle className="text-[0.9375rem]">出错了</AlertTitle>
+      <AlertDescription className="text-[0.9375rem]">{message}</AlertDescription>
       {onRetry && (
         <AlertAction>
           <Button variant="outline" size="sm" onClick={onRetry}><RefreshCw />重试</Button>
@@ -317,7 +317,7 @@ function ConfirmDialog({ open, title, desc, confirmLabel, onClose, onConfirm }: 
       <AlertDialogContent>
         <AlertDialogHeader>
           <AlertDialogTitle>{title}</AlertDialogTitle>
-          <AlertDialogDescription className="text-[15px] leading-relaxed">{desc}</AlertDialogDescription>
+          <AlertDialogDescription className="text-[0.9375rem] leading-relaxed">{desc}</AlertDialogDescription>
         </AlertDialogHeader>
         {err && <ErrorText>{err}</ErrorText>}
         <AlertDialogFooter>
@@ -514,7 +514,7 @@ function LoginPage({ dark, onToggleTheme, onLogin, oidcError }: {
         <Card>
           <CardHeader>
             <CardTitle className="text-xl">登录控制台</CardTitle>
-            <CardDescription className="text-[15px] leading-relaxed">
+            <CardDescription className="text-[0.9375rem] leading-relaxed">
               登录后管理存储桶、对象与 Access Key。普通用户只能看到自己的桶与密钥；未登录无法查看任何数据。
             </CardDescription>
           </CardHeader>
@@ -669,8 +669,8 @@ function DashboardPage() {
             {resumeCount > 0 && (
               <Alert className="px-4 py-3">
                 <Upload className="size-5" />
-                <AlertTitle className="text-[15px]">未完成的分片上传</AlertTitle>
-                <AlertDescription className="text-[15px]">
+                <AlertTitle className="text-[0.9375rem]">未完成的分片上传</AlertTitle>
+                <AlertDescription className="text-[0.9375rem]">
                   有 {resumeCount} 个未完成的分片上传可断点续传，进入对应存储桶后在横幅里选择原文件继续。
                 </AlertDescription>
                 <AlertAction>
@@ -684,7 +684,7 @@ function DashboardPage() {
                 <div className="flex flex-wrap items-start gap-3">
                   <div className="min-w-0 flex-1">
                     <CardTitle className="text-base">用量趋势（近 30 天）</CardTitle>
-                    <CardDescription className="text-[15px] leading-relaxed">
+                    <CardDescription className="text-[0.9375rem] leading-relaxed">
                       每小时快照一次{historyBucket ? <>桶「{historyBucket}」的</> : '总'}容量与对象数。
                     </CardDescription>
                   </div>
@@ -717,7 +717,7 @@ function DashboardPage() {
                         className="hover:bg-muted/50 flex h-auto min-h-14 w-full items-center justify-start gap-3 rounded-none border-b px-4 py-3 text-left whitespace-normal last:border-b-0">
                         <HardDrive className="text-muted-foreground size-5 shrink-0" />
                         <span className="min-w-0 flex-1">
-                          <span className="block truncate text-[15px] font-medium">{b.name}</span>
+                          <span className="block truncate text-[0.9375rem] font-medium">{b.name}</span>
                           <span className="text-muted-foreground block text-sm tabular-nums">
                             {fmtNum(b.object_count)} 个对象 · {fmtSize(b.total_bytes)}
                             {b.owner && <> · 所有者 {b.owner}</>}
@@ -875,7 +875,7 @@ function BucketsPage({ isAdmin }: { isAdmin: boolean }) {
         <DialogContent>
           <DialogHeader>
             <DialogTitle>新建存储桶</DialogTitle>
-            <DialogDescription className="text-[15px] leading-relaxed">
+            <DialogDescription className="text-[0.9375rem] leading-relaxed">
               3–63 个字符，只能用小写字母、数字、连字符和点，须以字母或数字开头结尾，不能是 IP 形式。
             </DialogDescription>
           </DialogHeader>
@@ -947,7 +947,7 @@ function MigrateJobLine({ job }: { job: MigrateJob }) {
   const errs = migrateErrorCount(job);
   return (
     <div className="bg-card space-y-2 rounded-lg border px-3.5 py-3">
-      <div className="flex flex-wrap items-center gap-2 text-[15px]">
+      <div className="flex flex-wrap items-center gap-2 text-[0.9375rem]">
         <span className="min-w-0 flex-1 truncate font-medium">
           {job.source} → {job.target}
         </span>
@@ -1036,7 +1036,7 @@ function MigrateDialog({ source, buckets, onClose, onDone }: {
       <DialogContent className="sm:max-w-xl">
         <DialogHeader>
           <DialogTitle>整桶迁移{source ? `「${source.name}」` : ''}</DialogTitle>
-          <DialogDescription className="text-[15px] leading-relaxed">
+          <DialogDescription className="text-[0.9375rem] leading-relaxed">
             把源桶全部对象复制到目标桶（同名 key 覆盖），源桶数据保留不删。
             目标桶可从现有桶中选，也可填一个新桶名自动创建。迁移在后台执行，可关闭弹窗稍后回来查看。
           </DialogDescription>
@@ -1060,7 +1060,7 @@ function MigrateDialog({ source, buckets, onClose, onDone }: {
               <ErrorText>{targetErr}</ErrorText>
             )}
           </div>
-          <Label className="flex min-h-11 cursor-pointer flex-wrap items-center gap-x-3 gap-y-1 text-[15px] font-medium">
+          <Label className="flex min-h-11 cursor-pointer flex-wrap items-center gap-x-3 gap-y-1 text-[0.9375rem] font-medium">
             <Switch checked={includeVersions} onCheckedChange={setIncludeVersions}
               aria-label="包含历史版本" />
             包含历史版本
@@ -1545,7 +1545,7 @@ function BucketPage({ bucket, prefix }: { bucket: string; prefix: string }) {
       {/* Breadcrumb */}
       <div className="flex flex-wrap items-center gap-1">
         <Breadcrumb aria-label="目录路径">
-          <BreadcrumbList className="text-[15px]">
+          <BreadcrumbList className="text-[0.9375rem]">
             <BreadcrumbItem>
               <BreadcrumbLink href="#/buckets" className="flex min-h-11 items-center px-1 font-medium"
                 onClick={(e) => { e.preventDefault(); go('#/buckets'); }}>存储桶</BreadcrumbLink>
@@ -1627,7 +1627,7 @@ function BucketPage({ bucket, prefix }: { bucket: string; prefix: string }) {
             <div key={rec.upload_id} role="status"
               className="bg-card flex flex-wrap items-center gap-3 rounded-lg border px-4 py-3">
               <Upload className="text-muted-foreground size-5 shrink-0" />
-              <p className="min-w-0 flex-1 text-[15px] leading-relaxed">
+              <p className="min-w-0 flex-1 text-[0.9375rem] leading-relaxed">
                 未完成的分片上传：<span className="font-mono break-all">{rec.key}</span>
                 <span className="text-muted-foreground">
                   （{rec.fileName} · {fmtSize(rec.fileSize)} · 上次 {fmtDate(rec.updatedAt)}）
@@ -1657,7 +1657,7 @@ function BucketPage({ bucket, prefix }: { bucket: string; prefix: string }) {
       )}
       {selected.size > 0 && (
         <div className="bg-card flex flex-wrap items-center gap-2 rounded-lg border px-3.5 py-2.5">
-          <p className="text-[15px] font-medium">已选 {selected.size} 个对象</p>
+          <p className="text-[0.9375rem] font-medium">已选 {selected.size} 个对象</p>
           <span className="flex-1" />
           <Button variant="outline" size="sm" disabled={busy}
             onClick={async () => {
@@ -1707,7 +1707,7 @@ function BucketPage({ bucket, prefix }: { bucket: string; prefix: string }) {
                     ? <TriangleAlert className="text-destructive size-5 shrink-0" />
                     : <Spinner className="text-muted-foreground size-5 shrink-0" />}
                 <div className="min-w-0 flex-1">
-                  <p className="truncate text-[15px] font-medium" title={t.key}>
+                  <p className="truncate text-[0.9375rem] font-medium" title={t.key}>
                     {t.name}
                     {t.size > MULTIPART_THRESHOLD && <Badge variant="secondary" className="ml-2">分片上传</Badge>}
                   </p>
@@ -1984,7 +1984,7 @@ function BucketPage({ bucket, prefix }: { bucket: string; prefix: string }) {
         <DialogContent>
           <DialogHeader>
             <DialogTitle>新建目录</DialogTitle>
-            <DialogDescription className="text-[15px] leading-relaxed">
+            <DialogDescription className="text-[0.9375rem] leading-relaxed">
               在当前目录{prefix ? <> <span className="font-mono">{prefix}</span></> : '（桶根目录）'}下创建，
               可用 / 建嵌套目录，如 <span className="font-mono">a/b</span>。
             </DialogDescription>
@@ -2011,7 +2011,7 @@ function BucketPage({ bucket, prefix }: { bucket: string; prefix: string }) {
         <DialogContent>
           <DialogHeader>
             <DialogTitle>{nameAction?.mode === 'rename' ? '重命名 / 移动对象' : '复制对象'}</DialogTitle>
-            <DialogDescription className="text-[15px] leading-relaxed break-all">
+            <DialogDescription className="text-[0.9375rem] leading-relaxed break-all">
               原路径：<span className="font-mono">{nameAction?.obj.key}</span>
               {nameAction?.mode === 'rename' && '。改目录部分即移动到其他目录，目标目录不存在也会自动形成。'}
             </DialogDescription>
@@ -2062,7 +2062,7 @@ function BucketPage({ bucket, prefix }: { bucket: string; prefix: string }) {
                   </p>
                 )}
                 {detail && (
-                  <dl className="space-y-2.5 text-[15px]">
+                  <dl className="space-y-2.5 text-[0.9375rem]">
                     {[
                       ['大小', `${fmtSize(detail.size)}（${fmtNum(detail.size)} B）`],
                       ['类型', detail.content_type || '—'],
@@ -2354,7 +2354,7 @@ function BucketPage({ bucket, prefix }: { bucket: string; prefix: string }) {
               </TabsContent>
 
               <TabsContent value="versions" className="space-y-3 pt-2">
-                <p className="text-muted-foreground text-[15px] leading-relaxed">
+                <p className="text-muted-foreground text-[0.9375rem] leading-relaxed">
                   {versioning === 'disabled'
                     ? '本桶未启用版本控制，覆盖与删除不保留历史版本。可在桶设置中启用版本控制。'
                     : '查看该对象的全部历史版本，可下载、恢复为当前版本或彻底删除单个版本。'}
@@ -2366,7 +2366,7 @@ function BucketPage({ bucket, prefix }: { bucket: string; prefix: string }) {
               </TabsContent>
 
               <TabsContent value="share" className="space-y-3 pt-2">
-                <p className="text-muted-foreground text-[15px] leading-relaxed break-all">
+                <p className="text-muted-foreground text-[0.9375rem] leading-relaxed break-all">
                   为 <span className="font-mono">{detailKey}</span> 生成免登录下载链接（预签名），
                   有效期内任何人可打开。
                 </p>
@@ -2428,7 +2428,7 @@ function BucketPage({ bucket, prefix }: { bucket: string; prefix: string }) {
         <DialogContent>
           <DialogHeader>
             <DialogTitle>重命名文件夹</DialogTitle>
-            <DialogDescription className="text-[15px] leading-relaxed break-all">
+            <DialogDescription className="text-[0.9375rem] leading-relaxed break-all">
               原路径：<span className="font-mono">{folderRename?.from}</span>。
               文件夹下全部对象会一并移动到新名称下。
             </DialogDescription>
@@ -2506,7 +2506,7 @@ function BucketPage({ bucket, prefix }: { bucket: string; prefix: string }) {
         <DialogContent>
           <DialogHeader>
             <DialogTitle>{folderOp?.mode === 'move' ? '移动文件夹' : '复制文件夹'}</DialogTitle>
-            <DialogDescription className="text-[15px] leading-relaxed break-all">
+            <DialogDescription className="text-[0.9375rem] leading-relaxed break-all">
               原前缀：<span className="font-mono">{folderOp?.from}</span>。
               文件夹下全部对象（含子目录）会{folderOp?.mode === 'move' ? '移动' : '复制'}到目标前缀下，
               相对路径保持不变。
@@ -2522,7 +2522,7 @@ function BucketPage({ bucket, prefix }: { bucket: string; prefix: string }) {
                 以 / 结尾的前缀；不写结尾的 / 会自动补上。目标目录不存在也会自动形成。
               </p>
             </div>
-            <Label className="flex min-h-11 cursor-pointer flex-wrap items-center gap-x-3 gap-y-1 text-[15px] font-medium">
+            <Label className="flex min-h-11 cursor-pointer flex-wrap items-center gap-x-3 gap-y-1 text-[0.9375rem] font-medium">
               <Switch checked={!!folderOp?.overwrite}
                 onCheckedChange={(c) => setFolderOp((a) => (a ? { ...a, overwrite: c } : a))}
                 aria-label="覆盖目标已存在的对象" />
@@ -2650,7 +2650,7 @@ function PreviewDialog({ bucket, objectKey, onClose }: {
           </ScrollArea>
         )}
         {!loading && !err && kind === 'other' && (
-          <p className="text-muted-foreground text-[15px] leading-relaxed">
+          <p className="text-muted-foreground text-[0.9375rem] leading-relaxed">
             该类型不支持在线预览，请下载后查看。
           </p>
         )}
@@ -2704,7 +2704,7 @@ function VersionsDialog({ bucket, objectKey, onClose, onChanged }: {
         <SheetContent>
           <SheetHeader>
             <SheetTitle className="pr-8 break-all">版本历史</SheetTitle>
-            <SheetDescription className="text-[15px] leading-relaxed break-all">
+            <SheetDescription className="text-[0.9375rem] leading-relaxed break-all">
               <span className="font-mono">{objectKey}</span> 的全部版本，最新在前。
               恢复会把该版本内容写为当前版本；彻底删除只删这一个版本，不可恢复。
             </SheetDescription>
@@ -2716,7 +2716,7 @@ function VersionsDialog({ bucket, objectKey, onClose, onChanged }: {
             </p>
           )}
           {versions && versions.length === 0 && (
-            <p className="text-muted-foreground text-[15px]">暂无版本记录。</p>
+            <p className="text-muted-foreground text-[0.9375rem]">暂无版本记录。</p>
           )}
           {versions && versions.length > 0 && (
             <div className="min-h-0 flex-1 space-y-2 overflow-y-auto pr-0.5">
@@ -3256,7 +3256,7 @@ function ShareLinksPage() {
                     <div key={it.id} className="bg-card space-y-2.5 rounded-lg border px-4 py-3.5">
                       <div className="flex flex-wrap items-center gap-2">
                         <Link2 className="text-muted-foreground size-4.5 shrink-0" />
-                        <span className="min-w-0 flex-1 truncate text-[15px] font-medium"
+                        <span className="min-w-0 flex-1 truncate text-[0.9375rem] font-medium"
                           title={`${it.bucket}/${it.key}`}>
                           {it.bucket}/{it.key}
                         </span>
@@ -3345,10 +3345,10 @@ function LensBars({ title, entries, emptyText }: {
       </CardHeader>
       <CardContent className="space-y-3">
         {entries.length === 0
-          ? <p className="text-muted-foreground text-[15px]">{emptyText}</p>
+          ? <p className="text-muted-foreground text-[0.9375rem]">{emptyText}</p>
           : entries.slice(0, 15).map((e) => (
             <div key={e.label} className="space-y-1.5">
-              <div className="flex flex-wrap items-baseline gap-x-3 text-[15px]">
+              <div className="flex flex-wrap items-baseline gap-x-3 text-[0.9375rem]">
                 <span className="min-w-0 flex-1 truncate font-medium" title={e.label}>{e.label}</span>
                 <span className="text-muted-foreground shrink-0 text-sm tabular-nums">
                   {fmtSize(e.bytes)}
@@ -3581,7 +3581,7 @@ function AccessKeysPage({ isAdmin }: { isAdmin: boolean }) {
       <Card>
         <CardHeader>
           <CardTitle className="text-base">S3 接入信息</CardTitle>
-          <CardDescription className="text-[15px] leading-relaxed">
+          <CardDescription className="text-[0.9375rem] leading-relaxed">
             Endpoint 与管理端同端口，path-style 寻址。把下面的地址填到 S3 客户端，再配上 Access Key 与 Secret Key。
           </CardDescription>
         </CardHeader>
@@ -3606,7 +3606,7 @@ function AccessKeysPage({ isAdmin }: { isAdmin: boolean }) {
             <>
               <DialogHeader>
                 <DialogTitle>Access Key 已创建</DialogTitle>
-                <DialogDescription className="text-[15px] leading-relaxed">
+                <DialogDescription className="text-[0.9375rem] leading-relaxed">
                   请立即复制保存下面两项，关闭后 Secret Key 无法再查看。
                 </DialogDescription>
               </DialogHeader>
@@ -3629,7 +3629,7 @@ function AccessKeysPage({ isAdmin }: { isAdmin: boolean }) {
             <>
               <DialogHeader>
                 <DialogTitle>新建 Access Key</DialogTitle>
-                <DialogDescription className="text-[15px] leading-relaxed">
+                <DialogDescription className="text-[0.9375rem] leading-relaxed">
                   描述用于区分用途（如「备份脚本」「rclone」），可留空。Secret 只在创建成功时显示一次。
                 </DialogDescription>
               </DialogHeader>
@@ -3664,7 +3664,7 @@ function AccessKeysPage({ isAdmin }: { isAdmin: boolean }) {
                             const checked = scopedBuckets.includes(b.name);
                             return (
                               <Label key={b.name} htmlFor={`scope-bucket-${b.name}`}
-                                className="hover:bg-muted/50 flex min-h-11 cursor-pointer items-center gap-2.5 rounded-md px-2.5 text-[15px]">
+                                className="hover:bg-muted/50 flex min-h-11 cursor-pointer items-center gap-2.5 rounded-md px-2.5 text-[0.9375rem]">
                                 <Checkbox id={`scope-bucket-${b.name}`} checked={checked} aria-label={`选择桶 ${b.name}`}
                                   className="size-5 shrink-0"
                                   onCheckedChange={(c) => setScopedBuckets((s) => c
@@ -3844,7 +3844,7 @@ function UsersPage({ currentUserId }: { currentUserId: number }) {
                 <div key={u.id} className={cn('bg-card space-y-3 rounded-lg border px-4 py-3.5',
                   u.disabled && 'opacity-70')}>
                   <div className="flex flex-wrap items-center gap-2">
-                    <span className="min-w-0 flex-1 truncate text-[15px] font-semibold">{u.username}</span>
+                    <span className="min-w-0 flex-1 truncate text-[0.9375rem] font-semibold">{u.username}</span>
                     {u.id === currentUserId && <Badge variant="secondary">我</Badge>}
                     {u.disabled && <Badge variant="destructive">已停用</Badge>}
                     {!!u.policy && <Badge variant="outline">有 IAM 策略</Badge>}
@@ -3977,7 +3977,7 @@ function UsersPage({ currentUserId }: { currentUserId: number }) {
         <DialogContent>
           <DialogHeader>
             <DialogTitle>新建用户</DialogTitle>
-            <DialogDescription className="text-[15px] leading-relaxed">
+            <DialogDescription className="text-[0.9375rem] leading-relaxed">
               普通用户登录后只能看到自己的桶与 Access Key；管理员可看到全部并管理用户。
             </DialogDescription>
           </DialogHeader>
@@ -4013,7 +4013,7 @@ function UsersPage({ currentUserId }: { currentUserId: number }) {
         <DialogContent className="sm:max-w-xl">
           <DialogHeader>
             <DialogTitle>重置密码{resetting ? `「${resetting.username}」` : ''}</DialogTitle>
-            <DialogDescription className="text-[15px] leading-relaxed">
+            <DialogDescription className="text-[0.9375rem] leading-relaxed">
               {newPassword
                 ? '新密码只显示这一次，请立即复制并转交该用户。'
                 : '可指定新密码，或留空由系统生成一个并只显示一次。重置后该用户需用新密码重新登录。'}
@@ -4054,7 +4054,7 @@ function UsersPage({ currentUserId }: { currentUserId: number }) {
         <DialogContent className="sm:max-w-xl">
           <DialogHeader>
             <DialogTitle>IAM 策略{policyUser ? `「${policyUser.username}」` : ''}</DialogTitle>
-            <DialogDescription className="text-[15px] leading-relaxed">
+            <DialogDescription className="text-[0.9375rem] leading-relaxed">
               用户级策略与桶策略一起决定该用户（含其 Access Key）的访问权限，Deny 优先。
               Action 如 s3:GetObject / s3:PutObject / s3:DeleteObject / s3:ListBucket / s3:*，
               Resource 用 arn:aws:s3:::桶名 或 arn:aws:s3:::桶名/*。无策略 = 按角色默认权限。
@@ -4346,7 +4346,7 @@ function BucketSettingsPage({ bucket, tab }: { bucket: string; tab: string }) {
   return (
     <div className="space-y-4">
       <Breadcrumb aria-label="目录路径">
-        <BreadcrumbList className="text-[15px]">
+        <BreadcrumbList className="text-[0.9375rem]">
           <BreadcrumbItem>
             <BreadcrumbLink href="#/buckets" className="flex min-h-11 items-center px-1 font-medium"
               onClick={(e) => { e.preventDefault(); go('#/buckets'); }}>存储桶</BreadcrumbLink>
@@ -4391,12 +4391,12 @@ function BucketSettingsPage({ bucket, tab }: { bucket: string; tab: string }) {
                     版本控制
                     {versioning && <VersioningBadge status={versioning} />}
                   </CardTitle>
-                  <CardDescription className="text-[15px] leading-relaxed">
+                  <CardDescription className="text-[0.9375rem] leading-relaxed">
                     启用后，每次覆盖或删除对象都会保留旧版本，可在对象浏览器的「版本历史」里下载、恢复或彻底删除某个版本。
                   </CardDescription>
                 </CardHeader>
                 <CardContent className="space-y-4">
-                  <dl className="space-y-3 text-[15px] leading-relaxed">
+                  <dl className="space-y-3 text-[0.9375rem] leading-relaxed">
                     <div className="flex gap-3">
                       <dt className="w-28 shrink-0 font-medium">未启用</dt>
                       <dd className="text-muted-foreground min-w-0 flex-1">覆盖直接替换、删除即消失，没有历史版本。启用后不能再回到此状态，只能暂停。</dd>
@@ -4438,7 +4438,7 @@ function BucketSettingsPage({ bucket, tab }: { bucket: string; tab: string }) {
               <Card>
                 <CardHeader>
                   <CardTitle className="text-base">桶策略（Bucket Policy）</CardTitle>
-                  <CardDescription className="text-[15px] leading-relaxed">
+                  <CardDescription className="text-[0.9375rem] leading-relaxed">
                     JSON 策略决定匿名与他人对本桶的访问。无策略 = 私有，仅所有者与管理员可访问。
                     Deny 优先于 Allow；Principal 可为 "*" 或用户名，Action 支持 s3:*，Resource 用
                     arn:aws:s3:::{bucket} 或 arn:aws:s3:::{bucket}/*。Statement 可带 Condition：
@@ -4498,21 +4498,21 @@ function BucketSettingsPage({ bucket, tab }: { bucket: string; tab: string }) {
               <Card>
                 <CardHeader>
                   <CardTitle className="text-base">生命周期规则</CardTitle>
-                  <CardDescription className="text-[15px] leading-relaxed">
+                  <CardDescription className="text-[0.9375rem] leading-relaxed">
                     按前缀自动过期对象、中止未完成的分片上传、清理旧版本。天数填 0 或留空 = 不启用该项；前缀留空 = 全桶。
                     对象也可按日期过期：到达所选日期（UTC 00:00）后匹配对象被删除，与过期天数可并存、任一触发。
                   </CardDescription>
                 </CardHeader>
                 <CardContent className="space-y-3">
                   {rules.length === 0 && (
-                    <p className="text-muted-foreground text-[15px] leading-relaxed">
+                    <p className="text-muted-foreground text-[0.9375rem] leading-relaxed">
                       当前没有生命周期规则，对象不会被自动删除。
                     </p>
                   )}
                   {rules.map((r, i) => (
                     <div key={i} className="bg-card space-y-3 rounded-lg border px-3.5 py-3.5">
                       <div className="flex items-center gap-2">
-                        <p className="flex-1 text-[15px] font-medium">规则 {i + 1}</p>
+                        <p className="flex-1 text-[0.9375rem] font-medium">规则 {i + 1}</p>
                         <Tooltip><TooltipTrigger render={<Button variant="ghost" size="icon" className="text-destructive"
                           aria-label={`删除规则 ${i + 1}`}
                           onClick={() => setRules((x) => x.filter((_, j) => j !== i))}><Trash2 /></Button>} /><TooltipContent>删除这条规则</TooltipContent></Tooltip>
@@ -4584,7 +4584,7 @@ function BucketSettingsPage({ bucket, tab }: { bucket: string; tab: string }) {
               <Card>
                 <CardHeader>
                   <CardTitle className="text-base">桶配额</CardTitle>
-                  <CardDescription className="text-[15px] leading-relaxed">
+                  <CardDescription className="text-[0.9375rem] leading-relaxed">
                     当前用量 {config ? `${fmtSize(config.used_bytes)} · ${fmtNum(config.used_objects)} 个对象` : '—'}。
                     留空 = 不限；超限的新写入会被拒绝（覆盖同名对象按新大小计算）。
                   </CardDescription>
@@ -4611,7 +4611,7 @@ function BucketSettingsPage({ bucket, tab }: { bucket: string; tab: string }) {
               <Card>
                 <CardHeader>
                   <CardTitle className="flex items-center gap-2 text-base"><Globe className="size-4.5" />CORS 跨域</CardTitle>
-                  <CardDescription className="text-[15px] leading-relaxed">
+                  <CardDescription className="text-[0.9375rem] leading-relaxed">
                     规则 JSON 数组：allowed_origins / allowed_methods 必填，可选 allowed_headers、
                     expose_headers、max_age_secs。预检 OPTIONS 与实际响应头都会生效；留空保存 = 清空。
                   </CardDescription>
@@ -4637,13 +4637,13 @@ function BucketSettingsPage({ bucket, tab }: { bucket: string; tab: string }) {
               <Card>
                 <CardHeader>
                   <CardTitle className="flex items-center gap-2 text-base"><Globe className="size-4.5" />静态网站托管</CardTitle>
-                  <CardDescription className="text-[15px] leading-relaxed">
+                  <CardDescription className="text-[0.9375rem] leading-relaxed">
                     启用后可通过 <code className="bg-muted rounded px-1.5 py-0.5 font-mono text-xs">/website/{bucket}/</code>
                     公开访问（无需登录），目录自动打开索引文档，找不到时返回错误文档。
                   </CardDescription>
                 </CardHeader>
                 <CardContent className="space-y-3">
-                  <Label className="flex min-h-11 cursor-pointer flex-wrap items-center gap-x-3 gap-y-1 text-[15px] font-medium">
+                  <Label className="flex min-h-11 cursor-pointer flex-wrap items-center gap-x-3 gap-y-1 text-[0.9375rem] font-medium">
                     <Switch checked={siteEnabled} onCheckedChange={setSiteEnabled} aria-label="启用静态网站" />
                     启用静态网站
                   </Label>
@@ -4679,7 +4679,7 @@ function BucketSettingsPage({ bucket, tab }: { bucket: string; tab: string }) {
               <Card>
                 <CardHeader>
                   <CardTitle className="flex items-center gap-2 text-base"><Lock className="size-4.5" />对象锁与加密</CardTitle>
-                  <CardDescription className="text-[15px] leading-relaxed">
+                  <CardDescription className="text-[0.9375rem] leading-relaxed">
                     对象锁：新写入对象默认保留 N 天，保留期内禁止删除/覆盖（治理模式，保留期只能延长）。
                     桶加密（SSE AES-256-GCM）：启用后新写入的 blob 加密落盘、读取透明解密，旧对象不受影响；
                     密钥保存在服务端数据库中，请勿丢失数据库。
@@ -4691,7 +4691,7 @@ function BucketSettingsPage({ bucket, tab }: { bucket: string; tab: string }) {
                     <Input id="lock-days" type="number" min={0} value={lockDays} className="max-w-48"
                       placeholder="如：30" onChange={(e) => setLockDays(e.target.value)} />
                   </div>
-                  <Label className="flex min-h-11 cursor-pointer flex-wrap items-center gap-x-3 gap-y-1 text-[15px] font-medium">
+                  <Label className="flex min-h-11 cursor-pointer flex-wrap items-center gap-x-3 gap-y-1 text-[0.9375rem] font-medium">
                     <Switch checked={encryption} onCheckedChange={setEncryption} aria-label="启用桶加密" />
                     启用桶加密（SSE）
                   </Label>
@@ -4707,13 +4707,13 @@ function BucketSettingsPage({ bucket, tab }: { bucket: string; tab: string }) {
               <Card>
                 <CardHeader>
                   <CardTitle className="flex items-center gap-2 text-base"><CopyCheck className="size-4.5" />复制（Replication）</CardTitle>
-                  <CardDescription className="text-[15px] leading-relaxed">
+                  <CardDescription className="text-[0.9375rem] leading-relaxed">
                     新对象写入后异步复制到目标桶同名 key（可按前缀过滤）；历史对象不回填。
                     打开「同步删除」后，本桶删除也会删掉目标桶的副本。
                   </CardDescription>
                 </CardHeader>
                 <CardContent className="space-y-3">
-                  <Label className="flex min-h-11 cursor-pointer flex-wrap items-center gap-x-3 gap-y-1 text-[15px] font-medium">
+                  <Label className="flex min-h-11 cursor-pointer flex-wrap items-center gap-x-3 gap-y-1 text-[0.9375rem] font-medium">
                     <Switch checked={repEnabled} onCheckedChange={setRepEnabled} aria-label="启用复制" />
                     启用复制
                   </Label>
@@ -4731,7 +4731,7 @@ function BucketSettingsPage({ bucket, tab }: { bucket: string; tab: string }) {
                         placeholder="空 = 全部对象" onChange={(e) => setRepPrefix(e.target.value)} />
                     </div>
                   </div>
-                  <Label className="flex min-h-11 cursor-pointer flex-wrap items-center gap-x-3 gap-y-1 text-[15px] font-medium">
+                  <Label className="flex min-h-11 cursor-pointer flex-wrap items-center gap-x-3 gap-y-1 text-[0.9375rem] font-medium">
                     <Switch checked={repDeleteSync} onCheckedChange={setRepDeleteSync}
                       aria-label="复制同步删除" />
                     同步删除（delete_sync）
@@ -4756,7 +4756,7 @@ function BucketSettingsPage({ bucket, tab }: { bucket: string; tab: string }) {
               <Card>
                 <CardHeader>
                   <CardTitle className="flex items-center gap-2 text-base"><Bell className="size-4.5" />事件通知（Webhook）</CardTitle>
-                  <CardDescription className="text-[15px] leading-relaxed">
+                  <CardDescription className="text-[0.9375rem] leading-relaxed">
                     对象写入/删除后向该 URL POST JSON（event/bucket/key/size/etag/time），失败只记日志、不阻塞操作。
                   </CardDescription>
                 </CardHeader>
@@ -4767,10 +4767,10 @@ function BucketSettingsPage({ bucket, tab }: { bucket: string; tab: string }) {
                       placeholder="https://example.com/hook" onChange={(e) => setHookUrl(e.target.value)} />
                   </div>
                   <div className="flex flex-wrap gap-4">
-                    <Label className="flex min-h-11 cursor-pointer items-center gap-2.5 text-[15px]">
+                    <Label className="flex min-h-11 cursor-pointer items-center gap-2.5 text-[0.9375rem]">
                       <Switch checked={hookPut} onCheckedChange={setHookPut} aria-label="通知写入事件" />写入（put）
                     </Label>
-                    <Label className="flex min-h-11 cursor-pointer items-center gap-2.5 text-[15px]">
+                    <Label className="flex min-h-11 cursor-pointer items-center gap-2.5 text-[0.9375rem]">
                       <Switch checked={hookDelete} onCheckedChange={setHookDelete} aria-label="通知删除事件" />删除（delete）
                     </Label>
                   </div>
@@ -4806,13 +4806,13 @@ function BucketSettingsPage({ bucket, tab }: { bucket: string; tab: string }) {
               <Card>
                 <CardHeader>
                   <CardTitle className="flex items-center gap-2 text-base"><ScrollText className="size-4.5" />清单（Inventory）</CardTitle>
-                  <CardDescription className="text-[15px] leading-relaxed">
+                  <CardDescription className="text-[0.9375rem] leading-relaxed">
                     定期把本桶全部对象的清单（key、大小、ETag、存储类型等）生成为 CSV
                     写入目标桶，供审计、盘点与离线分析。启用后按服务端周期自动生成，也可手动立即生成一次。
                   </CardDescription>
                 </CardHeader>
                 <CardContent className="space-y-3">
-                  <Label className="flex min-h-11 cursor-pointer flex-wrap items-center gap-x-3 gap-y-1 text-[15px] font-medium">
+                  <Label className="flex min-h-11 cursor-pointer flex-wrap items-center gap-x-3 gap-y-1 text-[0.9375rem] font-medium">
                     <Switch checked={invEnabled} onCheckedChange={setInvEnabled}
                       aria-label="启用 Inventory 清单" />
                     启用 Inventory 清单
@@ -4866,7 +4866,7 @@ function BucketSettingsPage({ bucket, tab }: { bucket: string; tab: string }) {
               <Card>
                 <CardHeader>
                   <CardTitle className="flex items-center gap-2 text-base"><Archive className="size-4.5" />备份</CardTitle>
-                  <CardDescription className="text-[15px] leading-relaxed">
+                  <CardDescription className="text-[0.9375rem] leading-relaxed">
                     把桶内全部当前对象打包成 zip 下载（条目名为对象 key）。
                   </CardDescription>
                 </CardHeader>
@@ -5346,7 +5346,7 @@ function DocsPage() {
                     )}>
                       <ChevronRight className={cn('text-muted-foreground size-4 shrink-0 transition-transform',
                         groupOpen && 'rotate-90')} />
-                      <span className="min-w-0 flex-1 truncate text-[15px] font-semibold">{group}</span>
+                      <span className="min-w-0 flex-1 truncate text-[0.9375rem] font-semibold">{group}</span>
                       <Badge variant="secondary">{list.length} 个接口</Badge>
                     </CollapsibleTrigger>
                     <CollapsibleContent>{list.map((op) => {
@@ -5512,7 +5512,7 @@ function DocsPage() {
           <CardContent className="space-y-3 pt-1">
             <SecretRow label="Endpoint" value={endpoint} />
             <SecretRow label="寻址方式" value="path-style（/{bucket}/{key}）" />
-            <p className="text-[15px] leading-relaxed">
+            <p className="text-[0.9375rem] leading-relaxed">
               签名：AWS SigV4，用 Access Key + Secret Key（在「Access Key」页创建，权限与桶范围在创建时设定）。
               S3 接口与管理端同端口；匿名请求按桶策略评估，策略未允许时返回 403 AccessDenied。
               错误响应为 S3 XML 格式（Code / Message）。
@@ -5522,7 +5522,7 @@ function DocsPage() {
         <div className="bg-card overflow-hidden rounded-lg border">
           {S3_OPERATIONS.map(([name, desc]) => (
             <div key={name} className="flex flex-wrap gap-x-3 gap-y-1 border-b px-4 py-3 last:border-b-0">
-              <span className="w-full text-[15px] font-medium sm:w-64 sm:shrink-0">{name}</span>
+              <span className="w-full text-[0.9375rem] font-medium sm:w-64 sm:shrink-0">{name}</span>
               <span className="text-muted-foreground min-w-0 flex-1 text-sm leading-relaxed">{desc}</span>
             </div>
           ))}
@@ -5604,7 +5604,7 @@ function ChangePasswordDialog({ open, onClose }: { open: boolean; onClose: () =>
       <DialogContent>
         <DialogHeader>
           <DialogTitle>修改密码与两步验证</DialogTitle>
-          <DialogDescription className="text-[15px] leading-relaxed">
+          <DialogDescription className="text-[0.9375rem] leading-relaxed">
             修改登录密码不影响 Access Key；两步验证（TOTP）启用后登录需验证码。
           </DialogDescription>
         </DialogHeader>
@@ -5612,7 +5612,7 @@ function ChangePasswordDialog({ open, onClose }: { open: boolean; onClose: () =>
           <>
             <Alert>
               <Check className="size-5" />
-              <AlertTitle className="text-[15px]">密码已修改，下次登录请使用新密码。</AlertTitle>
+              <AlertTitle className="text-[0.9375rem]">密码已修改，下次登录请使用新密码。</AlertTitle>
             </Alert>
             <DialogFooter><Button onClick={onClose}>完成</Button></DialogFooter>
           </>
@@ -5643,7 +5643,7 @@ function ChangePasswordDialog({ open, onClose }: { open: boolean; onClose: () =>
           </form>
         )}
         <div className="space-y-3 pt-1"><Separator />
-          <p className="flex items-center gap-1.5 text-[15px] font-medium">
+          <p className="flex items-center gap-1.5 text-[0.9375rem] font-medium">
             <KeySquare className="size-4.5" />两步验证（TOTP）
             {totpEnabled === true && <Badge variant="secondary">已启用</Badge>}
             {totpEnabled === false && <Badge variant="outline">未启用</Badge>}
@@ -5893,7 +5893,7 @@ function SettingsPage() {
           <CardTitle className="flex items-center gap-2 text-base">
             <Archive className="size-4.5" />自动备份
           </CardTitle>
-          <CardDescription className="text-[15px] leading-relaxed">
+          <CardDescription className="text-[0.9375rem] leading-relaxed">
             按间隔把全部桶配置与数据清单备份到目标桶，超出保留份数的旧备份自动清理。
             间隔填 0 = 关闭自动备份（仍可手动立即备份）。
           </CardDescription>
@@ -5970,7 +5970,7 @@ function SettingsPage() {
           <CardTitle className="flex items-center gap-2 text-base">
             <Bell className="size-4.5" />告警
           </CardTitle>
-          <CardDescription className="text-[15px] leading-relaxed">
+          <CardDescription className="text-[0.9375rem] leading-relaxed">
             磁盘用量或桶配额用量超过阈值时，向 Webhook URL POST 告警 JSON。
             Webhook 留空 = 不发送（仍可手动检查当前状态）。
           </CardDescription>
@@ -6056,7 +6056,7 @@ function SettingsPage() {
           <CardTitle className="flex items-center gap-2 text-base">
             <Gauge className="size-4.5" />限速
           </CardTitle>
-          <CardDescription className="text-[15px] leading-relaxed">
+          <CardDescription className="text-[0.9375rem] leading-relaxed">
             全局上传 / 下载速率上限（MB/s），0 = 不限速。对 REST 与 S3 接口的新请求生效。
           </CardDescription>
         </CardHeader>
@@ -6097,7 +6097,7 @@ function SettingsPage() {
           <CardTitle className="flex items-center gap-2 text-base">
             <Globe className="size-4.5" />OIDC 单点登录（SSO）
           </CardTitle>
-          <CardDescription className="text-[15px] leading-relaxed">
+          <CardDescription className="text-[0.9375rem] leading-relaxed">
             配置后登录页会出现「使用 SSO 登录」。Issuer 填身份提供方地址
             （如 https://accounts.google.com 或自建 Keycloak 的 realm 地址），
             Redirect URI 须与提供方后台登记的一致，一般为
@@ -6134,7 +6134,7 @@ function SettingsPage() {
             </div>
           </div>
           {oidcHasSecret && (
-            <Label htmlFor="oidc-clear-secret" className="flex min-h-11 cursor-pointer items-center gap-2.5 text-[15px]">
+            <Label htmlFor="oidc-clear-secret" className="flex min-h-11 cursor-pointer items-center gap-2.5 text-[0.9375rem]">
               <Checkbox id="oidc-clear-secret" checked={oidcClearSecret} aria-label="保存时清除已保存的 Client Secret"
                 className="size-5 shrink-0"
                 onCheckedChange={(c) => { setOidcClearSecret(!!c); if (c) setOidcSecret(''); }} />
@@ -6172,7 +6172,7 @@ function SettingsPage() {
       <Card>
         <CardHeader>
           <CardTitle className="text-base">备份与导出</CardTitle>
-          <CardDescription className="text-[15px] leading-relaxed">
+          <CardDescription className="text-[0.9375rem] leading-relaxed">
             导出全部桶配置、策略、生命周期、用户与密钥清单为 JSON（不含密码哈希与密钥 secret）。
             单桶数据在桶设置「高级」里打包 zip 下载。
           </CardDescription>
@@ -6188,7 +6188,7 @@ function SettingsPage() {
       <Card>
         <CardHeader>
           <CardTitle className="text-base">HTTPS 与域名接入</CardTitle>
-          <CardDescription className="text-[15px] leading-relaxed">
+          <CardDescription className="text-[0.9375rem] leading-relaxed">
             本服务监听 9000 端口（HTTP）。把域名解析到服务器后，用 Caddy 或 Nginx 反代即可获得 HTTPS；
             反代后建议给服务设置环境变量 TRUST_PROXY_HEADERS=1，桶策略的来源 IP 与 SecureTransport
             条件会按转发头判断（仅在可信反代后开启）。
@@ -6291,7 +6291,7 @@ function Shell({ user, route, dark, onToggleTheme, onLogout }: {
                     <SidebarMenuItem key={n.hash}>
                       <SidebarMenuButton isActive={n.name.includes(route.name)}
                         tooltip={n.label} onClick={() => go(n.hash)}
-                        className="min-h-11 text-[15px] [&_svg]:size-5">
+                        className="min-h-11 text-[0.9375rem] [&_svg]:size-5">
                         {n.icon}
                         <span className="min-w-0 truncate">{n.label}</span>
                       </SidebarMenuButton>
@@ -6311,7 +6311,7 @@ function Shell({ user, route, dark, onToggleTheme, onLogout }: {
               </AvatarFallback>
             </Avatar>
             <div className="min-w-0 flex-1 group-data-[collapsible=icon]:hidden">
-              <p className="truncate text-[15px] leading-tight font-semibold">{user.username}</p>
+              <p className="truncate text-[0.9375rem] leading-tight font-semibold">{user.username}</p>
               <p className="text-muted-foreground truncate text-sm leading-tight">{roleLabel}</p>
             </div>
             <Tooltip><TooltipTrigger render={<Button variant="ghost" size="icon" className="shrink-0"
@@ -6468,7 +6468,7 @@ function Shell({ user, route, dark, onToggleTheme, onLogout }: {
         <SheetContent>
           <SheetHeader>
             <SheetTitle>全部功能</SheetTitle>
-            <SheetDescription className="text-[15px] leading-relaxed">
+            <SheetDescription className="text-[0.9375rem] leading-relaxed">
               {user.username} · {roleLabel}
             </SheetDescription>
           </SheetHeader>
@@ -6482,7 +6482,7 @@ function Shell({ user, route, dark, onToggleTheme, onLogout }: {
                     <Button key={n.hash} type="button" variant="ghost"
                       aria-current={active ? 'page' : undefined}
                       onClick={() => { setMoreOpen(false); go(n.hash); }}
-                      className={cn('flex h-auto min-h-12 w-full items-center justify-start gap-3 px-2.5 text-left text-[15px] font-medium whitespace-normal [&_svg]:size-5',
+                      className={cn('flex h-auto min-h-12 w-full items-center justify-start gap-3 px-2.5 text-left text-[0.9375rem] font-medium whitespace-normal [&_svg]:size-5',
                         active ? 'bg-accent text-accent-foreground' : 'hover:bg-muted/60')}>
                       {n.icon}
                       <span className="min-w-0 flex-1 truncate">{n.label}</span>
