@@ -2041,8 +2041,7 @@ function BucketPage({ bucket, prefix }: { bucket: string; prefix: string }) {
             <SheetTitle className="pr-8 break-all">{detailKey}</SheetTitle>
             <SheetDescription>对象详情</SheetDescription>
           </SheetHeader>
-          <Tabs value={detailTab}
-            onValueChange={(v) => setDetailTab(String(v) as DetailTab)}
+          <Tabs value="detail"
             className="min-h-0 flex-1">
             <div className="min-h-0 flex-1 overflow-y-auto pr-0.5">
               <TabsContent value="detail" className="space-y-4 pt-2">

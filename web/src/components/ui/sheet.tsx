@@ -82,7 +82,7 @@ function SheetHeader({ className, ...props }: React.ComponentProps<"div">) {
   return (
     <div
       data-slot="sheet-header"
-      className={cn("flex flex-col gap-2", className)}
+      className={cn("-mx-4 flex flex-col gap-2 border-b px-4 pb-4 sm:-mx-6 sm:px-6", className)}
       {...props}
     />
   )
@@ -92,7 +92,7 @@ function SheetFooter({ className, ...props }: React.ComponentProps<"div">) {
   return (
     <div
       data-slot="sheet-footer"
-      className={cn("mt-auto flex flex-col-reverse gap-2 [&>*]:w-full sm:flex-row sm:justify-end sm:[&>*]:w-auto", className)}
+      className={cn("-mx-4 -mb-4 mt-auto flex flex-col-reverse gap-2 border-t px-4 pt-4 pb-4 [&>*]:w-full sm:-mx-6 sm:-mb-6 sm:flex-row sm:justify-end sm:px-6 sm:pb-6 sm:[&>*]:w-auto", className)}
       {...props}
     />
   )
