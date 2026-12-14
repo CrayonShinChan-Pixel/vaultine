@@ -410,7 +410,7 @@ export function ImageTools({ bucket, objectKey, onDone }: {
               onChange={(e) => setQuality(e.target.value)} />
           </FormField>
         )}
-        <Label htmlFor="image-overwrite" className="flex min-h-11 cursor-pointer items-center gap-3 text-[15px] font-medium">
+        <Label htmlFor="image-overwrite" className="flex min-h-11 cursor-pointer flex-wrap items-center gap-x-3 gap-y-1 text-[15px] font-medium">
           <Switch id="image-overwrite" checked={overwrite} onCheckedChange={setOverwrite} aria-label="覆盖原图" />
           覆盖原图
           <span className="text-muted-foreground text-sm font-normal">关 = 写入新的输出 key</span>
@@ -1080,7 +1080,7 @@ export function AdminExtras() {
         </div>
         {groupNote('recycle-clean')}
         <div className="space-y-2.5 pt-1"><Separator />
-          <Label htmlFor="clean-orphans" className="flex min-h-11 cursor-pointer items-center gap-3 text-[15px] font-medium">
+          <Label htmlFor="clean-orphans" className="flex min-h-11 cursor-pointer flex-wrap items-center gap-x-3 gap-y-1 text-[15px] font-medium">
             <Switch id="clean-orphans" checked={cleanOrphans} onCheckedChange={setCleanOrphans}
               aria-label="巡检时清理孤儿文件" />
             巡检时清理孤儿文件

@@ -341,12 +341,14 @@ function ConfirmDialog({ open, title, desc, confirmLabel, onClose, onConfirm }: 
 
 function PageHead({ title, desc, actions }: { title: string; desc?: string; actions?: React.ReactNode }) {
   return (
-    <div className="mb-4 flex flex-wrap items-end gap-3 sm:mb-5">
+    <div className="mb-4 flex flex-col gap-3 sm:mb-5 sm:flex-row sm:flex-wrap sm:items-end">
       <div className="min-w-0 flex-1">
         <h2 className="truncate text-xl font-semibold tracking-tight sm:text-2xl">{title}</h2>
-        {desc && <p className="text-muted-foreground mt-1 text-sm leading-relaxed">{desc}</p>}
+        {desc && <p className="text-muted-foreground mt-1 text-sm leading-relaxed break-words">{desc}</p>}
       </div>
-      {actions && <div className="flex flex-wrap items-center gap-2">{actions}</div>}
+      {actions && (
+        <div className="flex flex-wrap items-center gap-2 max-sm:[&>button]:flex-1">{actions}</div>
+      )}
     </div>
   );
 }
@@ -805,16 +807,16 @@ function BucketsPage({ isAdmin }: { isAdmin: boolean }) {
               action={<Button onClick={() => setCreateOpen(true)}><Plus />新建桶</Button>} />
           : (
             <Card className="gap-0 overflow-hidden py-0">
-              <Table>
+              <Table className="max-sm:table-fixed">
                 <TableHeader>
                   <TableRow>
                     <TableHead className="pl-4">名称</TableHead>
                     <TableHead className="hidden md:table-cell">所有者</TableHead>
                     <TableHead className="hidden sm:table-cell">版本控制</TableHead>
-                    <TableHead className="text-right">对象数</TableHead>
-                    <TableHead className="text-right">容量</TableHead>
+                    <TableHead className="hidden text-right sm:table-cell">对象数</TableHead>
+                    <TableHead className="hidden text-right sm:table-cell">容量</TableHead>
                     <TableHead className="hidden lg:table-cell">创建时间</TableHead>
-                    <TableHead className="pr-4 text-right">操作</TableHead>
+                    <TableHead className="w-44 pr-2 text-right sm:w-auto sm:pr-4">操作</TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
@@ -824,22 +826,26 @@ function BucketsPage({ isAdmin }: { isAdmin: boolean }) {
                         <Button type="button" variant="ghost" onClick={() => go(bucketHash(b.name))}
                           className="flex h-auto min-h-11 items-center justify-start gap-2.5 px-1 text-left font-medium whitespace-normal">
                           <HardDrive className="text-muted-foreground size-4.5 shrink-0" />
-                          <span className="max-w-[42vw] truncate sm:max-w-xs">{b.name}</span>
+                          <span className="max-w-[30vw] truncate sm:max-w-xs">{b.name}</span>
                         </Button>
                         <span className="mt-1 flex flex-wrap items-center gap-1.5 sm:hidden">
                           <VersioningBadge status={b.versioning} />
-                          {b.owner && <span className="text-muted-foreground text-sm">所有者 {b.owner}</span>}
+                          {b.encryption && <Badge variant="secondary">已加密</Badge>}
+                          <span className="text-muted-foreground text-sm tabular-nums">
+                            {fmtNum(b.object_count)} 个对象 · {fmtSize(b.total_bytes)}
+                            {b.owner ? ` · ${b.owner}` : ''}
+                          </span>
                         </span>
                       </TableCell>
                       <TableCell className="hidden md:table-cell">{b.owner ?? '—'}</TableCell>
                       <TableCell className="hidden sm:table-cell"><VersioningBadge status={b.versioning} /></TableCell>
-                      <TableCell className="text-right tabular-nums">
+                      <TableCell className="hidden text-right tabular-nums sm:table-cell">
                         {fmtNum(b.object_count)}
                         {b.quota_objects != null && (
                           <span className="text-muted-foreground block text-sm">/ {fmtNum(b.quota_objects)}</span>
                         )}
                       </TableCell>
-                      <TableCell className="text-right tabular-nums">
+                      <TableCell className="hidden text-right tabular-nums sm:table-cell">
                         {fmtSize(b.total_bytes)}
                         {b.quota_bytes != null && (
                           <span className="text-muted-foreground block text-sm">/ {fmtSize(b.quota_bytes)}</span>
@@ -848,7 +854,7 @@ function BucketsPage({ isAdmin }: { isAdmin: boolean }) {
                       </TableCell>
                       <TableCell className="text-muted-foreground hidden tabular-nums lg:table-cell">{fmtDate(b.created_at)}</TableCell>
                       <TableCell className="pr-4">
-                        <div className="flex justify-end gap-1">
+                        <div className="flex justify-end gap-0 sm:gap-1">
                           <Button variant="ghost" size="sm" className="hidden sm:inline-flex" onClick={() => go(bucketHash(b.name))}>打开</Button>
                           <Tooltip><TooltipTrigger render={<Button variant="ghost" size="icon" aria-label={`整桶备份 ${b.name}`} onClick={() => bucketBackupZip(b.name).catch((e) => setErr((e as Error).message))}><Archive /></Button>} /><TooltipContent>整桶备份 zip</TooltipContent></Tooltip>
                           {isAdmin && (
@@ -1054,7 +1060,7 @@ function MigrateDialog({ source, buckets, onClose, onDone }: {
               <ErrorText>{targetErr}</ErrorText>
             )}
           </div>
-          <Label className="flex min-h-11 cursor-pointer items-center gap-3 text-[15px] font-medium">
+          <Label className="flex min-h-11 cursor-pointer flex-wrap items-center gap-x-3 gap-y-1 text-[15px] font-medium">
             <Switch checked={includeVersions} onCheckedChange={setIncludeVersions}
               aria-label="包含历史版本" />
             包含历史版本
@@ -1760,7 +1766,7 @@ function BucketPage({ bucket, prefix }: { bucket: string; prefix: string }) {
               />
             : (
               <Card className="gap-0 overflow-hidden py-0">
-                <Table>
+                <Table className="max-sm:table-fixed">
                   <TableHeader>
                     <TableRow>
                       <TableHead className="w-11 pl-4">
@@ -1770,9 +1776,9 @@ function BucketPage({ bucket, prefix }: { bucket: string; prefix: string }) {
                             ? new Set(objects.map((o) => o.key)) : new Set())} />
                       </TableHead>
                       <TableHead>名称</TableHead>
-                      <TableHead className="w-24 text-right">大小</TableHead>
+                      <TableHead className="hidden w-24 text-right sm:table-cell">大小</TableHead>
                       <TableHead className="hidden w-44 lg:table-cell">修改时间</TableHead>
-                      <TableHead className="w-32 pr-4 text-right">操作</TableHead>
+                      <TableHead className="w-14 pr-4 text-right sm:w-32">操作</TableHead>
                     </TableRow>
                   </TableHeader>
                   <TableBody>
@@ -1785,19 +1791,19 @@ function BucketPage({ bucket, prefix }: { bucket: string; prefix: string }) {
                           <Button type="button" variant="ghost" onClick={() => go(bucketHash(bucket, f.prefix))}
                             className="flex h-auto min-h-11 items-center justify-start gap-2.5 px-1 text-left font-medium whitespace-normal">
                             <Folder className="size-5 shrink-0" />
-                            <span className="max-w-[46vw] truncate sm:max-w-md">{f.name.replace(/\/$/, '')}</span>
+                            <span className="max-w-[45vw] truncate sm:max-w-md">{f.name.replace(/\/$/, '')}</span>
                           </Button>
                         </TableCell>
-                        <TableCell className="text-muted-foreground text-right">—</TableCell>
+                        <TableCell className="text-muted-foreground hidden text-right sm:table-cell">—</TableCell>
                         <TableCell className="text-muted-foreground hidden lg:table-cell">—</TableCell>
                         <TableCell className="pr-4">
                           <div className="flex items-center justify-end gap-1">
-                            <Tooltip><TooltipTrigger render={<Button variant="ghost" size="icon" aria-label={`重命名文件夹 ${f.prefix}`}
+                            <Tooltip><TooltipTrigger render={<Button variant="ghost" size="icon" className="max-sm:hidden" aria-label={`重命名文件夹 ${f.prefix}`}
                               onClick={() => {
                                 setFolderRenameErr('');
                                 setFolderRename({ from: f.prefix, value: f.name.replace(/\/$/, '') });
                               }}><Pencil /></Button>} /><TooltipContent>重命名文件夹</TooltipContent></Tooltip>
-                            <Tooltip><TooltipTrigger render={<Button variant="ghost" size="icon" className="text-destructive"
+                            <Tooltip><TooltipTrigger render={<Button variant="ghost" size="icon" className="text-destructive max-sm:hidden"
                               aria-label={`删除文件夹 ${f.prefix}`}
                               onClick={() => setFolderDeleting(f)}><Trash2 /></Button>} /><TooltipContent>删除文件夹（递归）</TooltipContent></Tooltip>
                             <DropdownMenu>
@@ -1839,7 +1845,7 @@ function BucketPage({ bucket, prefix }: { bucket: string; prefix: string }) {
                                 </DropdownMenuItem>
                               </DropdownMenuContent>
                             </DropdownMenu>
-                            <ChevronRight className="text-muted-foreground size-4 shrink-0" />
+                            <ChevronRight className="text-muted-foreground size-4 shrink-0 max-sm:hidden" />
                           </div>
                         </TableCell>
                       </TableRow>
@@ -1874,14 +1880,17 @@ function BucketPage({ bucket, prefix }: { bucket: string; prefix: string }) {
                               ? <ObjectThumb bucket={bucket} objectKey={o.key} />
                               : fileIcon(o.name || o.key)}
                             <span className="min-w-0">
-                              <span className="block max-w-[46vw] truncate font-medium sm:max-w-md">
+                              <span className="block max-w-[45vw] truncate font-medium sm:max-w-md">
                                 {search ? o.key : (o.name || o.key)}
                               </span>
                               {search && o.key.includes('/') && (
-                                <span className="text-muted-foreground block max-w-[46vw] truncate text-sm sm:max-w-md">
+                                <span className="text-muted-foreground block max-w-[45vw] truncate text-sm sm:max-w-md">
                                   {o.key.slice(0, o.key.lastIndexOf('/') + 1)}
                                 </span>
                               )}
+                              <span className="text-muted-foreground block max-w-[45vw] truncate text-sm tabular-nums sm:hidden">
+                                {fmtSize(o.size)} · {fmtDate(o.last_modified)}
+                              </span>
                               {isArchivedClass(o.storage_class) && (
                                 <span className="mt-1 flex">
                                   <StorageClassBadge sc={o.storage_class} restored={isRestored(o)} />
@@ -1890,7 +1899,7 @@ function BucketPage({ bucket, prefix }: { bucket: string; prefix: string }) {
                             </span>
                           </Button>
                         </TableCell>
-                        <TableCell className="text-right tabular-nums">{fmtSize(o.size)}</TableCell>
+                        <TableCell className="hidden text-right tabular-nums sm:table-cell">{fmtSize(o.size)}</TableCell>
                         <TableCell className="text-muted-foreground hidden tabular-nums lg:table-cell">{fmtDate(o.last_modified)}</TableCell>
                         <TableCell className="relative pr-4">
                           {swipe?.key === o.key && swipe.dx < 0 && (
@@ -1903,10 +1912,10 @@ function BucketPage({ bucket, prefix }: { bucket: string; prefix: string }) {
                           )}
                           <div className="flex items-center justify-end gap-1">
                             {versioning !== 'disabled' && (
-                              <Tooltip><TooltipTrigger render={<Button variant="ghost" size="icon" aria-label={`查看版本 ${o.key}`}
+                              <Tooltip><TooltipTrigger render={<Button variant="ghost" size="icon" className="max-sm:hidden" aria-label={`查看版本 ${o.key}`}
                                 onClick={() => setVersionsKey(o.key)}><History /></Button>} /><TooltipContent>版本历史</TooltipContent></Tooltip>
                             )}
-                            <Tooltip><TooltipTrigger render={<Button variant="ghost" size="icon" aria-label={`下载 ${o.key}`}
+                            <Tooltip><TooltipTrigger render={<Button variant="ghost" size="icon" className="max-sm:hidden" aria-label={`下载 ${o.key}`}
                               onClick={() => doDownload(o)}><Download /></Button>} /><TooltipContent>下载</TooltipContent></Tooltip>
                             <DropdownMenu>
                               <DropdownMenuTrigger render={<Button variant="ghost" size="icon" />} aria-label={`更多操作 ${o.key}`}>
@@ -2513,7 +2522,7 @@ function BucketPage({ bucket, prefix }: { bucket: string; prefix: string }) {
                 以 / 结尾的前缀；不写结尾的 / 会自动补上。目标目录不存在也会自动形成。
               </p>
             </div>
-            <Label className="flex min-h-11 cursor-pointer items-center gap-3 text-[15px] font-medium">
+            <Label className="flex min-h-11 cursor-pointer flex-wrap items-center gap-x-3 gap-y-1 text-[15px] font-medium">
               <Switch checked={!!folderOp?.overwrite}
                 onCheckedChange={(c) => setFolderOp((a) => (a ? { ...a, overwrite: c } : a))}
                 aria-label="覆盖目标已存在的对象" />
@@ -2976,7 +2985,7 @@ function SearchPage({ initialBucket }: { initialBucket: string }) {
                     <TableRow>
                       <TableHead className="pl-4">对象</TableHead>
                       <TableHead className="hidden md:table-cell">桶</TableHead>
-                      <TableHead className="text-right">大小</TableHead>
+                      <TableHead className="hidden text-right sm:table-cell">大小</TableHead>
                       <TableHead className="hidden lg:table-cell">修改时间</TableHead>
                       <TableHead className="pr-4 text-right">操作</TableHead>
                     </TableRow>
@@ -2991,10 +3000,10 @@ function SearchPage({ initialBucket }: { initialBucket: string }) {
                             className="flex h-auto min-h-11 items-center justify-start gap-2.5 px-1 text-left whitespace-normal">
                             {fileIcon(it.key)}
                             <span className="min-w-0">
-                              <span className="block max-w-[52vw] truncate font-medium sm:max-w-md"
+                              <span className="block max-w-[45vw] truncate font-medium sm:max-w-md"
                                 title={it.key}>{it.key}</span>
-                              <span className="text-muted-foreground block text-sm md:hidden">
-                                {it.bucket} · {fmtDate(it.last_modified)}
+                              <span className="text-muted-foreground block max-w-[45vw] truncate text-sm md:hidden">
+                                {it.bucket} · {fmtSize(it.size)} · {fmtDate(it.last_modified)}
                               </span>
                               {tagsText(it.tags) && (
                                 <span className="text-muted-foreground block max-w-[52vw] truncate text-sm sm:max-w-md">
@@ -3010,7 +3019,7 @@ function SearchPage({ initialBucket }: { initialBucket: string }) {
                           </Button>
                         </TableCell>
                         <TableCell className="hidden max-w-44 truncate md:table-cell">{it.bucket}</TableCell>
-                        <TableCell className="text-right tabular-nums">{fmtSize(it.size)}</TableCell>
+                        <TableCell className="hidden text-right tabular-nums sm:table-cell">{fmtSize(it.size)}</TableCell>
                         <TableCell className="text-muted-foreground hidden tabular-nums lg:table-cell">
                           {fmtDate(it.last_modified)}
                         </TableCell>
@@ -3107,7 +3116,7 @@ function RecyclePage() {
                     <TableRow>
                       <TableHead className="pl-4">已删除对象</TableHead>
                       <TableHead className="hidden md:table-cell">桶</TableHead>
-                      <TableHead className="text-right">大小</TableHead>
+                      <TableHead className="hidden text-right sm:table-cell">大小</TableHead>
                       <TableHead className="hidden lg:table-cell">删除时间</TableHead>
                       <TableHead className="pr-4 text-right">操作</TableHead>
                     </TableRow>
@@ -3119,13 +3128,13 @@ function RecyclePage() {
                           <span className="flex min-h-11 items-center gap-2.5">
                             {fileIcon(it.key)}
                             <span className="min-w-0">
-                              <span className="block max-w-[48vw] truncate font-medium sm:max-w-md"
+                              <span className="block max-w-[42vw] truncate font-medium sm:max-w-md"
                                 title={it.key}>{it.key}</span>
-                              <span className="text-muted-foreground block text-sm md:hidden">
-                                {it.bucket} · 删除于 {fmtDate(it.deleted_at)}
+                              <span className="text-muted-foreground block max-w-[42vw] truncate text-sm md:hidden">
+                                {it.bucket} · {fmtSize(it.size)} · 删除于 {fmtDate(it.deleted_at)}
                               </span>
                               {it.version_id && (
-                                <span className="text-muted-foreground block max-w-[48vw] truncate font-mono text-sm sm:max-w-md"
+                                <span className="text-muted-foreground block max-w-[42vw] truncate font-mono text-sm sm:max-w-md"
                                   title={it.version_id}>
                                   版本 {it.version_id.length > 18
                                     ? `${it.version_id.slice(0, 18)}…` : it.version_id}
@@ -3135,7 +3144,7 @@ function RecyclePage() {
                           </span>
                         </TableCell>
                         <TableCell className="hidden max-w-44 truncate md:table-cell">{it.bucket}</TableCell>
-                        <TableCell className="text-right tabular-nums">{fmtSize(it.size)}</TableCell>
+                        <TableCell className="hidden text-right tabular-nums sm:table-cell">{fmtSize(it.size)}</TableCell>
                         <TableCell className="text-muted-foreground hidden tabular-nums lg:table-cell">
                           {fmtDate(it.deleted_at)}
                         </TableCell>
@@ -3532,10 +3541,10 @@ function AccessKeysPage({ isAdmin }: { isAdmin: boolean }) {
                     <TableRow key={k.id}>
                       <TableCell className="pl-4">
                         <span className="flex min-h-11 items-center gap-2">
-                          <span className="max-w-[44vw] truncate font-mono text-sm font-medium sm:max-w-none">{k.access_key}</span>
+                          <span className="max-w-[40vw] truncate font-mono text-sm font-medium sm:max-w-none">{k.access_key}</span>
                           <CopyBtn text={k.access_key} className="shrink-0" />
                         </span>
-                        <span className="text-muted-foreground block text-sm md:hidden">
+                        <span className="text-muted-foreground block max-w-[68vw] text-sm break-words md:hidden">
                           {k.description || '无描述'} · {PERMISSION_LABEL[k.permission ?? 'full']}
                           {k.buckets && k.buckets.length > 0 ? ` · 限 ${k.buckets.join('、')}` : ' · 全部桶'}
                           {isAdmin && k.owner ? ` · ${k.owner}` : ''} · {fmtDate(k.created_at)}
@@ -4634,7 +4643,7 @@ function BucketSettingsPage({ bucket, tab }: { bucket: string; tab: string }) {
                   </CardDescription>
                 </CardHeader>
                 <CardContent className="space-y-3">
-                  <Label className="flex min-h-11 cursor-pointer items-center gap-3 text-[15px] font-medium">
+                  <Label className="flex min-h-11 cursor-pointer flex-wrap items-center gap-x-3 gap-y-1 text-[15px] font-medium">
                     <Switch checked={siteEnabled} onCheckedChange={setSiteEnabled} aria-label="启用静态网站" />
                     启用静态网站
                   </Label>
@@ -4682,7 +4691,7 @@ function BucketSettingsPage({ bucket, tab }: { bucket: string; tab: string }) {
                     <Input id="lock-days" type="number" min={0} value={lockDays} className="max-w-48"
                       placeholder="如：30" onChange={(e) => setLockDays(e.target.value)} />
                   </div>
-                  <Label className="flex min-h-11 cursor-pointer items-center gap-3 text-[15px] font-medium">
+                  <Label className="flex min-h-11 cursor-pointer flex-wrap items-center gap-x-3 gap-y-1 text-[15px] font-medium">
                     <Switch checked={encryption} onCheckedChange={setEncryption} aria-label="启用桶加密" />
                     启用桶加密（SSE）
                   </Label>
@@ -4704,7 +4713,7 @@ function BucketSettingsPage({ bucket, tab }: { bucket: string; tab: string }) {
                   </CardDescription>
                 </CardHeader>
                 <CardContent className="space-y-3">
-                  <Label className="flex min-h-11 cursor-pointer items-center gap-3 text-[15px] font-medium">
+                  <Label className="flex min-h-11 cursor-pointer flex-wrap items-center gap-x-3 gap-y-1 text-[15px] font-medium">
                     <Switch checked={repEnabled} onCheckedChange={setRepEnabled} aria-label="启用复制" />
                     启用复制
                   </Label>
@@ -4722,7 +4731,7 @@ function BucketSettingsPage({ bucket, tab }: { bucket: string; tab: string }) {
                         placeholder="空 = 全部对象" onChange={(e) => setRepPrefix(e.target.value)} />
                     </div>
                   </div>
-                  <Label className="flex min-h-11 cursor-pointer items-center gap-3 text-[15px] font-medium">
+                  <Label className="flex min-h-11 cursor-pointer flex-wrap items-center gap-x-3 gap-y-1 text-[15px] font-medium">
                     <Switch checked={repDeleteSync} onCheckedChange={setRepDeleteSync}
                       aria-label="复制同步删除" />
                     同步删除（delete_sync）
@@ -4803,7 +4812,7 @@ function BucketSettingsPage({ bucket, tab }: { bucket: string; tab: string }) {
                   </CardDescription>
                 </CardHeader>
                 <CardContent className="space-y-3">
-                  <Label className="flex min-h-11 cursor-pointer items-center gap-3 text-[15px] font-medium">
+                  <Label className="flex min-h-11 cursor-pointer flex-wrap items-center gap-x-3 gap-y-1 text-[15px] font-medium">
                     <Switch checked={invEnabled} onCheckedChange={setInvEnabled}
                       aria-label="启用 Inventory 清单" />
                     启用 Inventory 清单
@@ -4902,9 +4911,9 @@ function AuditPage() {
     <div className="space-y-4">
       <div className="flex flex-wrap items-center gap-3">
         <h2 className="text-xl font-semibold tracking-tight">审计日志</h2>
-        <span className="flex-1" />
+        <span className="hidden flex-1 sm:block" />
         <Input aria-label="按动作过滤" placeholder="动作过滤，如 login / object_put" value={action}
-          className="w-64" autoComplete="off" spellCheck={false}
+          className="w-full min-w-0 flex-1 sm:w-64 sm:flex-none" autoComplete="off" spellCheck={false}
           onChange={(e) => { setAction(e.target.value); setOffset(0); }} />
         <Button variant="outline" disabled={exporting} onClick={async () => {
           setExporting(true); setErr('');
@@ -4929,11 +4938,11 @@ function AuditPage() {
               <TableHeader>
                 <TableRow>
                   <TableHead className="pl-4">时间</TableHead>
-                  <TableHead>操作者</TableHead>
+                  <TableHead className="hidden md:table-cell">操作者</TableHead>
                   <TableHead>动作</TableHead>
-                  <TableHead>目标</TableHead>
-                  <TableHead>IP</TableHead>
-                  <TableHead className="pr-4">详情</TableHead>
+                  <TableHead className="hidden lg:table-cell">目标</TableHead>
+                  <TableHead className="hidden lg:table-cell">IP</TableHead>
+                  <TableHead className="hidden pr-4 lg:table-cell">详情</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -4942,11 +4951,16 @@ function AuditPage() {
                     <TableCell className="text-muted-foreground pl-4 whitespace-nowrap tabular-nums">
                       {fmtDate(it.created_at)}
                     </TableCell>
-                    <TableCell className="font-medium whitespace-nowrap">{it.actor}</TableCell>
-                    <TableCell className="font-mono text-sm whitespace-nowrap">{it.action}</TableCell>
-                    <TableCell className="max-w-72 truncate font-mono text-sm">{it.target}</TableCell>
-                    <TableCell className="text-muted-foreground whitespace-nowrap tabular-nums">{it.ip}</TableCell>
-                    <TableCell className="text-muted-foreground max-w-72 truncate pr-4 text-sm">{it.detail}</TableCell>
+                    <TableCell className="hidden max-w-44 truncate font-medium md:table-cell">{it.actor}</TableCell>
+                    <TableCell className="pr-4 font-mono text-sm lg:pr-2">
+                      <span className="block whitespace-nowrap">{it.action}</span>
+                      <span className="text-muted-foreground block max-w-[44vw] truncate font-sans text-sm md:hidden">
+                        {it.actor} · {it.target}
+                      </span>
+                    </TableCell>
+                    <TableCell className="hidden max-w-72 truncate font-mono text-sm lg:table-cell">{it.target}</TableCell>
+                    <TableCell className="text-muted-foreground hidden whitespace-nowrap tabular-nums lg:table-cell">{it.ip}</TableCell>
+                    <TableCell className="text-muted-foreground hidden max-w-72 truncate pr-4 text-sm lg:table-cell">{it.detail}</TableCell>
                   </TableRow>
                 ))}
               </TableBody>
@@ -4985,7 +4999,7 @@ function CodeBlock({ code, label }: { code: string; label?: string }) {
         <span className={label ? '' : 'ml-auto'}><CopyBtn text={code} label="复制代码" /></span>
       </div>
       <ScrollArea className="bg-muted max-h-80 rounded-md border">
-        <pre className="px-3.5 py-3 font-mono text-sm leading-relaxed whitespace-pre">
+        <pre className="px-3.5 py-3 font-mono text-sm leading-relaxed break-all whitespace-pre-wrap sm:break-normal sm:whitespace-pre">
           {code}
         </pre>
       </ScrollArea>
@@ -5394,7 +5408,7 @@ function DocsPage() {
                             <Badge variant={op.method === 'GET' ? 'secondary' : op.method === 'DELETE' ? 'destructive' : 'default'}
                               className="w-16 shrink-0 justify-center font-mono">{op.method}</Badge>
                             <span title={op.path} className="min-w-0 flex-1 truncate font-mono text-sm whitespace-nowrap">{op.path}</span>
-                            <span className="shrink-0 text-sm font-medium whitespace-nowrap">{op.summary}</span>
+                            <span className="max-w-[36vw] shrink-0 truncate text-sm font-medium whitespace-nowrap sm:max-w-none">{op.summary}</span>
                             <ChevronRight className={cn('text-muted-foreground size-4 shrink-0 transition-transform',
                               opOpen && 'rotate-90')} />
                           </CollapsibleTrigger>
@@ -5885,7 +5899,7 @@ function SettingsPage() {
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-3">
-          <div className="grid gap-3 sm:grid-cols-3">
+          <div className="grid gap-3 [&>*]:min-w-0 sm:grid-cols-3">
             <div className="space-y-2">
               <Label htmlFor="backup-interval" className="text-sm font-medium">备份间隔（小时）</Label>
               <Input id="backup-interval" type="number" min={0} step={1} value={backupInterval}
@@ -6373,7 +6387,7 @@ function Shell({ user, route, dark, onToggleTheme, onLogout }: {
           </DropdownMenu>
         </header>
 
-        <main className="mx-auto w-full max-w-[1440px] flex-1 px-3 py-4 pb-[calc(5.5rem+env(safe-area-inset-bottom))] sm:px-5 sm:py-6 lg:px-7 lg:pb-6">
+        <main className="mx-auto w-full min-w-0 max-w-[1440px] flex-1 px-3 py-4 pb-[calc(5.5rem+env(safe-area-inset-bottom))] sm:px-5 sm:py-6 lg:px-7 lg:pb-6">
           {route.name === 'dashboard' && <DashboardPage />}
           {route.name === 'buckets' && <BucketsPage isAdmin={isAdmin} />}
           {route.name === 'bucket' && (
