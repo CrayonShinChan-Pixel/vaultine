@@ -2042,7 +2042,7 @@ function BucketPage({ bucket, prefix }: { bucket: string; prefix: string }) {
             <SheetDescription>对象详情</SheetDescription>
           </SheetHeader>
           <Tabs value="detail"
-            className="min-h-0 flex-1">
+            className="min-h-0 flex-1 px-4 py-4">
             <div className="min-h-0 flex-1 overflow-y-auto pr-0.5">
               <TabsContent value="detail" className="space-y-4 pt-2">
                 {detailErr && <ErrorText>{detailErr}</ErrorText>}
@@ -2701,15 +2701,15 @@ function VersionsDialog({ bucket, objectKey, onClose, onChanged }: {
           </SheetHeader>
           {err && <ErrorText>{err}</ErrorText>}
           {!versions && !err && (
-            <p className="text-muted-foreground flex items-center gap-2 text-sm">
+            <p className="text-muted-foreground flex items-center gap-2 px-4 pt-4 text-sm">
               <Spinner className="size-4" />加载版本…
             </p>
           )}
           {versions && versions.length === 0 && (
-            <p className="text-muted-foreground text-[0.9375rem]">暂无版本记录。</p>
+            <p className="text-muted-foreground px-4 pt-4 text-[0.9375rem]">暂无版本记录。</p>
           )}
           {versions && versions.length > 0 && (
-            <div className="min-h-0 flex-1 space-y-2 overflow-y-auto pr-0.5">
+            <div className="min-h-0 flex-1 space-y-2 overflow-y-auto px-4 py-4">
               {versions.map((v) => (
                 <div key={v.version_id} className="bg-card rounded-lg border px-3.5 py-3">
                   <div className="flex flex-wrap items-center gap-2">
@@ -2758,7 +2758,7 @@ function VersionsDialog({ bucket, objectKey, onClose, onChanged }: {
             </div>
           )}
           {total > PAGE_SIZE && (
-            <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center justify-between gap-2 px-4 pb-4">
               <p className="text-muted-foreground text-sm tabular-nums">
                 共 {total} 个版本 · 第 {page + 1}/{pageCount} 页
               </p>
@@ -6462,7 +6462,7 @@ function Shell({ user, route, dark, onToggleTheme, onLogout }: {
               {user.username} · {roleLabel}
             </SheetDescription>
           </SheetHeader>
-          <nav aria-label="全部功能" className="min-h-0 flex-1 space-y-5 overflow-y-auto">
+          <nav aria-label="全部功能" className="min-h-0 flex-1 space-y-5 overflow-y-auto px-2 py-4">
             {groups.map((group) => (
               <div key={group} className="space-y-1">
                 <p className="text-muted-foreground px-2 text-sm font-medium">{group}</p>
