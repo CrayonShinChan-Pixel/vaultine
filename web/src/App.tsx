@@ -2044,15 +2044,6 @@ function BucketPage({ bucket, prefix }: { bucket: string; prefix: string }) {
           <Tabs value={detailTab}
             onValueChange={(v) => setDetailTab(String(v) as DetailTab)}
             className="min-h-0 flex-1">
-            <TabsList aria-label="对象详情分类" className="w-full shrink-0 justify-start">
-              <TabsTrigger value="detail"><Info />详情</TabsTrigger>
-              <TabsTrigger value="preview"><Eye />预览</TabsTrigger>
-              {detailIsText && <TabsTrigger value="edit"><Pencil />编辑</TabsTrigger>}
-              {detailIsImage && <TabsTrigger value="image"><FileImage />图片</TabsTrigger>}
-              <TabsTrigger value="tags"><Tags />标签与权限</TabsTrigger>
-              <TabsTrigger value="versions"><History />版本</TabsTrigger>
-              <TabsTrigger value="share"><Link2 />分享</TabsTrigger>
-            </TabsList>
             <div className="min-h-0 flex-1 overflow-y-auto pr-0.5">
               <TabsContent value="detail" className="space-y-4 pt-2">
                 {detailErr && <ErrorText>{detailErr}</ErrorText>}
