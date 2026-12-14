@@ -2039,9 +2039,9 @@ function BucketPage({ bucket, prefix }: { bucket: string; prefix: string }) {
         <SheetContent className="data-[side=right]:sm:max-w-xl">
           <SheetHeader>
             <SheetTitle className="pr-8 break-all">{detailKey}</SheetTitle>
-            <SheetDescription>对象详情</SheetDescription>
+            <SheetDescription>{{ detail: '对象详情', preview: '预览', edit: '在线编辑', image: '图片处理 / EXIF', tags: '标签与权限', versions: '版本', share: '复制链接（预签名）' }[detailTab]}</SheetDescription>
           </SheetHeader>
-          <Tabs value="detail"
+          <Tabs value={detailTab}
             className="min-h-0 flex-1 px-4 py-4">
             <div className="min-h-0 flex-1 overflow-y-auto pr-0.5">
               <TabsContent value="detail" className="space-y-4 pt-2">
