@@ -8,3 +8,6 @@ web/tsconfig.tsbuildinfo
 deploy/stage
 *.log
 .env
+
+/data
+/logs

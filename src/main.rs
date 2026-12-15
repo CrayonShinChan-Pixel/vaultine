@@ -236,6 +236,16 @@ ALTER TABLE objects ADD COLUMN IF NOT EXISTS enc_key_version INT NOT NULL DEFAUL
 ALTER TABLE objects ADD COLUMN IF NOT EXISTS replicated_at TIMESTAMPTZ;
 ALTER TABLE object_versions ADD COLUMN IF NOT EXISTS enc_key_version INT NOT NULL DEFAULT 1;
 ALTER TABLE object_versions ADD COLUMN IF NOT EXISTS replicated_at TIMESTAMPTZ;
+-- Envelope encryption (SSE): per-object data keys (DEKs) wrapped by the SSE
+-- master key. Key rotation only re-wraps DEKs here; blobs are never rewritten.
+CREATE TABLE IF NOT EXISTS object_keys(
+    storage_path TEXT PRIMARY KEY,
+    wrapped_key TEXT NOT NULL,
+    wrap_version INT NOT NULL DEFAULT 1,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_object_keys_version ON object_keys(wrap_version);
 CREATE TABLE IF NOT EXISTS external_backup_manifest(
     bucket TEXT NOT NULL,
     key TEXT NOT NULL,

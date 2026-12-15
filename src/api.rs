@@ -4277,9 +4277,13 @@ async fn run_migration(
                     new_meta.encrypted = false;
                 } else {
                     let (tmp, _size, _md5) = state.copy_object_to_temp(meta).await?;
+                    let mut wrapped_dek: Option<String> = None;
+                    let mut wrap_version = 1i32;
                     let tmp = if target_encrypt {
-                        let enc = state.encrypt_file_to_temp(&tmp).await?;
+                        let (enc, wrapped, ver) = state.encrypt_file_with_new_dek(&tmp).await?;
                         let _ = tokio::fs::remove_file(&tmp).await;
+                        wrapped_dek = Some(wrapped);
+                        wrap_version = ver;
                         enc
                     } else {
                         tmp
@@ -4298,13 +4302,12 @@ async fn run_migration(
                         tokio::fs::copy(&tmp, &abs).await?;
                         let _ = tokio::fs::remove_file(&tmp).await;
                     }
+                    if let Some(wrapped) = &wrapped_dek {
+                        state.save_object_key(&rel, wrapped, wrap_version).await?;
+                    }
                     new_meta.storage_path = rel;
                     new_meta.encrypted = target_encrypt;
-                    new_meta.enc_key_version = if target_encrypt {
-                        state.sse_active_version()
-                    } else {
-                        1
-                    };
+                    new_meta.enc_key_version = if target_encrypt { wrap_version } else { 1 };
                     new_meta.replicated_at = None;
                 }
                 let old_path: Option<String> = sqlx::query_scalar(
@@ -19409,8 +19412,8 @@ const OPENAPI_JSON: &str = r##"{
       },
       "/api/admin/sse/rotate": {
         "post": {
-          "summary": "SSE 密钥轮换（仅 admin）",
-          "description": "生成新密钥存 sse_key_v{n}、旧密钥保留 sse_key_old（历代密钥均保留），新写入立即用新密钥，后台把全部加密 blob 解密后用新密钥重加密并更新 enc_key_version；进行中重复调用返回 409。进度查 /api/admin/sse/status。",
+          "summary": "SSE 主密钥轮换（仅 admin）",
+          "description": "包络加密模式：生成新的 SSE 主密钥存 sse_key_v{n}、旧密钥保留（历代密钥均保留），新写入立即用新主密钥包裹数据密钥（DEK）；后台只把已有对象的 DEK 用新主密钥重新包裹（更新 object_keys 与 enc_key_version），不重写、不移动对象 blob 文件，很快完成；旧格式（无 object_keys 行）的加密 blob 就地升级为包络格式，同样不动文件。进行中重复调用返回 409。进度查 /api/admin/sse/status。",
           "responses": {
             "200": {
               "description": "成功",
@@ -19477,7 +19480,7 @@ const OPENAPI_JSON: &str = r##"{
       },
       "/api/admin/sse/status": {
         "get": {
-          "summary": "SSE 轮换状态（仅 admin）",
+          "summary": "SSE 主密钥轮换状态（仅 admin）",
           "responses": {
             "200": {
               "description": "成功",
@@ -19503,7 +19506,7 @@ const OPENAPI_JSON: &str = r##"{
                             "description": "是否轮换中"
                           },
                           "done": {
-                            "description": "已重加密数"
+                            "description": "已重新包裹的数据密钥数"
                           },
                           "total": {
                             "description": "总数"
@@ -19547,8 +19550,8 @@ const OPENAPI_JSON: &str = r##"{
       },
       "/api/admin/sse/export-key": {
         "get": {
-          "summary": "导出当前 SSE 密钥（仅 admin）",
-          "description": "返回当前密钥 hex 与警告字段；操作记审计与日志。拿到密钥即可解密全部加密对象，仅限离线备份。",
+          "summary": "导出当前 SSE 主密钥（仅 admin）",
+          "description": "返回当前 SSE 主密钥（根密钥）hex 与警告字段；操作记审计与日志。拿到主密钥配合数据库中的包裹 DEK 与存储文件即可解密全部加密对象，仅限离线备份。",
           "responses": {
             "200": {
               "description": "成功",

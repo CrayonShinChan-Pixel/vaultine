@@ -732,13 +732,14 @@ pub async fn run_integrity(state: &AppState, clean_orphans: bool) -> Value {
             continue;
         }
         // ETag verification: plain objects are re-hashed; encrypted
-        // objects are decrypted with their recorded key generation and
-        // the plaintext is re-hashed (this also proves the key works).
+        // objects are decrypted with their content key (per-object DEK for
+        // envelope blobs, master key for legacy blobs) and the plaintext is
+        // re-hashed (this also proves the key works).
         // Multipart etags ("<md5>-<parts>") cannot be re-derived from
         // the assembled blob and are skipped.
         if is_plain_md5_etag(etag) {
             let actual = if *encrypted {
-                match state.sse_key_for_version(*enc_ver).await {
+                match state.object_content_key(path, *enc_ver).await {
                     Some(key_bytes) => match state.decrypt_file_to_temp(&abs, &key_bytes).await {
                         Ok(tmp) => {
                             let digest = md5_file(&tmp).await;
@@ -1551,16 +1552,30 @@ pub async fn sse_rotate(
     *state.sse_key.write().unwrap() = Some(new_key);
     *state.sse_key_version.write().unwrap() = new_version;
 
-    let total: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM (SELECT DISTINCT storage_path FROM ( \
-           SELECT storage_path,enc_key_version,encrypted FROM objects \
-           UNION ALL SELECT storage_path,enc_key_version,encrypted FROM object_versions \
-         ) all_rows WHERE encrypted AND storage_path<>'' AND enc_key_version<>$1) blobs",
+    // Envelope mode: rotation only re-wraps per-object DEKs; blobs are never
+    // rewritten. Two sets need work:
+    //   1) object_keys rows still wrapped by an older master key;
+    //   2) legacy encrypted blobs written before envelope encryption
+    //      (their content key was the old master key itself, no key row).
+    let pending_envelope: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM object_keys WHERE wrap_version<>$1")
+            .bind(new_version)
+            .fetch_one(&state.db)
+            .await
+            .unwrap_or(0);
+    let pending_legacy: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM ( \
+           SELECT DISTINCT storage_path FROM ( \
+             SELECT storage_path,encrypted FROM objects \
+             UNION ALL SELECT storage_path,encrypted FROM object_versions \
+           ) e WHERE encrypted AND storage_path<>'' \
+             AND NOT EXISTS (SELECT 1 FROM object_keys k WHERE k.storage_path=e.storage_path) \
+         ) legacy",
     )
-    .bind(new_version)
     .fetch_one(&state.db)
     .await
     .unwrap_or(0);
+    let total = pending_envelope + pending_legacy;
     {
         let mut rs = rotation_state().lock().unwrap();
         *rs = RotationState {
@@ -1578,18 +1593,18 @@ pub async fn sse_rotate(
     store::log_line(
         "warn",
         format!(
-            "SSE key rotation started: v{} -> v{} ({} blobs to re-encrypt)",
+            "SSE master key rotation started: v{} -> v{} ({} data keys to re-wrap, blobs untouched)",
             current_version, new_version, total
         ),
     );
     state.audit(
         "sse_rotate",
         "system",
-        &format!("v{} -> v{}, {} blobs", current_version, new_version, total),
+        &format!("v{} -> v{}, {} data keys re-wrapped", current_version, new_version, total),
     );
     let job_state = state.clone();
     tokio::spawn(async move {
-        run_sse_rotation(job_state, new_key, new_version).await;
+        run_sse_rewrap(job_state, new_key, new_version).await;
     });
     ok(json!({
         "rotating": true,
@@ -1600,12 +1615,15 @@ pub async fn sse_rotate(
     }))
 }
 
-async fn run_sse_rotation(state: AppState, new_key: [u8; 32], new_version: i32) {
+/// Rotate master key without touching blobs: every per-object DEK is
+/// unwrapped with its old master key and re-wrapped with `new_key`. Legacy
+/// pre-envelope blobs (content encrypted directly with an old master key) are
+/// upgraded in place by wrapping that old master key as the object's DEK, so
+/// their files do not need to be rewritten either.
+async fn run_sse_rewrap(state: AppState, new_key: [u8; 32], new_version: i32) {
+    // Phase 1: re-wrap DEKs that are still wrapped by an older master key.
     let rows = sqlx::query(
-        "SELECT DISTINCT storage_path,enc_key_version FROM ( \
-           SELECT storage_path,enc_key_version,encrypted FROM objects \
-           UNION ALL SELECT storage_path,enc_key_version,encrypted FROM object_versions \
-         ) all_rows WHERE encrypted AND storage_path<>'' AND enc_key_version<>$1",
+        "SELECT storage_path,wrapped_key,wrap_version FROM object_keys WHERE wrap_version<>$1",
     )
     .bind(new_version)
     .fetch_all(&state.db)
@@ -1613,27 +1631,24 @@ async fn run_sse_rotation(state: AppState, new_key: [u8; 32], new_version: i32) 
     .unwrap_or_default();
     for r in rows {
         let path: String = r.get("storage_path");
-        let enc_ver: i32 = r
-            .try_get::<Option<i32>, _>("enc_key_version")
-            .ok()
-            .flatten()
-            .unwrap_or(1);
+        let wrapped: String = r.get("wrapped_key");
+        let ver: i32 = r.try_get("wrap_version").unwrap_or(1);
         let result: anyhow::Result<()> = async {
-            let old_key = state
-                .sse_key_for_version(enc_ver)
+            let old_master = state
+                .sse_key_for_version(ver)
                 .await
-                .ok_or_else(|| anyhow::anyhow!("SSE key v{} not found", enc_ver))?;
-            let abs = state.object_abs_path(&path);
-            let plain = state.decrypt_file_to_temp(&abs, &old_key).await?;
-            let enc = state.encrypt_file_to_temp_with_key(&plain, &new_key).await;
-            let _ = tokio::fs::remove_file(&plain).await;
-            let enc = enc?;
-            // Replace the blob in place (same storage_path, so every
-            // referencing row stays valid); rename is atomic on one fs.
-            if tokio::fs::rename(&enc, &abs).await.is_err() {
-                tokio::fs::copy(&enc, &abs).await?;
-                let _ = tokio::fs::remove_file(&enc).await;
-            }
+                .ok_or_else(|| anyhow::anyhow!("SSE master key v{} not found", ver))?;
+            let dek = AppState::unwrap_dek_with(&old_master, &wrapped)?;
+            let rewrapped = AppState::wrap_dek_with(&new_key, &dek)?;
+            sqlx::query(
+                "UPDATE object_keys SET wrapped_key=$1, wrap_version=$2, updated_at=now() \
+                 WHERE storage_path=$3",
+            )
+            .bind(&rewrapped)
+            .bind(new_version)
+            .bind(&path)
+            .execute(&state.db)
+            .await?;
             for table in ["objects", "object_versions"] {
                 sqlx::query(&format!(
                     "UPDATE {} SET enc_key_version=$1 WHERE storage_path=$2 AND encrypted",
@@ -1653,10 +1668,66 @@ async fn run_sse_rotation(state: AppState, new_key: [u8; 32], new_version: i32) 
             Err(e) => {
                 rs.errors += 1;
                 rs.last_error = format!("{}: {}", path, e);
-                store::log_line("error", format!("SSE re-encrypt {} failed: {}", path, e));
+                store::log_line("error", format!("SSE re-wrap {} failed: {}", path, e));
             }
         }
     }
+
+    // Phase 2: upgrade legacy blobs (encrypted before envelope encryption).
+    // Their content key is the old master key; wrap it as this blob's DEK
+    // with the new master key. The blob file itself stays untouched.
+    let legacy_rows = sqlx::query(
+        "SELECT storage_path,enc_key_version FROM ( \
+           SELECT storage_path,enc_key_version FROM objects WHERE encrypted AND storage_path<>'' \
+           UNION ALL \
+           SELECT storage_path,enc_key_version FROM object_versions WHERE encrypted AND storage_path<>'' \
+         ) a WHERE NOT EXISTS (SELECT 1 FROM object_keys k WHERE k.storage_path=a.storage_path)",
+    )
+    .fetch_all(&state.db)
+    .await
+    .unwrap_or_default();
+    let mut seen: std::collections::HashSet<String> = Default::default();
+    for r in legacy_rows {
+        let path: String = r.get("storage_path");
+        if !seen.insert(path.clone()) {
+            continue;
+        }
+        let ver: i32 = r
+            .try_get::<Option<i32>, _>("enc_key_version")
+            .ok()
+            .flatten()
+            .unwrap_or(1);
+        let result: anyhow::Result<()> = async {
+            let old_master = state
+                .sse_key_for_version(ver)
+                .await
+                .ok_or_else(|| anyhow::anyhow!("SSE master key v{} not found", ver))?;
+            let wrapped = AppState::wrap_dek_with(&new_key, &old_master)?;
+            state.save_object_key(&path, &wrapped, new_version).await?;
+            for table in ["objects", "object_versions"] {
+                sqlx::query(&format!(
+                    "UPDATE {} SET enc_key_version=$1 WHERE storage_path=$2 AND encrypted",
+                    table
+                ))
+                .bind(new_version)
+                .bind(&path)
+                .execute(&state.db)
+                .await?;
+            }
+            Ok(())
+        }
+        .await;
+        let mut rs = rotation_state().lock().unwrap();
+        match result {
+            Ok(()) => rs.done += 1,
+            Err(e) => {
+                rs.errors += 1;
+                rs.last_error = format!("{}: {}", path, e);
+                store::log_line("error", format!("SSE legacy upgrade {} failed: {}", path, e));
+            }
+        }
+    }
+
     {
         let mut rs = rotation_state().lock().unwrap();
         rs.rotating = false;
@@ -1664,7 +1735,7 @@ async fn run_sse_rotation(state: AppState, new_key: [u8; 32], new_version: i32) 
         store::log_line(
             "info",
             format!(
-                "SSE key rotation finished: done={} total={} errors={}",
+                "SSE master key rotation finished: done={} total={} errors={} (data keys re-wrapped, blobs untouched)",
                 rs.done, rs.total, rs.errors
             ),
         );
@@ -1694,6 +1765,7 @@ pub async fn sse_status(
         "last_error": rs.last_error,
         "has_key": has_key,
         "key_version": version,
+        "mode": "envelope",
     }))
 }
 
@@ -1713,7 +1785,7 @@ pub async fn sse_export_key(
     ok(json!({
         "key_hex": hex::encode(key),
         "key_version": version,
-        "warning": "这是当前 SSE 数据密钥：拿到它即可解密全部加密对象。仅限离线备份保管，切勿外传；泄露后请立即轮换密钥。",
+        "warning": "这是当前 SSE 主密钥（根密钥）：它可解开每个对象的数据密钥（DEK），配合数据库与存储文件即可解密全部加密对象。仅限离线备份保管，切勿外传；泄露后请立即轮换主密钥。",
     }))
 }
 

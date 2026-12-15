@@ -27,11 +27,14 @@ pub struct AppState {
     /// Virtual-host style domain (system setting `virtual_host_domain`,
     /// empty = disabled): Host `{bucket}.<domain>` resolves to that bucket.
     pub virtual_host_domain: std::sync::Arc<std::sync::RwLock<String>>,
-    /// Cached active SSE data key. v1 lives in system_settings `sse_key`;
-    /// after a rotation the active key is `sse_key_v{n}` (n>=2), the
-    /// previous key is kept in `sse_key_old`, and `sse_key_version`
-    /// records n. Per-version keys are retained so not-yet-re-encrypted
-    /// blobs stay readable.
+    /// Cached active SSE master key (root key). v1 lives in system_settings
+    /// `sse_key`; after a rotation the active key is `sse_key_v{n}` (n>=2),
+    /// the previous key is kept in `sse_key_old`, and `sse_key_version`
+    /// records n. Every generation is retained so DEKs wrapped by older
+    /// master keys stay unwrappable.
+    /// Envelope encryption: each object blob is encrypted with its own random
+    /// data key (DEK); the DEK is wrapped by the master key and stored in
+    /// `object_keys`. Master key rotation only re-wraps DEKs.
     pub sse_key: std::sync::Arc<std::sync::RwLock<Option<[u8; 32]>>>,
     pub sse_key_version: std::sync::Arc<std::sync::RwLock<i32>>,
 }
@@ -644,6 +647,10 @@ impl AppState {
         .unwrap_or(1);
         if refs == 0 {
             let _ = tokio::fs::remove_file(self.object_abs_path(storage_path)).await;
+            let _ = sqlx::query("DELETE FROM object_keys WHERE storage_path=$1")
+                .bind(storage_path)
+                .execute(&self.db)
+                .await;
         }
     }
 
@@ -715,17 +722,20 @@ impl AppState {
                 }
             }
         }
-        // SSE: encrypt the blob at rest when the bucket has encryption on.
+        // SSE (envelope encryption): each object gets its own random data key
+        // (DEK). The blob is encrypted with the DEK, and the DEK is wrapped by
+        // the active SSE master key and persisted in `object_keys`. Rotating
+        // the master key then only re-wraps DEKs and never rewrites blobs.
         let encrypt = bucket_info.as_ref().map(|b| b.encryption).unwrap_or(false);
-        let enc_key_version = if encrypt {
-            self.ensure_sse_key_versioned().await.map(|(_, v)| v).unwrap_or(1)
-        } else {
-            1
-        };
+        let mut enc_key_version = 1i32;
+        let mut wrapped_dek: Option<String> = None;
         let enc_tmp;
         let tmp_path = if encrypt {
-            enc_tmp = self.encrypt_file_to_temp(tmp_path).await?;
+            let (enc, wrapped, ver) = self.encrypt_file_with_new_dek(tmp_path).await?;
             let _ = tokio::fs::remove_file(tmp_path).await;
+            enc_tmp = enc;
+            enc_key_version = ver;
+            wrapped_dek = Some(wrapped);
             &enc_tmp
         } else {
             tmp_path
@@ -788,6 +798,10 @@ impl AppState {
         if tokio::fs::rename(tmp_path, &abs).await.is_err() {
             tokio::fs::copy(tmp_path, &abs).await?;
             let _ = tokio::fs::remove_file(tmp_path).await;
+        }
+        if let Some(wrapped) = &wrapped_dek {
+            // Store the wrapped DEK before the metadata rows reference the blob.
+            self.save_object_key(&rel, wrapped, enc_key_version).await?;
         }
 
         let now = Utc::now();
@@ -2412,11 +2426,12 @@ impl AppState {
             .and_then(Self::parse_sse_key_hex)
     }
 
-    /// Active SSE data key + generation. v1 is generated once and
+    /// Active SSE master key + generation. v1 is generated once and
     /// persisted in system_settings `sse_key`; after POST
     /// /api/admin/sse/rotate the active key is `sse_key_v{n}` and new
-    /// writes use it immediately, while old blobs decrypt with their
-    /// recorded enc_key_version.
+    /// writes wrap their per-object DEK with it immediately, while
+    /// existing DEKs are unwrapped with the generation recorded on their
+    /// `object_keys` row.
     pub async fn ensure_sse_key_versioned(&self) -> anyhow::Result<([u8; 32], i32)> {
         let version = self.sse_active_version();
         {
@@ -2460,14 +2475,118 @@ impl AppState {
         Ok(self.ensure_sse_key_versioned().await?.0)
     }
 
-    /// Encrypt a plaintext temp file into a new temp file:
-    /// magic(8) || nonce_prefix(8) || per 1MiB chunk: u32be ct_len || ct.
-    /// Chunk nonce = nonce_prefix || u32be counter.
-    pub async fn encrypt_file_to_temp(&self, src: &Path) -> anyhow::Result<PathBuf> {
-        let key = self.ensure_sse_key().await?;
-        self.encrypt_file_to_temp_with_key(src, &key).await
+    // ---------- envelope encryption: DEK wrap / unwrap ----------
+
+    /// Wrap a per-object data key (DEK) with the SSE master key.
+    /// Output layout (hex): nonce(12) || AES-256-GCM(master, DEK)(48).
+    pub fn wrap_dek_with(master: &[u8; 32], dek: &[u8; 32]) -> anyhow::Result<String> {
+        use aes_gcm::aead::{Aead, KeyInit};
+        let nonce: [u8; 12] = rand::random();
+        let ct = {
+            let cipher = aes_gcm::Aes256Gcm::new(aes_gcm::Key::<aes_gcm::Aes256Gcm>::from_slice(master));
+            cipher
+                .encrypt(aes_gcm::Nonce::from_slice(&nonce), dek.as_ref())
+                .map_err(|_| anyhow::anyhow!("SSE key wrap failed"))?
+        };
+        let mut out = Vec::with_capacity(12 + ct.len());
+        out.extend_from_slice(&nonce);
+        out.extend_from_slice(&ct);
+        Ok(hex::encode(out))
     }
 
+    /// Unwrap a DEK stored in `object_keys.wrapped_key` with the master key
+    /// generation that wrapped it.
+    pub fn unwrap_dek_with(master: &[u8; 32], wrapped_hex: &str) -> anyhow::Result<[u8; 32]> {
+        use aes_gcm::aead::{Aead, KeyInit};
+        let bytes = hex::decode(wrapped_hex.trim())
+            .map_err(|_| anyhow::anyhow!("corrupt wrapped key (bad hex)"))?;
+        anyhow::ensure!(bytes.len() == 12 + 32 + 16, "corrupt wrapped key (bad length)");
+        let (nonce, ct) = bytes.split_at(12);
+        let pt = {
+            let cipher = aes_gcm::Aes256Gcm::new(aes_gcm::Key::<aes_gcm::Aes256Gcm>::from_slice(master));
+            cipher
+                .decrypt(aes_gcm::Nonce::from_slice(nonce), ct)
+                .map_err(|_| anyhow::anyhow!("SSE key unwrap failed (wrong master key or corrupt DEK)"))?
+        };
+        anyhow::ensure!(pt.len() == 32, "corrupt wrapped key (bad DEK length)");
+        let mut dek = [0u8; 32];
+        dek.copy_from_slice(&pt);
+        Ok(dek)
+    }
+
+    /// Persist (or update) the wrapped DEK for one blob.
+    pub async fn save_object_key(
+        &self,
+        storage_path: &str,
+        wrapped_key: &str,
+        wrap_version: i32,
+    ) -> anyhow::Result<()> {
+        sqlx::query(
+            "INSERT INTO object_keys(storage_path,wrapped_key,wrap_version) VALUES($1,$2,$3) \
+             ON CONFLICT(storage_path) DO UPDATE SET wrapped_key=EXCLUDED.wrapped_key, \
+             wrap_version=EXCLUDED.wrap_version, updated_at=now()",
+        )
+        .bind(storage_path)
+        .bind(wrapped_key)
+        .bind(wrap_version)
+        .execute(&self.db)
+        .await?;
+        Ok(())
+    }
+
+    /// Content-encryption key for an encrypted blob.
+    /// - Envelope blobs: unwrap the DEK from `object_keys` with the master key
+    ///   generation recorded there.
+    /// - Legacy blobs (written before envelope encryption, no `object_keys`
+    ///   row): the content was encrypted directly with the master key of
+    ///   `legacy_version`, so that master key *is* the content key.
+    pub async fn object_content_key(&self, storage_path: &str, legacy_version: i32) -> Option<[u8; 32]> {
+        let row = sqlx::query("SELECT wrapped_key, wrap_version FROM object_keys WHERE storage_path=$1")
+            .bind(storage_path)
+            .fetch_optional(&self.db)
+            .await
+            .ok()
+            .flatten();
+        if let Some(r) = row {
+            let wrapped: String = r.get("wrapped_key");
+            let ver: i32 = r.try_get("wrap_version").unwrap_or(1);
+            let master = self.sse_key_for_version(ver).await?;
+            return match Self::unwrap_dek_with(&master, &wrapped) {
+                Ok(dek) => Some(dek),
+                Err(e) => {
+                    log_line(
+                        "error",
+                        format!("SSE unwrap failed for {} (master v{}): {}", storage_path, ver, e),
+                    );
+                    None
+                }
+            };
+        }
+        self.sse_key_for_version(legacy_version).await
+    }
+
+    /// Envelope-encrypt a plaintext temp file: generate a fresh random data
+    /// key (DEK), encrypt the file with it, and wrap the DEK with the active
+    /// SSE master key. Returns `(encrypted temp path, wrapped DEK, master key
+    /// version)`. The wrapped DEK must be stored via `save_object_key` against
+    /// the blob's final storage_path.
+    pub async fn encrypt_file_with_new_dek(&self, src: &Path) -> anyhow::Result<(PathBuf, String, i32)> {
+        let (master, master_ver) = self.ensure_sse_key_versioned().await?;
+        let dek: [u8; 32] = rand::random();
+        let enc = self.encrypt_file_to_temp_with_key(src, &dek).await?;
+        match Self::wrap_dek_with(&master, &dek) {
+            Ok(wrapped) => Ok((enc, wrapped, master_ver)),
+            Err(e) => {
+                let _ = tokio::fs::remove_file(&enc).await;
+                Err(e)
+            }
+        }
+    }
+
+    /// Encrypt a plaintext temp file into a new temp file with an explicit
+    /// content key:
+    /// magic(8) || nonce_prefix(8) || per 1MiB chunk: u32be ct_len || ct.
+    /// Chunk nonce = nonce_prefix || u32be counter.
     pub async fn encrypt_file_to_temp_with_key(
         &self,
         src: &Path,
@@ -2590,10 +2709,10 @@ impl AppState {
         file.read_exact(&mut header).await?;
         anyhow::ensure!(&header[..8] == SSE_MAGIC, "corrupt encrypted blob (bad magic)");
         let nonce_prefix: [u8; 8] = header[8..16].try_into().unwrap();
-        let key = match self.sse_key_for_version(meta.enc_key_version).await {
-            Some(k) => k,
-            None => self.ensure_sse_key().await?,
-        };
+        let key = self
+            .object_content_key(&meta.storage_path, meta.enc_key_version)
+            .await
+            .ok_or_else(|| anyhow::anyhow!("SSE key for blob {} is missing", meta.storage_path))?;
         let first_chunk = (start as usize) / SSE_CHUNK;
         // Each full chunk on disk: 4-byte len + chunk + 16-byte tag.
         let chunk_disk = (4 + SSE_CHUNK + 16) as u64;
@@ -3053,9 +3172,9 @@ pub async fn throttled_download_stream(state: &AppState, stream: ByteStream) -> 
     }))
 }
 
-/// (total_bytes, free_bytes) of the volume holding `path` via statvfs;
-/// free is f_bavail (available to unprivileged users).
-pub fn disk_total_free(path: &Path) -> Option<(u64, u64)> {
+/// (total_bytes, avail_bytes, free_bytes) of the volume holding `path`.
+#[cfg(unix)]
+fn volume_space(path: &Path) -> Option<(u64, u64, u64)> {
     use std::os::unix::ffi::OsStrExt;
     let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
     let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
@@ -3063,23 +3182,50 @@ pub fn disk_total_free(path: &Path) -> Option<(u64, u64)> {
         return None;
     }
     let block = stat.f_frsize as u64;
-    Some((stat.f_blocks as u64 * block, stat.f_bavail as u64 * block))
+    Some((
+        stat.f_blocks as u64 * block,
+        stat.f_bavail as u64 * block,
+        stat.f_bfree as u64 * block,
+    ))
 }
 
-/// Filesystem usage of the volume holding `path` via statvfs.
+/// (total_bytes, avail_bytes, free_bytes) of the volume holding `path`.
+#[cfg(windows)]
+fn volume_space(path: &Path) -> Option<(u64, u64, u64)> {
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetDiskFreeSpaceExW(
+            lpDirectoryName: *const u16,
+            lpFreeBytesAvailableToCaller: *mut u64,
+            lpTotalNumberOfBytes: *mut u64,
+            lpTotalNumberOfFreeBytes: *mut u64,
+        ) -> i32;
+    }
+
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    wide.push(0);
+    let (mut avail, mut total, mut free) = (0u64, 0u64, 0u64);
+    let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut avail, &mut total, &mut free) };
+    if ok == 0 {
+        None
+    } else {
+        Some((total, avail, free))
+    }
+}
+
+/// (total_bytes, free_bytes) of the volume holding `path`;
+/// free is the space available to unprivileged users.
+pub fn disk_total_free(path: &Path) -> Option<(u64, u64)> {
+    let (total, avail, _) = volume_space(path)?;
+    Some((total, avail))
+}
+
+/// Filesystem usage of the volume holding `path`.
 /// Returns (used_percent, used_bytes, total_bytes).
 pub fn disk_usage(path: &Path) -> Option<(f64, u64, u64)> {
-    use std::os::unix::ffi::OsStrExt;
-    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
-    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
-    let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
-    if rc != 0 {
-        return None;
-    }
-    let block = stat.f_frsize as u64;
-    let total = stat.f_blocks as u64 * block;
-    let avail = stat.f_bavail as u64 * block;
-    let free = stat.f_bfree as u64 * block;
+    let (total, avail, free) = volume_space(path)?;
     if total == 0 {
         return None;
     }
