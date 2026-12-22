@@ -34,6 +34,9 @@ import {
   PaginationBar,
   Panel,
   SectionTitle,
+  selectContentClass,
+  selectItemClass,
+  selectTriggerClass,
 } from "@/components/design"
 import { DatePicker } from "@/components/date-picker"
 import { Badge } from "@/components/ui/badge"
@@ -41,6 +44,7 @@ import { Button } from "@/components/ui/button"
 import { ButtonGroup } from "@/components/ui/button-group"
 import { Input } from "@/components/ui/input"
 import { Progress } from "@/components/ui/progress"
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Separator } from "@/components/ui/separator"
 import { Switch } from "@/components/ui/switch"
 import { Textarea } from "@/components/ui/textarea"
@@ -61,6 +65,8 @@ export function BucketSettingsPage() {
   const { bucket = "" } = useParams()
   const navigate = useNavigate()
   const [tab, setTab] = React.useState("config")
+  const activeTab = BUCKET_TABS.find((item) => item.value === tab) ?? BUCKET_TABS[0]
+  const ActiveTabIcon = activeTab.icon
 
   return (
     <div className="animate-fade-up flex flex-col">
@@ -83,11 +89,38 @@ export function BucketSettingsPage() {
 
       <div className="mb-3.5 flex flex-col gap-2 sm:flex-row sm:items-center">
         <div className="sm:hidden">
-          <FormSelect
+          <Select
+            items={BUCKET_TABS.map((item) => ({ value: item.value, label: item.label }))}
             value={tab}
-            onChange={setTab}
-            options={BUCKET_TABS.map((item) => ({ value: item.value, label: item.label }))}
-          />
+            onValueChange={(next) => {
+              if (typeof next === "string") setTab(next)
+            }}
+          >
+            <SelectTrigger
+              className={cn(
+                selectTriggerClass,
+                "h-10 w-full border-[var(--brand)]/25 bg-[var(--brand-soft)]/75 text-[var(--brand-strong)] shadow-[var(--shadow-soft)] hover:border-[var(--brand)]/40 hover:bg-[var(--brand-soft)] dark:border-[var(--brand)]/20 dark:bg-[var(--brand-soft)]/55 dark:text-[var(--brand)] [&_svg]:text-current",
+              )}
+            >
+              <span className="flex min-w-0 items-center gap-2 text-[12px] font-medium">
+                <ActiveTabIcon className="size-3.5 shrink-0" />
+                <SelectValue placeholder="选择设置分类" />
+              </span>
+            </SelectTrigger>
+            <SelectContent alignItemWithTrigger={false} sideOffset={6} className={selectContentClass}>
+              {BUCKET_TABS.map((item) => {
+                const Icon = item.icon
+                return (
+                  <SelectItem key={item.value} value={item.value} className={selectItemClass}>
+                    <span className="flex items-center gap-2">
+                      <Icon className="size-3.5 text-[var(--ink-3)]" />
+                      {item.label}
+                    </span>
+                  </SelectItem>
+                )
+              })}
+            </SelectContent>
+          </Select>
         </div>
         <ButtonGroup className="hidden h-10 items-center overflow-hidden rounded-xl border border-[var(--line)] bg-[var(--card)]/80 shadow-[var(--shadow-soft)] backdrop-blur-md sm:flex">
           {BUCKET_TABS.map((item) => {
