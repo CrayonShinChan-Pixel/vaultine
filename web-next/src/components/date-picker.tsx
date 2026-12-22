@@ -17,7 +17,7 @@ const triggerClass =
   "h-10 w-full justify-start gap-2 rounded-[10px] border border-[var(--line)] bg-[var(--surface-2)] px-2.5 text-left text-[12.5px] font-normal text-[var(--ink)] shadow-none hover:border-[var(--line-strong)] hover:bg-[var(--surface-3)] focus-visible:border-[var(--brand)] focus-visible:ring-3 focus-visible:ring-[var(--brand-ring)] md:h-9"
 
 const popoverClass =
-  "z-[60] w-auto rounded-xl border border-[var(--line)] bg-[var(--surface)] p-0 shadow-[var(--shadow-lift)]"
+  "z-[60] w-auto rounded-xl border border-[var(--line)] bg-[var(--surface)] p-0 shadow-[var(--shadow-soft)] ring-0"
 
 function parseDateValue(value: string): Date | undefined {
   if (!value) return undefined
