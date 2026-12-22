@@ -52,6 +52,7 @@ const ACL_OPTIONS = [
 export function ObjectInspector({
   bucket,
   objectKey,
+  refreshNonce = 0,
   open,
   onOpenChange,
   onChanged,
@@ -61,6 +62,7 @@ export function ObjectInspector({
 }: {
   bucket: string
   objectKey: string | null
+  refreshNonce?: number
   open: boolean
   onOpenChange: (o: boolean) => void
   onChanged: () => void
@@ -70,10 +72,14 @@ export function ObjectInspector({
 }) {
   const detail = useAsync(
     () => (objectKey ? bucketApi.object(bucket, objectKey) : Promise.resolve(null)),
-    [bucket, objectKey],
+    [bucket, objectKey, refreshNonce],
     { enabled: !!objectKey && open },
   )
   const obj = detail.data && detail.data.key === objectKey ? (detail.data as ObjectDetail) : null
+  const refreshAll = () => {
+    detail.reload()
+    onChanged()
+  }
 
   const isTextLike = obj ? /^(text\/|application\/(json|xml|javascript|x-yaml))/.test(obj.content_type) : false
   const isImage = obj ? obj.content_type.startsWith("image/") : false
@@ -193,16 +199,16 @@ export function ObjectInspector({
                   <OverviewTab bucket={bucket} obj={obj} />
                 </TabsContent>
                 <TabsContent value="tags">
-                  <TagsTab bucket={bucket} obj={obj} onChanged={() => detail.reload()} />
+                  <TagsTab bucket={bucket} obj={obj} onChanged={refreshAll} />
                 </TabsContent>
                 <TabsContent value="versions">
-                  <VersionsTab bucket={bucket} obj={obj} onChanged={onChanged} />
+                  <VersionsTab bucket={bucket} obj={obj} onChanged={refreshAll} />
                 </TabsContent>
                 <TabsContent value="access">
-                  <AccessTab bucket={bucket} obj={obj} onChanged={() => detail.reload()} />
+                  <AccessTab bucket={bucket} obj={obj} onChanged={refreshAll} />
                 </TabsContent>
                 <TabsContent value="storage">
-                  <StorageTab bucket={bucket} obj={obj} onChanged={() => detail.reload()} />
+                  <StorageTab bucket={bucket} obj={obj} onChanged={refreshAll} />
                 </TabsContent>
               </Tabs>
             )}
@@ -211,18 +217,22 @@ export function ObjectInspector({
       </Sheet>
       {objectKey ? (
         <ImageTransformDialog
+          key={`transform-${objectKey}`}
           bucket={bucket}
           objectKey={objectKey}
           open={transformOpen}
           onOpenChange={setTransformOpen}
-          onDone={() => {
-            detail.reload()
-            onChanged()
-          }}
+          onDone={refreshAll}
         />
       ) : null}
       {objectKey ? (
-        <SelectDialog bucket={bucket} objectKey={objectKey} open={selectOpen} onOpenChange={setSelectOpen} />
+        <SelectDialog
+          key={`select-${objectKey}`}
+          bucket={bucket}
+          objectKey={objectKey}
+          open={selectOpen}
+          onOpenChange={setSelectOpen}
+        />
       ) : null}
     </>
   )
@@ -745,7 +755,13 @@ function VersionCompareDialog({
     [bucket, keyName, pair?.v1.version_id, pair?.v2.version_id],
     { enabled: !!pair },
   )
-  const data = compare.data
+  const data =
+    compare.data &&
+    pair &&
+    String(compare.data.v1.version_id ?? "") === pair.v1.version_id &&
+    String(compare.data.v2.version_id ?? "") === pair.v2.version_id
+      ? compare.data
+      : null
   return (
     <Dialog open={!!pair} onOpenChange={onOpenChange}>
       <DialogContent className="sm:max-w-3xl">
@@ -755,11 +771,11 @@ function VersionCompareDialog({
             {keyName} · {pair?.v1.version_id.slice(0, 12)}… ↔ {pair?.v2.version_id.slice(0, 12)}…
           </DialogDescription>
         </DialogHeader>
-        {compare.initialLoading ? (
-          <div className="h-40 animate-pulse rounded-xl bg-[var(--surface-3)]" />
-        ) : compare.error ? (
+        {compare.error && !data ? (
           <p className="text-[12px] text-[var(--rose)]">{compare.error.message}</p>
-        ) : data ? (
+        ) : !data ? (
+          <div className="h-40 animate-pulse rounded-xl bg-[var(--surface-3)]" />
+        ) : (
           <div className="flex max-h-[62vh] flex-col gap-3 overflow-y-auto text-[12px]">
             <div className="grid gap-2">
               <p className="text-[11px] font-medium text-[var(--ink-2)]">元数据差异</p>
@@ -817,7 +833,7 @@ function VersionCompareDialog({
               ) : null}
             </div>
           </div>
-        ) : null}
+        )}
         <DialogFooter>
           <Button variant="outline" onClick={() => onOpenChange(false)}>
             关闭
@@ -841,12 +857,14 @@ function AccessTab({ bucket, obj, onChanged }: { bucket: string; obj: ObjectDeta
   }, [obj])
 
   const saveAcl = async (value: string) => {
+    const previous = acl
     setAcl(value)
     try {
       await bucketApi.setAcl(bucket, obj.key, value)
       toast.success("ACL 已更新")
       onChanged()
     } catch (e) {
+      setAcl(previous)
       toast.error(e instanceof Error ? e.message : "更新失败")
     }
   }
@@ -900,6 +918,7 @@ function StorageTab({ bucket, obj, onChanged }: { bucket: string; obj: ObjectDet
   React.useEffect(() => setCls(obj.storage_class ?? "STANDARD"), [obj])
 
   const changeClass = async (value: string) => {
+    const previous = cls
     setCls(value)
     setBusy(true)
     try {
@@ -907,6 +926,7 @@ function StorageTab({ bucket, obj, onChanged }: { bucket: string; obj: ObjectDet
       toast.success("存储级别已更新")
       onChanged()
     } catch (e) {
+      setCls(previous)
       toast.error(e instanceof Error ? e.message : "更新失败")
     } finally {
       setBusy(false)
@@ -937,7 +957,11 @@ function StorageTab({ bucket, obj, onChanged }: { bucket: string; obj: ObjectDet
         disabled={busy}
         options={[
           { label: "标准（STANDARD）", value: "STANDARD" },
+          { label: "标准不频繁访问（STANDARD_IA）", value: "STANDARD_IA" },
+          { label: "单区不频繁访问（ONEZONE_IA）", value: "ONEZONE_IA" },
+          { label: "归档即时检索（GLACIER_IR）", value: "GLACIER_IR" },
           { label: "归档（GLACIER）", value: "GLACIER" },
+          { label: "深度归档（DEEP_ARCHIVE）", value: "DEEP_ARCHIVE" },
         ]}
       />
 
@@ -1012,10 +1036,11 @@ export function TextEditorDialog({
   )
   const [text, setText] = React.useState("")
   const [saving, setSaving] = React.useState(false)
+  const current = content.data && content.data.key === objectKey ? content.data : null
 
   React.useEffect(() => {
-    if (content.data) setText(content.data.content)
-  }, [content.data])
+    if (current) setText(current.content)
+  }, [current])
 
   const save = async () => {
     if (!objectKey) return
@@ -1038,13 +1063,13 @@ export function TextEditorDialog({
         <DialogHeader>
           <DialogTitle className="break-all">{objectKey}</DialogTitle>
           <DialogDescription>
-            {content.data ? `${formatNumber(content.data.size)} 字节 · ${content.data.content_type}` : "读取中…"}
+            {current ? `${formatNumber(current.size)} 字节 · ${current.content_type}` : "读取中…"}
           </DialogDescription>
         </DialogHeader>
 
         {content.error ? (
           <p className="py-8 text-center text-[12px] text-[var(--rose)]">{content.error.message}</p>
-        ) : content.initialLoading ? (
+        ) : !current ? (
           <div className="h-64 animate-pulse rounded-xl bg-[var(--surface-3)]" />
         ) : (
           <Textarea
@@ -1059,7 +1084,7 @@ export function TextEditorDialog({
           <Button variant="outline" onClick={() => onOpenChange(false)}>
             取消
           </Button>
-          <Button onClick={() => void save()} disabled={saving || content.initialLoading}>
+          <Button onClick={() => void save()} disabled={saving || !current}>
             {saving ? "保存中…" : "保存"}
           </Button>
         </DialogFooter>

@@ -25,7 +25,7 @@ import { Button } from "@/components/ui/button"
 import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/input-group"
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
-import { useAsync, useDebounced } from "@/hooks/use-async"
+import { useAsync, useClampPage, useDebounced } from "@/hooks/use-async"
 import { buckets as bucketApi, search as searchApi, type SearchItem, type SearchQuery } from "@/lib/api"
 import { formatBytes, formatDateTime, formatNumber } from "@/lib/format"
 
@@ -153,6 +153,7 @@ export function SearchPage() {
 
   const total = results.data?.total ?? 0
   const items = results.data?.items ?? []
+  useClampPage(page, PAGE_SIZE, results.data?.total, setPage)
 
   const reset = () => {
     setQ("")
@@ -269,7 +270,7 @@ export function SearchPage() {
                 variant="ghost"
                 size="sm"
                 className="h-6 rounded-md px-1.5 text-[10.5px] text-[var(--ink-3)]"
-                onClick={() => setFilters(EMPTY_FILTERS)}
+                onClick={() => updateFilters(EMPTY_FILTERS)}
               >
                 重置
               </Button>
@@ -387,7 +388,7 @@ export function SearchPage() {
             <Button
               variant="outline"
               className="h-9 flex-1 rounded-[10px]"
-              onClick={() => setFilters(EMPTY_FILTERS)}
+              onClick={() => updateFilters(EMPTY_FILTERS)}
             >
               <RotateCcwIcon className="size-3.5" />
               重置

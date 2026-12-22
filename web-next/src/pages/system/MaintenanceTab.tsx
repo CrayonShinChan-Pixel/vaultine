@@ -2,7 +2,7 @@ import * as React from "react"
 import { DownloadIcon, FileJsonIcon, HistoryIcon, PlayIcon, RefreshCwIcon, ShieldCheckIcon, UploadIcon } from "lucide-react"
 import { toast } from "sonner"
 
-import { ConfirmDialog, PaginationBar, Panel, StatusChip } from "@/components/design"
+import { ConfirmDialog, ErrorState, PaginationBar, Panel, StatusChip } from "@/components/design"
 import { Button } from "@/components/ui/button"
 import { Switch } from "@/components/ui/switch"
 import { useAsync } from "@/hooks/use-async"
@@ -379,6 +379,8 @@ export function MaintenanceTab() {
         <div className="flex flex-col gap-2">
           {runs.initialLoading ? (
             <p className="text-[12px] text-[var(--ink-3)]">加载中…</p>
+          ) : runs.error ? (
+            <ErrorState error={runs.error} onRetry={runs.reload} className="border-0 py-6 shadow-none" />
           ) : (runs.data?.items.length ?? 0) === 0 ? (
             <p className="text-[12px] text-[var(--ink-3)]">还没有备份或校验记录</p>
           ) : (
@@ -447,6 +449,8 @@ export function MaintenanceTab() {
         <div className="flex flex-col gap-2">
           {alerts.initialLoading ? (
             <p className="text-[12px] text-[var(--ink-3)]">加载中…</p>
+          ) : alerts.error ? (
+            <ErrorState error={alerts.error} onRetry={alerts.reload} className="border-0 py-6 shadow-none" />
           ) : (alerts.data?.items.length ?? 0) === 0 ? (
             <p className="text-[12px] text-[var(--ink-3)]">暂无告警记录</p>
           ) : (
@@ -485,6 +489,8 @@ export function MaintenanceTab() {
         <div className="flex flex-col gap-2">
           {manifest.initialLoading ? (
             <p className="text-[12px] text-[var(--ink-3)]">加载中…</p>
+          ) : manifest.error ? (
+            <ErrorState error={manifest.error} onRetry={manifest.reload} className="border-0 py-6 shadow-none" />
           ) : (manifest.data?.items.length ?? 0) === 0 ? (
             <p className="text-[12px] text-[var(--ink-3)]">还没有外部备份记录</p>
           ) : (

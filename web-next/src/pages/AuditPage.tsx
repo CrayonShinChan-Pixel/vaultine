@@ -7,7 +7,7 @@ import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
-import { useAsync, useDebounced } from "@/hooks/use-async"
+import { useAsync, useClampPage, useDebounced } from "@/hooks/use-async"
 import { admin, type AuditItem } from "@/lib/api"
 import { formatDateTime, formatNumber } from "@/lib/format"
 
@@ -67,6 +67,7 @@ export function AuditPage() {
   )
 
   const total = logs.data?.total ?? 0
+  useClampPage(page, PAGE_SIZE, logs.data?.total, setPage)
   const clearFilters = () => {
     setAction("all")
     setActor("")
@@ -261,7 +262,7 @@ function AuditDetailDialog({
     [item?.id],
     { enabled: !!item },
   )
-  const data = detail.data
+  const data = detail.data && item && detail.data.id === item.id ? detail.data : null
   const jsonText = React.useMemo(() => {
     if (!data) return ""
     if (data.detail_json !== undefined && data.detail_json !== null) {
@@ -297,7 +298,9 @@ function AuditDetailDialog({
             </DetailRow>
             <div className="mt-1">
               <p className="mb-1.5 text-[11px] text-[var(--ink-3)]">详情内容</p>
-              {detail.initialLoading ? (
+              {detail.error && !data ? (
+                <p className="text-[11.5px] text-[var(--rose)]">{detail.error.message}</p>
+              ) : !data ? (
                 <div className="h-24 animate-pulse rounded-xl bg-[var(--surface-3)]" />
               ) : jsonText ? (
                 <pre className="max-h-72 overflow-auto rounded-xl border border-[var(--line)] bg-[var(--surface-2)] p-3 font-mono text-[11px] leading-relaxed break-all whitespace-pre-wrap">

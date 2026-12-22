@@ -27,7 +27,7 @@ import {
 import { Input } from "@/components/ui/input"
 import { ScrollArea } from "@/components/ui/scroll-area"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
-import { useAsync } from "@/hooks/use-async"
+import { useAsync, useClampPage } from "@/hooks/use-async"
 import { useLastNonNull } from "@/hooks/use-last-non-null"
 import { accessKeys, buckets as bucketApi, type AccessKey, type CreatedAccessKey, type KeyPermission } from "@/lib/api"
 import { formatDateTime, formatRelative } from "@/lib/format"
@@ -52,6 +52,7 @@ export function KeysPage() {
   const [target, setTarget] = React.useState<AccessKey | null>(null)
   const [deleting, setDeleting] = React.useState(false)
   const [rotating, setRotating] = React.useState<number | null>(null)
+  useClampPage(page, PAGE_SIZE, data?.total, setPage)
 
   const rotate = async (key: AccessKey) => {
     setRotating(key.id)

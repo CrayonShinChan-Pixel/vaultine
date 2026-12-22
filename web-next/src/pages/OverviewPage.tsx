@@ -443,9 +443,10 @@ function BreakdownPanel({
                 </div>
                 <div className="h-1.5 overflow-hidden rounded-full bg-[var(--surface-3)]">
                   <motion.div
-                    initial={{ width: 0 }}
-                    animate={{ width: `${pct}%` }}
+                    initial={{ scaleX: 0 }}
+                    animate={{ scaleX: 1 }}
                     transition={{ duration: 0.8, delay: 0.1 + i * 0.04, ease: [0.16, 1, 0.3, 1] }}
+                    style={{ width: `${pct}%`, transformOrigin: "left" }}
                     className="h-full rounded-full bg-[var(--brand)]/80"
                   />
                 </div>

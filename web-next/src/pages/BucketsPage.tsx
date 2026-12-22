@@ -32,7 +32,7 @@ import {
 import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/input-group"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
-import { useAsync, useDebounced } from "@/hooks/use-async"
+import { useAsync, useClampPage, useDebounced } from "@/hooks/use-async"
 import { buckets as bucketApi, type Bucket } from "@/lib/api"
 import { formatBytes, formatDate, formatNumber } from "@/lib/format"
 import { cn } from "@/lib/utils"
@@ -46,7 +46,7 @@ export function BucketsPage() {
   const [query, setQuery] = useState("")
   const debounced = useDebounced(query, 200)
   const [page, setPage] = useState(0)
-  const { data, error, initialLoading, reload } = useAsync(
+  const { data, error, initialLoading, loading, reload } = useAsync(
     () => bucketApi.page(PAGE_SIZE, page * PAGE_SIZE, debounced),
     [page, debounced],
   )
@@ -54,6 +54,7 @@ export function BucketsPage() {
   const [createOpen, setCreateOpen] = useState(params.get("new") === "1")
   const [target, setTarget] = useState<Bucket | null>(null)
   const [deleting, setDeleting] = useState(false)
+  useClampPage(page, PAGE_SIZE, data?.total, setPage)
 
   useEffect(() => {
     if (params.get("new") === "1") {
@@ -133,7 +134,7 @@ export function BucketsPage() {
           </ToggleGroup>
           <div className="hidden h-4 w-px bg-[var(--line)] sm:block" />
           <Button variant="outline" size="sm" className="h-9 rounded-[10px]" onClick={reload}>
-            <RefreshCwIcon className={cn("size-3.5", data && "transition-transform")} />
+            <RefreshCwIcon className={cn("size-3.5", loading && "animate-spin")} />
             刷新
           </Button>
           <Button size="sm" className="h-9 rounded-[10px]" onClick={() => setCreateOpen(true)}>

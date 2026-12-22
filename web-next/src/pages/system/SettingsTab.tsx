@@ -20,8 +20,8 @@ export function SettingsTab() {
     if (settings.data) setForm(settings.data)
   }, [settings.data])
 
-  if (settings.initialLoading || !form) return <LoadingRows rows={6} />
   if (settings.error) return <ErrorState error={settings.error} onRetry={settings.reload} />
+  if (settings.initialLoading || !form) return <LoadingRows rows={6} />
 
   const save = async (patch: Partial<SystemSettings> & Record<string, unknown>) => {
     setSaving(true)

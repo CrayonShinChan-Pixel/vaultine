@@ -1,5 +1,5 @@
 import { motion } from "motion/react"
-import { Ellipsis, LogOutIcon, MonitorIcon, MoonIcon, SunIcon, UserCircleIcon } from "lucide-react"
+import { Ellipsis, LogOutIcon, MoonIcon, SunIcon, UserCircleIcon } from "lucide-react"
 import { useMemo, useState } from "react"
 import { useLocation, useNavigate } from "react-router-dom"
 import { cn } from "@/lib/utils"
@@ -115,20 +115,19 @@ function MoreDrawer({ open, onOpenChange }: { open: boolean; onOpenChange: (o: b
 
             <div className="flex flex-col gap-2">
               <p className="px-1 text-[10px] font-medium tracking-[0.14em] text-[var(--ink-3)] uppercase">外观</p>
-              <div className="grid grid-cols-3 gap-1.5">
+              <div className="grid grid-cols-2 gap-1.5">
                 {(
                   [
                     { key: "light", label: "浅色", icon: SunIcon },
                     { key: "dark", label: "深色", icon: MoonIcon },
-                    { key: "system", label: "系统", icon: MonitorIcon },
                   ] as const
                 ).map(({ key, label, icon: Icon }) => {
-                  const active = key === "light" ? theme === "light" : key === "dark" ? theme === "dark" : false
+                  const active = theme === key
                   return (
                     <button
                       key={key}
                       type="button"
-                      onClick={() => setTheme(key === "dark" ? "dark" : "light")}
+                      onClick={() => setTheme(key)}
                       className={cn(
                         "flex items-center justify-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-[11.5px] outline-none transition-colors",
                         active
@@ -171,8 +170,7 @@ function MoreDrawer({ open, onOpenChange }: { open: boolean; onOpenChange: (o: b
                   className="grid size-8 place-items-center rounded-lg text-[var(--ink-3)] transition-colors hover:bg-[var(--surface-3)]"
                   onClick={() => {
                     onOpenChange(false)
-                    void logout()
-                    navigate("/login")
+                    void logout().finally(() => navigate("/login"))
                   }}
                 />
               }

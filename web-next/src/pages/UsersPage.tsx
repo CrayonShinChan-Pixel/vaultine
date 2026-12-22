@@ -28,7 +28,7 @@ import { Input } from "@/components/ui/input"
 import { Switch } from "@/components/ui/switch"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { Textarea } from "@/components/ui/textarea"
-import { useAsync } from "@/hooks/use-async"
+import { useAsync, useClampPage } from "@/hooks/use-async"
 import { useLastNonNull } from "@/hooks/use-last-non-null"
 import { useAuth } from "@/lib/auth"
 import { users as usersApi, type ManagedUser, type Role } from "@/lib/api"
@@ -56,6 +56,7 @@ export function UsersPage() {
   const [deleting, setDeleting] = React.useState(false)
   const resetShown = useLastNonNull(resetResult)
   const targetShown = useLastNonNull(target)
+  useClampPage(page, PAGE_SIZE, data?.total, setPage)
 
   const patch = async (u: ManagedUser, body: { role?: Role; disabled?: boolean }) => {
     try {

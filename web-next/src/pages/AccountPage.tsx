@@ -7,7 +7,7 @@ import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { InputOTP, InputOTPGroup, InputOTPSlot } from "@/components/ui/input-otp"
-import { useAsync } from "@/hooks/use-async"
+import { useAsync, useClampPage } from "@/hooks/use-async"
 import { auth as authApi } from "@/lib/api"
 import { useAuth } from "@/lib/auth"
 import { useThemeMode } from "@/lib/theme"
@@ -24,6 +24,7 @@ export function AccountPage() {
     () => authApi.sessions(SESSION_PAGE_SIZE, sessionPage * SESSION_PAGE_SIZE),
     [sessionPage],
   )
+  useClampPage(sessionPage, SESSION_PAGE_SIZE, sessions.data?.total, setSessionPage)
   const [oidcEnabled, setOidcEnabled] = React.useState(false)
   const [recoveryCodes, setRecoveryCodes] = React.useState<string[] | null>(null)
 
@@ -231,7 +232,7 @@ export function AccountPage() {
               ))}
             </div>
             <p className="text-[10.5px] leading-relaxed text-[var(--ink-3)]">
-              深色模式会启用动态波浪点阵背景；浅色模式使用纸白底与细分隔线。
+              深色模式会启用动态波浪点阵背景；浅色模式使用冷调雾面玻璃背景。
             </p>
           </div>
         </Panel>

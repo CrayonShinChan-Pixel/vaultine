@@ -8,7 +8,7 @@ import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
-import { useAsync } from "@/hooks/use-async"
+import { useAsync, useClampPage } from "@/hooks/use-async"
 import { shares as sharesApi, type PresignedLink } from "@/lib/api"
 import { formatDateTime, formatRelative } from "@/lib/format"
 
@@ -23,6 +23,7 @@ export function SharesPage() {
   const [target, setTarget] = React.useState<PresignedLink | null>(null)
   const [qrTarget, setQrTarget] = React.useState<PresignedLink | null>(null)
   const [busy, setBusy] = React.useState(false)
+  useClampPage(page, PAGE_SIZE, data?.total, setPage)
   const qrAbsolute = React.useMemo(
     () => (qrTarget ? new URL(qrTarget.url, window.location.origin).toString() : ""),
     [qrTarget],

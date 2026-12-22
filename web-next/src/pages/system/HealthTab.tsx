@@ -27,6 +27,7 @@ export function HealthTab() {
         <StatusTile
           title="Redis"
           ok={h.redis}
+          skipped={!h.redis_configured}
           detail={h.redis_configured ? "已配置" : "未配置"}
           hint={h.redis_configured ? "缓存加速已启用" : "未设置 REDIS_URL，仅使用 PostgreSQL"}
         />
@@ -116,14 +117,31 @@ export function HealthTab() {
   )
 }
 
-function StatusTile({ title, ok, detail, hint }: { title: string; ok: boolean; detail: string; hint?: string }) {
+function StatusTile({
+  title,
+  ok,
+  skipped = false,
+  detail,
+  hint,
+}: {
+  title: string
+  ok: boolean
+  skipped?: boolean
+  detail: string
+  hint?: string
+}) {
   return (
     <div className="panel group relative overflow-hidden rounded-2xl p-3 transition-shadow duration-300 hover:shadow-[var(--shadow-lift)] sm:p-3.5">
       <div className="flex flex-wrap items-center justify-between gap-1.5">
         <p className="text-[11px] font-medium text-[var(--ink-3)]">{title}</p>
-        <StatusChip tone={ok ? "success" : "danger"}>
-          <span className={cn("size-1.5 rounded-full", ok ? "bg-[var(--brand)]" : "bg-[var(--rose)]")} />
-          {ok ? "正常" : "异常"}
+        <StatusChip tone={skipped ? "default" : ok ? "success" : "danger"}>
+          <span
+            className={cn(
+              "size-1.5 rounded-full",
+              skipped ? "bg-[var(--ink-3)]" : ok ? "bg-[var(--brand)]" : "bg-[var(--rose)]",
+            )}
+          />
+          {skipped ? "未配置" : ok ? "正常" : "异常"}
         </StatusChip>
       </div>
       <p className="font-num mt-2 text-[18px] leading-none font-semibold tracking-tight sm:text-[20px]">{detail}</p>

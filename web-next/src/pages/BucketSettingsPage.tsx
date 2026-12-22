@@ -137,8 +137,8 @@ function ConfigTab({ bucket }: { bucket: string }) {
     }
   }
 
-  if (cfg.initialLoading || !form) return <LoadingRows rows={5} />
   if (cfg.error) return <ErrorState error={cfg.error} onRetry={cfg.reload} />
+  if (cfg.initialLoading || !form) return <LoadingRows rows={5} />
 
   const usedPct = form.quota_bytes ? Math.min(100, (form.used_bytes / form.quota_bytes) * 100) : null
   const objPct = form.quota_objects ? Math.min(100, (form.used_objects / form.quota_objects) * 100) : null
@@ -241,6 +241,8 @@ function VersioningTab({ bucket }: { bucket: string }) {
 
   const current = state.data?.status ?? "disabled"
 
+  if (state.error) return <ErrorState error={state.error} onRetry={state.reload} />
+
   return (
     <Panel title="版本控制" icon={<GitBranchIcon className="size-3.5" />}>
       {state.initialLoading ? (
@@ -328,6 +330,8 @@ function PolicyTab({ bucket }: { bucket: string }) {
       setSaving(false)
     }
   }
+
+  if (policy.error) return <ErrorState error={policy.error} onRetry={policy.reload} />
 
   return (
     <Panel title="桶策略" icon={<ShieldIcon className="size-3.5" />}>
@@ -639,8 +643,8 @@ function AdvancedTab({ bucket }: { bucket: string }) {
     if (cfg.data) setForm(cfg.data)
   }, [cfg.data])
 
-  if (cfg.initialLoading || !form) return <LoadingRows rows={5} />
   if (cfg.error) return <ErrorState error={cfg.error} onRetry={cfg.reload} />
+  if (cfg.initialLoading || !form) return <LoadingRows rows={5} />
 
   const save = async (patch: Partial<BucketConfig>) => {
     setSaving(true)
@@ -842,9 +846,25 @@ function AdvancedTab({ bucket }: { bucket: string }) {
                 className="font-mono text-xs"
               />
             </div>
-            <Button size="sm" className="self-start" disabled={saving} onClick={() => void saveNotification()}>
-              保存
-            </Button>
+            <div className="flex flex-wrap items-center gap-2">
+              <Button size="sm" disabled={saving} onClick={() => void saveNotification()}>
+                保存
+              </Button>
+              {form.notification ? (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  className="text-[var(--rose)] hover:text-[var(--rose)]"
+                  disabled={saving}
+                  onClick={() => {
+                    setNotificationSecret("")
+                    void save({ notification: null })
+                  }}
+                >
+                  清除通知配置
+                </Button>
+              ) : null}
+            </div>
           </div>
         </Panel>
 

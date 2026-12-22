@@ -5,7 +5,7 @@ import { ErrorState, FormSelect, LoadingRows, PaginationBar } from "@/components
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { ScrollArea } from "@/components/ui/scroll-area"
-import { useAsync } from "@/hooks/use-async"
+import { useAsync, useClampPage } from "@/hooks/use-async"
 import { admin } from "@/lib/api"
 import { formatDateTime, formatNumber } from "@/lib/format"
 
@@ -26,6 +26,7 @@ export function LogsTab() {
     () => admin.logs(level === "all" ? undefined : level, PAGE_SIZE, page * PAGE_SIZE),
     [level, page],
   )
+  useClampPage(page, PAGE_SIZE, logs.data?.total, setPage)
 
   return (
     <div className="flex flex-col gap-3">

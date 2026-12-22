@@ -31,17 +31,23 @@ export function CommandPalette({
   const [buckets, setBuckets] = React.useState<Bucket[]>([])
   const [results, setResults] = React.useState<SearchItem[]>([])
   const [query, setQuery] = React.useState("")
-  const loaded = React.useRef(false)
 
   const navItems = React.useMemo(() => flatNav(isAdmin), [isAdmin])
 
   React.useEffect(() => {
-    if (!open || loaded.current) return
-    loaded.current = true
+    if (!open) return
+    let alive = true
     bucketApi
       .list()
-      .then(setBuckets)
-      .catch(() => setBuckets([]))
+      .then((list) => {
+        if (alive) setBuckets(list)
+      })
+      .catch(() => {
+        if (alive) setBuckets([])
+      })
+    return () => {
+      alive = false
+    }
   }, [open])
 
   React.useEffect(() => {
@@ -51,13 +57,21 @@ export function CommandPalette({
       setResults([])
       return
     }
+    let alive = true
     const timer = window.setTimeout(() => {
       searchApi
         .objects({ q, limit: 8 })
-        .then((r) => setResults(r.items))
-        .catch(() => setResults([]))
+        .then((r) => {
+          if (alive) setResults(r.items)
+        })
+        .catch(() => {
+          if (alive) setResults([])
+        })
     }, 260)
-    return () => window.clearTimeout(timer)
+    return () => {
+      alive = false
+      window.clearTimeout(timer)
+    }
   }, [query, open])
 
   const go = React.useCallback(

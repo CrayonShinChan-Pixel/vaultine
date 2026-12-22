@@ -63,6 +63,20 @@ export function useAsync<T>(
   return { data, error, loading, initialLoading: loading && !loadedOnce, reload, setData }
 }
 
+/** 当前页超出总页数时（如删除末页数据后）自动回退到最后一页。 */
+export function useClampPage(
+  page: number,
+  pageSize: number,
+  total: number | undefined,
+  setPage: (page: number) => void,
+) {
+  React.useEffect(() => {
+    if (total == null) return
+    const max = Math.max(0, Math.ceil(total / pageSize) - 1)
+    if (page > max) setPage(max)
+  }, [page, pageSize, total, setPage])
+}
+
 /** 防抖值。 */
 export function useDebounced<T>(value: T, delay = 300): T {
   const [v, setV] = React.useState(value)

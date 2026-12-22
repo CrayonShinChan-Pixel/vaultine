@@ -36,7 +36,7 @@ export function ObjectPreview({
   const [text, setText] = React.useState<string | null>(null)
   const [contentType, setContentType] = React.useState("")
   const [size, setSize] = React.useState(0)
-  const [loading, setLoading] = React.useState(false)
+  const [loading, setLoading] = React.useState(!!open && !!objectKey)
   const [error, setError] = React.useState<string | null>(null)
   const objectUrlRef = React.useRef<string | null>(null)
 

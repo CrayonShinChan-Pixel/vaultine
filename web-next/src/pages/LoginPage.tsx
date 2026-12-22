@@ -96,7 +96,7 @@ export function LoginPage() {
       if (msg.includes("totp_required")) {
         setStep("totp")
         setTotp("")
-        setError("")
+        setError(step === "totp" ? "验证码或恢复码不正确，请重试" : "")
       } else if (err instanceof ApiError) {
         setError(msg)
       } else {

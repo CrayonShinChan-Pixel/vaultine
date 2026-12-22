@@ -430,6 +430,7 @@ export interface FolderOpResult {
 }
 
 export interface ObjectContent {
+  key: string
   content: string
   size: number
   etag: string
@@ -1358,7 +1359,25 @@ export async function uploadMultipart(
   if (uploadId) {
     try {
       const parts = await listMultipartParts(bucket, uploadId)
-      for (const part of parts) if (part.part_number <= partCount) doneParts.add(part.part_number)
+      let mismatch = false
+      for (const part of parts) {
+        const expected = Math.min(partSize, file.size - (part.part_number - 1) * partSize)
+        if (
+          part.part_number < 1 ||
+          part.part_number > partCount ||
+          (part.size !== undefined && part.size !== expected)
+        ) {
+          mismatch = true
+          break
+        }
+        doneParts.add(part.part_number)
+      }
+      if (mismatch) {
+        await api(`${bucketPath(bucket)}/multipart/${enc(uploadId)}`, { method: "DELETE" }).catch(() => {})
+        removeResumeUpload(uploadId)
+        doneParts.clear()
+        uploadId = ""
+      }
     } catch (e) {
       if (e instanceof ApiError && (e.status === 404 || e.status === 410)) {
         removeResumeUpload(uploadId)

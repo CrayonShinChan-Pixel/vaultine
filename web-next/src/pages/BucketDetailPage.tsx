@@ -45,7 +45,7 @@ import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/in
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 import { useUploadCompleted, useUploads, type UploadInput } from "@/context/uploads"
-import { useAsync, useDebounced } from "@/hooks/use-async"
+import { useAsync, useClampPage, useDebounced } from "@/hooks/use-async"
 import { useLastNonNull } from "@/hooks/use-last-non-null"
 import {
   abandonResumeUpload,
@@ -134,6 +134,7 @@ export function BucketDetailPage() {
 
   const [selected, setSelected] = React.useState<Set<string>>(new Set())
   const [inspectKey, setInspectKey] = React.useState<string | null>(params.get("key"))
+  const [inspectNonce, setInspectNonce] = React.useState(0)
   const [previewKey, setPreviewKey] = React.useState<string | null>(null)
   const [shareKey, setShareKey] = React.useState<string | null>(null)
   const [editKey, setEditKey] = React.useState<string | null>(null)
@@ -161,26 +162,28 @@ export function BucketDetailPage() {
     folderInput.current?.setAttribute("directory", "")
   }, [])
 
-  useUploadCompleted(bucket, () => listing.reload())
-
   const refreshResumable = React.useCallback(() => {
     setResumable(listResumeUploads().filter((r) => r.bucket === bucket))
   }, [bucket])
   React.useEffect(() => refreshResumable(), [refreshResumable])
+  useUploadCompleted(bucket, () => {
+    listing.reload()
+    refreshResumable()
+  })
 
   React.useEffect(() => {
     setSelected(new Set())
     setPage(0)
-  }, [prefix, debouncedSearch])
+  }, [bucket, prefix, debouncedSearch])
 
   React.useEffect(() => {
-    const key = params.get("key")
-    if (key) setInspectKey(key)
-  }, [params])
+    setInspectKey(params.get("key"))
+  }, [bucket, params])
 
   const folders = listing.data?.folders ?? []
   const objects = listing.data?.objects ?? []
   const totalCount = listing.data?.total ?? folders.length + objects.length
+  useClampPage(page, PAGE_SIZE, listing.data ? totalCount : undefined, setPage)
   const allSelected = objects.length > 0 && objects.every((o) => selected.has(o.key))
 
   const toggle = (key: string) =>
@@ -197,7 +200,7 @@ export function BucketDetailPage() {
 
   const upload = (files: FileList | File[] | UploadInput[] | null) => {
     if (!files || files.length === 0) return
-    enqueue(bucket, searching ? "" : prefix, files)
+    enqueue(bucket, prefix, files)
     toast.success(`已加入上传队列（${files.length} 个文件）`)
   }
 
@@ -216,7 +219,7 @@ export function BucketDetailPage() {
     for (const entry of entries) {
       await collectDroppedEntry(entry, "", tree)
     }
-    const targetPrefix = searching ? "" : prefix
+    const targetPrefix = prefix
     if (tree.files.length > 0) {
       upload(tree.files)
     }
@@ -266,7 +269,11 @@ export function BucketDetailPage() {
     setBusy(true)
     try {
       const res = await bucketApi.batchDelete(bucket, keys)
-      toast.success(`已删除 ${res.deleted.length} 个对象`)
+      if (res.errors.length > 0) {
+        toast.warning(`已删除 ${res.deleted.length} 个对象，${res.errors.length} 个失败`)
+      } else {
+        toast.success(`已删除 ${res.deleted.length} 个对象`)
+      }
       setBatchDeleteOpen(false)
       setSelected(new Set())
       listing.reload()
@@ -381,7 +388,7 @@ export function BucketDetailPage() {
         if (!dragging) setDragging(true)
       }}
       onDragLeave={(e) => {
-        if (e.currentTarget === e.target) setDragging(false)
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDragging(false)
       }}
       onDrop={(e) => {
         void handleDrop(e)
@@ -569,6 +576,7 @@ export function BucketDetailPage() {
                         return
                       }
                       enqueue(bucket, "", [file], rec)
+                      setResumable((prev) => prev.filter((r) => r.upload_id !== rec.upload_id))
                     }
                     input.click()
                   }}
@@ -711,19 +719,30 @@ export function BucketDetailPage() {
           <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 sm:gap-3 xl:grid-cols-4">
             {!searching
               ? folders.map((folder) => (
-                  <button
+                  <div
                     key={folder.prefix}
-                    type="button"
-                    onClick={() => openFolder(folder.prefix)}
-                    className="group panel flex w-full items-center gap-3 rounded-2xl p-3 text-left outline-none transition-all duration-300 hover:-translate-y-0.5 hover:shadow-[var(--shadow-lift)] focus-visible:ring-3 focus-visible:ring-[var(--brand-ring)]"
+                    className="group panel flex w-full items-center gap-2 rounded-2xl p-3 transition-all duration-300 hover:-translate-y-0.5 hover:shadow-[var(--shadow-lift)]"
                   >
-                    <FolderIconBadge />
-                    <div className="min-w-0 flex-1">
-                      <p className="truncate text-[12.5px] font-medium">{folder.name}</p>
-                      <p className="text-[10.5px] text-[var(--ink-3)]">文件夹</p>
-                    </div>
-                    <ChevronRightIcon className="size-4 text-[var(--ink-3)] transition-transform group-hover:translate-x-0.5" />
-                  </button>
+                    <button
+                      type="button"
+                      onClick={() => openFolder(folder.prefix)}
+                      className="flex min-w-0 flex-1 items-center gap-3 text-left outline-none focus-visible:ring-3 focus-visible:ring-[var(--brand-ring)]"
+                    >
+                      <FolderIconBadge />
+                      <span className="min-w-0 flex-1">
+                        <span className="block truncate text-[12.5px] font-medium">{folder.name}</span>
+                        <span className="block text-[10.5px] text-[var(--ink-3)]">文件夹</span>
+                      </span>
+                      <ChevronRightIcon className="size-4 shrink-0 text-[var(--ink-3)] transition-transform group-hover:translate-x-0.5" />
+                    </button>
+                    <FolderActions
+                      bucket={bucket}
+                      folder={folder}
+                      onOpen={() => openFolder(folder.prefix)}
+                      onAction={(type) => setPending({ type, key: folder.prefix, isFolder: true })}
+                      onDelete={() => setDeleteTarget({ key: folder.prefix, isFolder: true })}
+                    />
+                  </div>
                 ))
               : null}
             {objects.map((obj) => (
@@ -857,6 +876,7 @@ export function BucketDetailPage() {
       <ObjectInspector
         bucket={bucket}
         objectKey={inspectShown ?? null}
+        refreshNonce={inspectNonce}
         open={!!inspectKey}
         onOpenChange={(o) => !o && setInspectKey(null)}
         onChanged={() => listing.reload()}
@@ -866,6 +886,7 @@ export function BucketDetailPage() {
       />
 
       <ObjectPreview
+        key={previewShown ?? "none"}
         bucket={bucket}
         objectKey={previewShown ?? null}
         open={!!previewKey}
@@ -880,11 +901,15 @@ export function BucketDetailPage() {
       />
 
       <TextEditorDialog
+        key={editShown ?? "none"}
         bucket={bucket}
         objectKey={editShown ?? null}
         open={!!editKey}
         onOpenChange={(o) => !o && setEditKey(null)}
-        onSaved={() => listing.reload()}
+        onSaved={() => {
+          listing.reload()
+          setInspectNonce((n) => n + 1)
+        }}
       />
 
       <NewFolderDialog

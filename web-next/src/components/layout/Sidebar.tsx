@@ -187,8 +187,7 @@ export function Sidebar({
               variant="destructive"
               className="gap-2 rounded-lg text-[12px]"
               onClick={() => {
-                void logout()
-                navigate("/login")
+                void logout().finally(() => navigate("/login"))
               }}
             >
               <LogOutIcon className="size-3.5" />

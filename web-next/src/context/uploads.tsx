@@ -5,6 +5,7 @@
  */
 import * as React from "react"
 import { uploadObject, type ResumeRecord, type UploadResult } from "@/lib/api"
+import { useAuth } from "@/lib/auth"
 
 export type UploadStatus = "queued" | "uploading" | "done" | "error" | "canceled" | "paused"
 
@@ -55,7 +56,6 @@ interface UploadsValue {
 const UploadsContext = React.createContext<UploadsValue | null>(null)
 
 const CONCURRENCY = 3
-const STORAGE_KEY = "vaultine.upload-queue"
 
 let seq = 0
 const nextId = () => `up-${Date.now().toString(36)}-${(seq += 1)}`
@@ -78,9 +78,9 @@ interface PersistedTask {
   finishedAt?: number
 }
 
-function loadPersisted(): UploadTask[] {
+function loadPersisted(storageKey: string): UploadTask[] {
   try {
-    const raw = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? "[]")
+    const raw = JSON.parse(localStorage.getItem(storageKey) ?? "[]")
     if (!Array.isArray(raw)) return []
     const now = Date.now()
     return raw
@@ -123,7 +123,7 @@ function loadPersisted(): UploadTask[] {
   }
 }
 
-function persistTasks(tasks: UploadTask[]) {
+function persistTasks(storageKey: string, tasks: UploadTask[]) {
   try {
     const data: PersistedTask[] = tasks.slice(0, 30).map((t) => ({
       id: t.id,
@@ -142,7 +142,7 @@ function persistTasks(tasks: UploadTask[]) {
       startedAt: t.startedAt,
       finishedAt: t.finishedAt,
     }))
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(data))
+    localStorage.setItem(storageKey, JSON.stringify(data))
   } catch {
     // 配额满时忽略
   }
@@ -166,12 +166,16 @@ function normalizeRelative(rel: string | undefined, fileName: string): string {
 }
 
 export function UploadsProvider({ children }: { children: React.ReactNode }) {
-  const [tasks, setTasks] = React.useState<UploadTask[]>(() => loadPersisted())
+  const { user } = useAuth()
+  const storageKey = `vaultine.upload-queue:${user?.username ?? "anonymous"}`
+  const [tasks, setTasks] = React.useState<UploadTask[]>(() => loadPersisted(storageKey))
   const controllers = React.useRef(new Map<string, AbortController>())
   const listeners = React.useRef(new Set<(t: UploadTask) => void>())
   const running = React.useRef(new Set<string>())
   const tasksRef = React.useRef(tasks)
   tasksRef.current = tasks
+  const storageKeyRef = React.useRef(storageKey)
+  storageKeyRef.current = storageKey
 
   const patch = React.useCallback((id: string, next: Partial<UploadTask>) => {
     setTasks((prev) => prev.map((t) => (t.id === id ? { ...t, ...next } : t)))
@@ -179,12 +183,12 @@ export function UploadsProvider({ children }: { children: React.ReactNode }) {
 
   // Debounced persistence: progress ticks don't need a write per percent.
   React.useEffect(() => {
-    const timer = window.setTimeout(() => persistTasks(tasks), 300)
+    const timer = window.setTimeout(() => persistTasks(storageKey, tasks), 300)
     return () => window.clearTimeout(timer)
-  }, [tasks])
+  }, [storageKey, tasks])
 
   React.useEffect(() => {
-    const flush = () => persistTasks(tasksRef.current)
+    const flush = () => persistTasks(storageKeyRef.current, tasksRef.current)
     window.addEventListener("beforeunload", flush)
     return () => {
       window.removeEventListener("beforeunload", flush)

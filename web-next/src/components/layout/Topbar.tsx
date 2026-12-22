@@ -103,21 +103,23 @@ export function Topbar({
         <TooltipContent>{theme === "light" ? "切换到深色模式" : "切换到浅色模式"}</TooltipContent>
       </Tooltip>
 
-      <Tooltip>
-        <TooltipTrigger
-          render={
-            <button
-              aria-label="审计日志"
-              className="hidden h-8 w-8 shrink-0 place-items-center rounded-lg text-[var(--ink-2)] transition-colors hover:bg-[var(--surface)] md:grid"
-              type="button"
-              onClick={() => navigate("/audit")}
-            />
-          }
-        >
-          <Bell className="h-[16px] w-[16px]" />
-        </TooltipTrigger>
-        <TooltipContent>查看审计日志</TooltipContent>
-      </Tooltip>
+      {user?.role === "admin" ? (
+        <Tooltip>
+          <TooltipTrigger
+            render={
+              <button
+                aria-label="审计日志"
+                className="hidden h-8 w-8 shrink-0 place-items-center rounded-lg text-[var(--ink-2)] transition-colors hover:bg-[var(--surface)] md:grid"
+                type="button"
+                onClick={() => navigate("/audit")}
+              />
+            }
+          >
+            <Bell className="h-[16px] w-[16px]" />
+          </TooltipTrigger>
+          <TooltipContent>查看审计日志</TooltipContent>
+        </Tooltip>
+      ) : null}
 
       <div className="hidden h-5 w-px bg-[var(--line)] md:block" />
 
@@ -158,8 +160,7 @@ export function Topbar({
             variant="destructive"
             className="cursor-pointer gap-2 rounded-lg px-2 py-1.5 text-[12px]"
             onClick={() => {
-              void logout()
-              navigate("/login")
+              void logout().finally(() => navigate("/login"))
             }}
           >
             <LogOut className="size-3.5" />

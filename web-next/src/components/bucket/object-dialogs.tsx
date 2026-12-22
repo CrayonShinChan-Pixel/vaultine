@@ -242,6 +242,7 @@ export function NewFolderDialog({
       placeholder="新建文件夹"
       onSubmit={async (name) => {
         const clean = name.replace(/^\/+|\/+$/g, "")
+        if (!clean) throw new Error("请输入文件夹名称")
         await onSubmit(clean)
       }}
     />

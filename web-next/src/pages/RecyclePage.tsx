@@ -6,7 +6,7 @@ import { ConfirmDialog, EmptyState, ErrorState, FileIconBadge, FormSelect, Loadi
 import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
-import { useAsync } from "@/hooks/use-async"
+import { useAsync, useClampPage } from "@/hooks/use-async"
 import { useLastNonNull } from "@/hooks/use-last-non-null"
 import { buckets as bucketApi, recycle as recycleApi, type RecycleItem } from "@/lib/api"
 import { formatBytes, formatDateTime, formatRelative } from "@/lib/format"
@@ -39,6 +39,7 @@ export function RecyclePage() {
   const [busy, setBusy] = React.useState(false)
   const [selected, setSelected] = React.useState<Set<string>>(new Set())
   const actionShown = useLastNonNull(action)
+  useClampPage(page, PAGE_SIZE, list.data?.total, setPage)
 
   React.useEffect(() => {
     setSelected(new Set())
