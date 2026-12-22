@@ -1,5 +1,5 @@
 import { motion } from "motion/react"
-import { Cpu, LogOutIcon, MonitorIcon, MoonIcon, Plus, SunIcon } from "lucide-react"
+import { Cpu, LogOutIcon, MonitorIcon, MoonIcon, SunIcon } from "lucide-react"
 import { useLocation, useNavigate } from "react-router-dom"
 import { cn } from "@/lib/utils"
 import { useAuth } from "@/lib/auth"
@@ -53,23 +53,7 @@ export function Sidebar({
         </button>
       </div>
 
-      <div className="px-3 pt-1">
-        <button
-          onClick={() => navigate("/buckets?new=1")}
-          className="group flex w-full items-center gap-2.5 rounded-xl border border-[var(--sidebar-card-border)] bg-[var(--sidebar-card-bg)] px-2.5 py-2 text-left transition-all hover:border-[var(--brand)]/30 hover:bg-[var(--sidebar-hover)] active:scale-[0.985]"
-          type="button"
-        >
-          <span className="flex h-5 w-5 items-center justify-center rounded-md bg-emerald-400 text-[#0c1814] shadow-[0_3px_10px_-3px_rgba(58,213,156,0.5)] transition-transform group-hover:rotate-90">
-            <Plus className="h-3 w-3" strokeWidth={2.6} />
-          </span>
-          <span className="flex-1">
-            <span className="block text-[12px] leading-tight font-medium text-[var(--sidebar-ink)]">新建存储桶</span>
-            <span className="mt-0.5 block text-[10px] text-[var(--sidebar-muted)]">开启新的对象存储空间</span>
-          </span>
-        </button>
-      </div>
-
-      <nav className="relative mt-3.5 flex-1 overflow-y-auto px-3 pb-2">
+      <nav className="relative mt-4 flex-1 overflow-y-auto px-3 pb-2">
         {groups.map((group, gi) => (
           <div key={group.label} className={cn(gi > 0 && "mt-4")}>
             <div className="px-2 pb-1.5 text-[9.5px] font-medium tracking-[0.16em] text-[var(--sidebar-faint)] uppercase">
