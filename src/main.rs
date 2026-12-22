@@ -307,6 +307,28 @@ CREATE TABLE IF NOT EXISTS alert_events(
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_alert_events_created ON alert_events(created_at DESC, id DESC);
+
+-- ===== v7 migration (idempotent): share links/password limits, batch cancel,
+-- server access logging, backup history, notification signing =====
+ALTER TABLE presigned_links ADD COLUMN IF NOT EXISTS password_hash TEXT NOT NULL DEFAULT '';
+ALTER TABLE presigned_links ADD COLUMN IF NOT EXISTS max_downloads BIGINT;
+ALTER TABLE presigned_links ADD COLUMN IF NOT EXISTS download_count BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE presigned_links ADD COLUMN IF NOT EXISTS note TEXT NOT NULL DEFAULT '';
+ALTER TABLE presigned_links ADD COLUMN IF NOT EXISTS last_download_at TIMESTAMPTZ;
+ALTER TABLE batch_jobs ADD COLUMN IF NOT EXISTS cancel_requested BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE buckets ADD COLUMN IF NOT EXISTS logging JSONB;
+ALTER TABLE notification_queue ADD COLUMN IF NOT EXISTS secret_encrypted TEXT NOT NULL DEFAULT '';
+CREATE TABLE IF NOT EXISTS backup_runs(
+    id BIGSERIAL PRIMARY KEY,
+    kind TEXT NOT NULL,
+    status TEXT NOT NULL,
+    summary JSONB NOT NULL DEFAULT '{}'::jsonb,
+    error TEXT NOT NULL DEFAULT '',
+    created_by TEXT NOT NULL DEFAULT '',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    finished_at TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS idx_backup_runs_created ON backup_runs(created_at DESC, id DESC);
 "#;
 
 const BACKFILL: &str = r#"
@@ -410,6 +432,109 @@ async fn count_requests(req: Request, next: Next) -> Response {
     let resp = next.run(req).await;
     store::record_request(started.elapsed(), resp.status().as_u16());
     resp
+}
+
+async fn static_file_exists(state: &AppState, url_path: &str) -> bool {
+    let rel = if url_path == "/" {
+        "index.html"
+    } else {
+        url_path.trim_start_matches('/')
+    };
+    let mut candidate = state.dist_dir.clone();
+    for comp in PathBuf::from(rel).components() {
+        match comp {
+            Component::Normal(c) => candidate.push(c),
+            _ => return false,
+        }
+    }
+    tokio::fs::metadata(&candidate)
+        .await
+        .map(|m| m.is_file())
+        .unwrap_or(false)
+}
+
+/// Read-only / maintenance shutdown guard. Admins keep access to
+/// /api/admin/* and /api/auth/* so they can toggle the mode back off; the
+/// static console UI and /health stay reachable. In read-only mode every
+/// data-plane write is rejected with 503; in maintenance mode the whole S3
+/// data plane (including reads) is rejected with a 503 S3 XML error.
+async fn service_mode_guard(
+    State(state): State<AppState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    use std::sync::atomic::Ordering;
+    let read_only = state.read_only.load(Ordering::Relaxed);
+    let maintenance = state.maintenance.load(Ordering::Relaxed);
+    if !read_only && !maintenance {
+        return next.run(req).await;
+    }
+    let path = req.uri().path().to_string();
+    let method = req.method().clone();
+    let safe = matches!(method, Method::GET | Method::HEAD | Method::OPTIONS);
+    if path == "/health"
+        || path == "/metrics"
+        || path.starts_with("/api/auth/")
+        || path.starts_with("/api/admin/")
+    {
+        return next.run(req).await;
+    }
+    if path.starts_with("/api/") {
+        if !safe {
+            let msg = if maintenance {
+                "service is under maintenance"
+            } else {
+                "service is in read-only mode"
+            };
+            return api::err(StatusCode::SERVICE_UNAVAILABLE, msg);
+        }
+        return next.run(req).await;
+    }
+    if matches!(method, Method::GET | Method::HEAD)
+        && !path.starts_with("/website/")
+        && !path.starts_with("/presigned/")
+    {
+        let accepts_html = req
+            .headers()
+            .get(header::ACCEPT)
+            .and_then(|v| v.to_str().ok())
+            .map(|v| v.contains("text/html"))
+            .unwrap_or(false);
+        if path == "/" || accepts_html || static_file_exists(&state, &path).await {
+            return next.run(req).await;
+        }
+    }
+    // S3 Select is a read operation carried over POST: allow it in read-only.
+    let is_select_read = method == Method::POST
+        && req
+            .uri()
+            .query()
+            .map(|q| {
+                q.split('&')
+                    .any(|p| p == "select" || p.starts_with("select="))
+            })
+            .unwrap_or(false);
+    let blocked = maintenance || (!safe && !(read_only && is_select_read));
+    if blocked {
+        let msg = if maintenance {
+            "service is under maintenance"
+        } else {
+            "service is in read-only mode"
+        };
+        if path.starts_with("/website/") || path.starts_with("/presigned/") {
+            return api::err(StatusCode::SERVICE_UNAVAILABLE, msg);
+        }
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [("content-type", "application/xml")],
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>ServiceUnavailable</Code><Message>{}</Message></Error>",
+                msg
+            ),
+        )
+            .into_response();
+    }
+    next.run(req).await
 }
 
 async fn shutdown_signal() {
@@ -683,6 +808,24 @@ async fn main() {
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "logs/app.log".to_string());
     store::init_log_file(std::path::Path::new(&log_file));
+    let read_only_mode = sqlx::query_scalar::<_, String>(
+        "SELECT value FROM system_settings WHERE key='read_only_mode'",
+    )
+    .fetch_optional(&db)
+    .await
+    .ok()
+    .flatten()
+    .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
+    .unwrap_or(false);
+    let maintenance_mode = sqlx::query_scalar::<_, String>(
+        "SELECT value FROM system_settings WHERE key='maintenance_mode'",
+    )
+    .fetch_optional(&db)
+    .await
+    .ok()
+    .flatten()
+    .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
+    .unwrap_or(false);
     let state = AppState {
         db,
         redis,
@@ -693,6 +836,8 @@ async fn main() {
         virtual_host_domain: std::sync::Arc::new(std::sync::RwLock::new(virtual_host_domain)),
         sse_key: std::sync::Arc::new(std::sync::RwLock::new(sse_key)),
         sse_key_version: std::sync::Arc::new(std::sync::RwLock::new(sse_key_version)),
+        read_only: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(read_only_mode)),
+        maintenance: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(maintenance_mode)),
     };
     store::touch_start_time();
     store::log_line(
@@ -718,11 +863,11 @@ async fn main() {
             loop {
                 tokio::time::sleep(Duration::from_secs(interval_secs)).await;
                 match lc_state.run_lifecycle().await {
-                    Ok((expired, aborted, versions)) => {
-                        if expired + aborted + versions > 0 {
+                    Ok((expired, aborted, versions, transitioned)) => {
+                        if expired + aborted + versions + transitioned > 0 {
                             eprintln!(
-                                "lifecycle: expired_objects={} aborted_multipart={} expired_versions={}",
-                                expired, aborted, versions
+                                "lifecycle: expired_objects={} aborted_multipart={} expired_versions={} transitioned={}",
+                                expired, aborted, versions, transitioned
                             );
                         }
                     }
@@ -836,6 +981,11 @@ async fn main() {
             get(api::list_versions).delete(api::delete_version),
         )
         .route("/api/buckets/{name}/versions/restore", post(api::restore_version))
+        .route(
+            "/api/buckets/{name}/versions/batch-restore",
+            post(api::batch_restore_versions),
+        )
+        .route("/api/buckets/{name}/versions/compare", get(api::compare_versions))
         .route("/api/buckets/{name}/folder", delete(api::delete_folder))
         .route("/api/buckets/{name}/folder/rename", post(api::rename_folder))
         .route("/api/admin/lifecycle/run", post(api::run_lifecycle))
@@ -860,7 +1010,13 @@ async fn main() {
         .route("/api/auth/totp/disable", post(api::totp_disable))
         .route("/api/stats/history", get(api::stats_history))
         .route("/api/admin/audit", get(api::list_audit))
+        .route("/api/admin/audit/{id}", get(api::audit_detail))
+        .route("/api/admin/import", post(api::import_config))
         .route("/api/admin/export", get(api::export_config))
+        .route("/api/admin/metrics/overview", get(extra::metrics_overview))
+        .route("/api/admin/backup/runs", get(extra::backup_runs_list))
+        .route("/api/admin/backup/verify", post(extra::backup_verify))
+        .route("/api/admin/notifications/stats", get(extra::notification_stats))
         .route("/api/buckets/{name}/preview", get(api::preview))
         .route("/api/buckets/{name}/batch-delete", post(api::batch_delete))
         .route("/api/buckets/{name}/batch-download", post(api::batch_download))
@@ -879,6 +1035,7 @@ async fn main() {
         .route("/api/recycle", get(api::list_recycle))
         .route("/api/recycle/restore", post(api::restore_recycle))
         .route("/api/recycle/purge", post(api::purge_recycle))
+        .route("/api/recycle/empty", post(api::empty_recycle))
         .route("/api/presigned-links", get(api::list_presigned_links))
         .route("/api/presigned-links/{id}", delete(api::revoke_presigned_link))
         .route("/api/buckets/{name}/folder/download", post(api::folder_download))
@@ -933,6 +1090,8 @@ async fn main() {
             get(extra::batch_list).post(extra::batch_create),
         )
         .route("/api/batch-jobs/{id}", get(extra::batch_get))
+        .route("/api/batch-jobs/{id}/cancel", post(extra::batch_cancel))
+        .route("/api/batch-jobs/{id}/retry", post(extra::batch_retry))
         .route(
             "/api/buckets/{name}/replication-status",
             get(extra::replication_status),
@@ -966,6 +1125,7 @@ async fn main() {
         .fallback(fallback)
         .layer(DefaultBodyLimit::disable())
         .layer(middleware::from_fn(count_requests))
+        .layer(middleware::from_fn_with_state(state.clone(), service_mode_guard))
         .with_state(state);
 
     let addr = format!("{}:{}", config.host, config.port);

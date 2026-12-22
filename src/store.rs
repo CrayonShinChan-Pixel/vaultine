@@ -1,3 +1,4 @@
+use crate::auth;
 use crate::util;
 use axum::body::Bytes;
 use chrono::{DateTime, Utc};
@@ -8,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sqlx::postgres::PgPool;
 use sqlx::Row;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
@@ -37,6 +39,11 @@ pub struct AppState {
     /// `object_keys`. Master key rotation only re-wraps DEKs.
     pub sse_key: std::sync::Arc<std::sync::RwLock<Option<[u8; 32]>>>,
     pub sse_key_version: std::sync::Arc<std::sync::RwLock<i32>>,
+    /// Service mode flags (system_settings read_only_mode / maintenance_mode).
+    /// Guards reject data-plane writes (and, in maintenance mode, S3/website/
+    /// presigned reads) without hitting the database on every request.
+    pub read_only: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub maintenance: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl AppState {
@@ -180,14 +187,113 @@ static REQUEST_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU6
 static REQUEST_ERRORS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static REQUEST_DURATION_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static REQUEST_DURATION_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[derive(Clone, Default)]
+struct MinuteBucket {
+    minute: i64,
+    requests: u64,
+    errors: u64,
+    client_errors: u64,
+    duration_us: u64,
+    max_us: u64,
+}
+
+fn minute_buckets() -> &'static std::sync::Mutex<std::collections::VecDeque<MinuteBucket>> {
+    static BUCKETS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::VecDeque<MinuteBucket>>,
+    > = std::sync::OnceLock::new();
+    BUCKETS.get_or_init(|| std::sync::Mutex::new(std::collections::VecDeque::new()))
+}
+
 pub fn record_request(duration: std::time::Duration, status: u16) {
     use std::sync::atomic::Ordering::Relaxed;
     REQUEST_COUNT.fetch_add(1, Relaxed);
     REQUEST_DURATION_COUNT.fetch_add(1, Relaxed);
-    REQUEST_DURATION_US.fetch_add(duration.as_micros() as u64, Relaxed);
+    let us = duration.as_micros() as u64;
+    REQUEST_DURATION_US.fetch_add(us, Relaxed);
     if status >= 500 {
         REQUEST_ERRORS.fetch_add(1, Relaxed);
     }
+    let minute = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64 / 60)
+        .unwrap_or(0);
+    let mut buckets = minute_buckets().lock().unwrap();
+    match buckets.back_mut() {
+        Some(last) if last.minute == minute => {}
+        Some(last) if last.minute > minute => {
+            // Clock moved backwards; fold into the newest bucket.
+            let last = buckets.back_mut().unwrap();
+            last.requests += 1;
+            last.duration_us += us;
+            last.max_us = last.max_us.max(us);
+            if status >= 500 {
+                last.errors += 1;
+            } else if status >= 400 {
+                last.client_errors += 1;
+            }
+            return;
+        }
+        _ => {
+            buckets.push_back(MinuteBucket { minute, ..Default::default() });
+            while buckets.len() > 360 {
+                buckets.pop_front();
+            }
+        }
+    }
+    let last = buckets.back_mut().unwrap();
+    last.requests += 1;
+    last.duration_us += us;
+    last.max_us = last.max_us.max(us);
+    if status >= 500 {
+        last.errors += 1;
+    } else if status >= 400 {
+        last.client_errors += 1;
+    }
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct RequestPoint {
+    /// Unix timestamp (seconds) of the start of the minute bucket.
+    pub ts: i64,
+    pub requests: u64,
+    pub errors: u64,
+    pub client_errors: u64,
+    pub avg_ms: f64,
+    pub max_ms: f64,
+}
+
+/// Minute-granularity request series ending at the current minute, with
+/// empty minutes zero-filled (oldest -> newest).
+pub fn request_series(minutes: i64) -> Vec<RequestPoint> {
+    let minutes = minutes.clamp(1, 360);
+    let now_minute = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64 / 60)
+        .unwrap_or(0);
+    let start = now_minute - (minutes - 1);
+    let buckets = minute_buckets().lock().unwrap();
+    let mut out: Vec<RequestPoint> = Vec::with_capacity(minutes as usize);
+    for m in start..=now_minute {
+        let b = buckets.iter().find(|b| b.minute == m);
+        let (requests, errors, client_errors, duration_us, max_us) = match b {
+            Some(b) => (b.requests, b.errors, b.client_errors, b.duration_us, b.max_us),
+            None => (0, 0, 0, 0, 0),
+        };
+        out.push(RequestPoint {
+            ts: m * 60,
+            requests,
+            errors,
+            client_errors,
+            avg_ms: if requests > 0 {
+                (duration_us as f64 / requests as f64) / 1000.0
+            } else {
+                0.0
+            },
+            max_ms: max_us as f64 / 1000.0,
+        });
+    }
+    out
 }
 pub fn request_count() -> u64 {
     REQUEST_COUNT.load(std::sync::atomic::Ordering::Relaxed)
@@ -240,6 +346,29 @@ pub fn audit_actor_ip() -> (String, String) {
     tokio::task::try_id()
         .and_then(|id| audit_map().lock().unwrap().get(&id).cloned())
         .unwrap_or_else(|| ("system".to_string(), String::new()))
+}
+
+/// Record a completed backup / external-backup / verify run in backup_runs
+/// (history shown in the console maintenance tab).
+pub async fn record_backup_run(
+    state: &AppState,
+    kind: &str,
+    status: &str,
+    summary: &Value,
+    error: &str,
+) {
+    let (actor, _) = audit_actor_ip();
+    let _ = sqlx::query(
+        "INSERT INTO backup_runs(kind,status,summary,error,created_by,finished_at) \
+         VALUES($1,$2,$3,$4,$5,now())",
+    )
+    .bind(kind)
+    .bind(status)
+    .bind(summary)
+    .bind(error)
+    .bind(actor)
+    .execute(&state.db)
+    .await;
 }
 
 /// Validate a storage prefix: absolute path, safe segments only,
@@ -344,6 +473,7 @@ pub struct BucketInfo {
     pub replication: Option<Value>,
     pub notification: Option<Value>,
     pub inventory: Option<Value>,
+    pub logging: Option<Value>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -385,13 +515,45 @@ pub struct ObjectMeta {
 
 pub fn default_storage_class() -> String { "STANDARD".to_string() }
 pub fn default_acl() -> String { "private".to_string() }
+
+/// Archived storage classes require a restore window before reads.
+pub fn is_archived_storage_class(sc: &str) -> bool {
+    matches!(
+        sc.trim().to_ascii_uppercase().as_str(),
+        "GLACIER" | "GLACIER_IR" | "DEEP_ARCHIVE"
+    )
+}
+
+/// Ordered storage tiers used by lifecycle transitions: transitions only
+/// move objects to a "colder" tier, never back to a warmer one.
+pub fn storage_class_rank(sc: &str) -> i32 {
+    match sc.trim().to_ascii_uppercase().as_str() {
+        "STANDARD" => 0,
+        "STANDARD_IA" => 1,
+        "ONEZONE_IA" => 2,
+        "GLACIER_IR" => 3,
+        "GLACIER" => 4,
+        "DEEP_ARCHIVE" => 5,
+        _ => 0,
+    }
+}
+
+pub fn normalize_storage_class(raw: &str) -> Option<String> {
+    let sc = raw.trim().to_ascii_uppercase();
+    match sc.as_str() {
+        "STANDARD" | "STANDARD_IA" | "ONEZONE_IA" | "GLACIER_IR" | "GLACIER" | "DEEP_ARCHIVE" => {
+            Some(sc)
+        }
+        _ => None,
+    }
+}
 pub fn default_enc_key_version() -> i32 { 1 }
 
 impl ObjectMeta {
     /// GLACIER object that has not been restored (or whose restore window
     /// expired): data-plane reads are refused with InvalidObjectState.
     pub fn is_glacier_locked(&self) -> bool {
-        self.storage_class.eq_ignore_ascii_case("GLACIER")
+        is_archived_storage_class(&self.storage_class)
             && self.restore_until.map(|t| t <= Utc::now()).unwrap_or(true)
     }
     pub fn is_locked(&self) -> bool {
@@ -524,7 +686,7 @@ impl AppState {
         let row = sqlx::query(
             "SELECT b.name,b.owner_id,coalesce(u.username,'') AS owner_name,b.versioning, \
                     b.policy,b.lifecycle,b.created_at,b.quota_bytes,b.quota_objects,b.cors, \
-                    b.website,b.object_lock_days,b.encryption,b.replication,b.notification,b.inventory \
+                    b.website,b.object_lock_days,b.encryption,b.replication,b.notification,b.inventory,b.logging \
              FROM buckets b LEFT JOIN admin_users u ON u.id=b.owner_id WHERE b.name=$1",
         )
         .bind(name)
@@ -547,6 +709,7 @@ impl AppState {
             replication: r.try_get("replication").ok().flatten(),
             notification: r.try_get("notification").ok().flatten(),
             inventory: r.try_get("inventory").ok().flatten(),
+            logging: r.try_get("logging").ok().flatten(),
         }))
     }
 
@@ -1371,10 +1534,11 @@ impl AppState {
     /// version expiration, abort incomplete multipart) plus the global
     /// MULTIPART_TTL_DAYS cleanup. Returns
     /// (expired_objects, aborted_multipart, expired_versions).
-    pub async fn run_lifecycle(&self) -> anyhow::Result<(i64, i64, i64)> {
+    pub async fn run_lifecycle(&self) -> anyhow::Result<(i64, i64, i64, i64)> {
         let mut expired_objects = 0i64;
         let mut aborted = 0i64;
         let mut expired_versions = 0i64;
+        let mut transitioned = 0i64;
 
         let buckets = sqlx::query(
             "SELECT name, lifecycle FROM buckets WHERE lifecycle IS NOT NULL",
@@ -1450,32 +1614,84 @@ impl AppState {
                         }
                     }
                 }
-                if rule.transition_days > 0.0 {
-                    // Transition to GLACIER (expiration above already ran,
+                if !rule.transitions.is_empty() {
+                    // Storage-class tiering (expiration above already ran,
                     // so expired objects are markers/gone and excluded).
+                    // Objects only move to a colder tier, never back.
                     let tag_filter: Option<Value> = match (&rule.tag_key, &rule.tag_value) {
                         (Some(k), Some(v)) => Some(json!({k: v})),
                         (Some(k), None) => Some(json!({k: ""})),
                         _ => None,
                     };
+                    let min_days = rule
+                        .transitions
+                        .iter()
+                        .map(|t| t.days)
+                        .fold(f64::INFINITY, f64::min);
                     let rows = sqlx::query(
-                        "SELECT key FROM objects WHERE bucket=$1 AND key LIKE $2 ESCAPE '\\' \
-                         AND NOT is_delete_marker AND storage_class<>'GLACIER' \
+                        "SELECT key, storage_class, updated_at FROM objects \
+                         WHERE bucket=$1 AND key LIKE $2 ESCAPE '\\' \
+                         AND NOT is_delete_marker \
                          AND updated_at < now() - make_interval(secs => $3) \
                          AND ($4::jsonb IS NULL OR tags @> $4) ORDER BY key",
                     )
-                    .bind(&name).bind(&like).bind(rule.transition_days * 86400.0).bind(&tag_filter)
-                    .fetch_all(&self.db).await?;
+                    .bind(&name)
+                    .bind(&like)
+                    .bind(min_days * 86400.0)
+                    .bind(&tag_filter)
+                    .fetch_all(&self.db)
+                    .await?;
+                    let now = Utc::now();
                     for r in rows {
                         let key: String = r.get("key");
+                        let current = r
+                            .try_get::<Option<String>, _>("storage_class")
+                            .ok()
+                            .flatten()
+                            .unwrap_or_else(|| "STANDARD".to_string());
+                        let current_rank = storage_class_rank(&current);
+                        let updated_at: DateTime<Utc> = r.get("updated_at");
+                        let age_secs = (now - updated_at).num_seconds() as f64;
+                        let target = rule
+                            .transitions
+                            .iter()
+                            .filter(|t| {
+                                storage_class_rank(&t.storage_class) > current_rank
+                                    && age_secs >= t.days * 86400.0
+                            })
+                            .max_by(|a, b| {
+                                storage_class_rank(&a.storage_class)
+                                    .cmp(&storage_class_rank(&b.storage_class))
+                                    .then(
+                                        a.days
+                                            .partial_cmp(&b.days)
+                                            .unwrap_or(std::cmp::Ordering::Equal),
+                                    )
+                            })
+                            .map(|t| t.storage_class.clone());
+                        let Some(target) = target else { continue };
+                        if target.eq_ignore_ascii_case(&current) {
+                            continue;
+                        }
                         let _ = sqlx::query(
-                            "UPDATE objects SET storage_class='GLACIER' WHERE bucket=$1 AND key=$2",
-                        ).bind(&name).bind(&key).execute(&self.db).await;
+                            "UPDATE objects SET storage_class=$3 WHERE bucket=$1 AND key=$2",
+                        )
+                        .bind(&name)
+                        .bind(&key)
+                        .bind(&target)
+                        .execute(&self.db)
+                        .await;
                         let _ = sqlx::query(
-                            "UPDATE object_versions SET storage_class='GLACIER' WHERE bucket=$1 AND key=$2 \
+                            "UPDATE object_versions SET storage_class=$3 WHERE bucket=$1 AND key=$2 \
                              AND version_id=(SELECT version_id FROM objects WHERE bucket=$1 AND key=$2)",
-                        ).bind(&name).bind(&key).execute(&self.db).await;
+                        )
+                        .bind(&name)
+                        .bind(&key)
+                        .bind(&target)
+                        .execute(&self.db)
+                        .await;
                         self.invalidate_object(&name, &key).await;
+                        transitioned += 1;
                     }
                 }
                 if rule.noncurrent_expire_days > 0.0 {
@@ -1519,7 +1735,7 @@ impl AppState {
             }
         }
         self.invalidate_aggregates().await;
-        Ok((expired_objects, aborted, expired_versions))
+        Ok((expired_objects, aborted, expired_versions, transitioned))
     }
 }
 
@@ -2122,6 +2338,15 @@ pub fn user_policy_decision(
 
 // ---------- lifecycle rules ----------
 
+/// One lifecycle storage-class transition: after `days` objects move to
+/// `storage_class`. Multiple transitions in one rule form a tiering ladder
+/// (e.g. 30d -> STANDARD_IA, 90d -> GLACIER).
+#[derive(Clone, Debug)]
+pub struct TransitionRule {
+    pub days: f64,
+    pub storage_class: String,
+}
+
 #[derive(Clone, Debug)]
 pub struct LifecycleRule {
     pub id: String,
@@ -2133,10 +2358,12 @@ pub struct LifecycleRule {
     pub expire_date: Option<String>,
     pub abort_multipart_days: f64,
     pub noncurrent_expire_days: f64,
-    /// Age after which live objects transition to GLACIER instead of
-    /// being deleted. Expiration wins: an object matched by an expire
-    /// trigger in the same run is deleted, never transitioned.
+    /// Legacy single transition: age after which live objects transition to
+    /// GLACIER. Kept for API compatibility (`transition_days` in JSON/XML).
     pub transition_days: f64,
+    /// Full transitions list (may contain several tiers). Always kept in
+    /// sync with transition_days when parsed from JSON/XML.
+    pub transitions: Vec<TransitionRule>,
     pub tag_key: Option<String>,
     pub tag_value: Option<String>,
 }
@@ -2182,6 +2409,11 @@ fn days_value(v: f64) -> Value {
 
 impl LifecycleRule {
     pub fn to_json(&self) -> Value {
+        let transitions: Vec<Value> = self
+            .transitions
+            .iter()
+            .map(|t| json!({"days": days_value(t.days), "storage_class": t.storage_class}))
+            .collect();
         json!({
             "id": self.id,
             "prefix": self.prefix,
@@ -2190,10 +2422,31 @@ impl LifecycleRule {
             "abort_multipart_days": days_value(self.abort_multipart_days),
             "noncurrent_expire_days": days_value(self.noncurrent_expire_days),
             "transition_days": days_value(self.transition_days),
+            "transitions": transitions,
             "tag_key": self.tag_key,
             "tag_value": self.tag_value,
         })
     }
+}
+
+fn parse_transitions_field(r: &Value) -> Vec<TransitionRule> {
+    let mut out: Vec<TransitionRule> = Vec::new();
+    if let Some(items) = r.get("transitions").and_then(|x| x.as_array()) {
+        for t in items {
+            let days = t.get("days").and_then(|x| x.as_f64()).unwrap_or(0.0);
+            let Some(class) = t.get("storage_class").and_then(|x| x.as_str()) else { continue };
+            let Some(class) = normalize_storage_class(class) else { continue };
+            if days > 0.0 && !out.iter().any(|e| e.storage_class == class && e.days == days) {
+                out.push(TransitionRule { days, storage_class: class });
+            }
+        }
+    }
+    let legacy = r.get("transition_days").and_then(|x| x.as_f64()).unwrap_or(0.0);
+    if legacy > 0.0 && !out.iter().any(|e| e.storage_class == "GLACIER") {
+        out.push(TransitionRule { days: legacy, storage_class: "GLACIER".to_string() });
+    }
+    out.sort_by(|a, b| a.days.partial_cmp(&b.days).unwrap_or(std::cmp::Ordering::Equal));
+    out
 }
 
 /// Tolerant parse of stored rules JSON (array of rule objects).
@@ -2201,30 +2454,37 @@ pub fn parse_lifecycle_rules(v: &Value) -> Vec<LifecycleRule> {
     let Some(items) = v.as_array() else { return vec![] };
     items
         .iter()
-        .map(|r| LifecycleRule {
-            id: r.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string(),
-            prefix: r.get("prefix").and_then(|x| x.as_str()).unwrap_or("").to_string(),
-            expire_days: r.get("expire_days").and_then(|x| x.as_f64()).unwrap_or(0.0),
-            // Old stored rules have no expire_date; an unparseable stored
-            // value is dropped rather than expiring anything.
-            expire_date: r
-                .get("expire_date")
-                .and_then(|x| x.as_str())
-                .and_then(|s| normalize_expire_date(s).ok()),
-            abort_multipart_days: r
-                .get("abort_multipart_days")
-                .and_then(|x| x.as_f64())
-                .unwrap_or(0.0),
-            noncurrent_expire_days: r
-                .get("noncurrent_expire_days")
-                .and_then(|x| x.as_f64())
-                .unwrap_or(0.0),
-            transition_days: r
-                .get("transition_days")
-                .and_then(|x| x.as_f64())
-                .unwrap_or(0.0),
-            tag_key: r.get("tag_key").and_then(|x| x.as_str()).filter(|s| !s.is_empty()).map(|s| s.to_string()),
-            tag_value: r.get("tag_value").and_then(|x| x.as_str()).map(|s| s.to_string()),
+        .map(|r| {
+            let transitions = parse_transitions_field(r);
+            let glacier_days = transitions
+                .iter()
+                .find(|t| t.storage_class == "GLACIER")
+                .map(|t| t.days)
+                .or_else(|| r.get("transition_days").and_then(|x| x.as_f64()))
+                .unwrap_or(0.0);
+            LifecycleRule {
+                id: r.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                prefix: r.get("prefix").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                expire_days: r.get("expire_days").and_then(|x| x.as_f64()).unwrap_or(0.0),
+                // Old stored rules have no expire_date; an unparseable stored
+                // value is dropped rather than expiring anything.
+                expire_date: r
+                    .get("expire_date")
+                    .and_then(|x| x.as_str())
+                    .and_then(|s| normalize_expire_date(s).ok()),
+                abort_multipart_days: r
+                    .get("abort_multipart_days")
+                    .and_then(|x| x.as_f64())
+                    .unwrap_or(0.0),
+                noncurrent_expire_days: r
+                    .get("noncurrent_expire_days")
+                    .and_then(|x| x.as_f64())
+                    .unwrap_or(0.0),
+                transition_days: glacier_days,
+                transitions,
+                tag_key: r.get("tag_key").and_then(|x| x.as_str()).filter(|s| !s.is_empty()).map(|s| s.to_string()),
+                tag_value: r.get("tag_value").and_then(|x| x.as_str()).map(|s| s.to_string()),
+            }
         })
         .collect()
 }
@@ -2296,6 +2556,54 @@ pub fn validate_lifecycle_rules(v: &Value) -> Result<Vec<LifecycleRule>, String>
             None | Some(Value::Null) => None,
             Some(x) => Some(x.as_str().ok_or_else(|| format!("rules[{}].tag_value must be a string", i))?.to_string()),
         };
+        let mut transitions: Vec<TransitionRule> = Vec::new();
+        match obj.get("transitions") {
+            None | Some(Value::Null) => {}
+            Some(Value::Array(items)) => {
+                for (j, t) in items.iter().enumerate() {
+                    let tobj = t.as_object().ok_or_else(|| {
+                        format!("rules[{}].transitions[{}] must be an object", i, j)
+                    })?;
+                    let d = tobj
+                        .get("days")
+                        .and_then(|x| x.as_f64())
+                        .ok_or_else(|| format!("rules[{}].transitions[{}].days must be a number", i, j))?;
+                    if d <= 0.0 {
+                        return Err(format!("rules[{}].transitions[{}].days must be > 0", i, j));
+                    }
+                    let raw_class = tobj
+                        .get("storage_class")
+                        .and_then(|x| x.as_str())
+                        .ok_or_else(|| {
+                            format!("rules[{}].transitions[{}].storage_class must be a string", i, j)
+                        })?;
+                    let class = normalize_storage_class(raw_class).ok_or_else(|| {
+                        format!(
+                            "rules[{}].transitions[{}].storage_class {} is not supported",
+                            i, j, raw_class
+                        )
+                    })?;
+                    if class == "STANDARD" {
+                        return Err(format!(
+                            "rules[{}].transitions[{}] cannot transition to STANDARD",
+                            i, j
+                        ));
+                    }
+                    transitions.push(TransitionRule { days: d, storage_class: class });
+                }
+            }
+            Some(_) => return Err(format!("rules[{}].transitions must be an array", i)),
+        }
+        let transition_days = days("transition_days")?;
+        if transition_days > 0.0 && !transitions.iter().any(|t| t.storage_class == "GLACIER") {
+            transitions.push(TransitionRule { days: transition_days, storage_class: "GLACIER".to_string() });
+        }
+        transitions.sort_by(|a, b| a.days.partial_cmp(&b.days).unwrap_or(std::cmp::Ordering::Equal));
+        let glacier_days = transitions
+            .iter()
+            .find(|t| t.storage_class == "GLACIER")
+            .map(|t| t.days)
+            .unwrap_or(transition_days);
         out.push(LifecycleRule {
             id,
             prefix,
@@ -2303,7 +2611,8 @@ pub fn validate_lifecycle_rules(v: &Value) -> Result<Vec<LifecycleRule>, String>
             expire_date,
             abort_multipart_days: days("abort_multipart_days")?,
             noncurrent_expire_days: days("noncurrent_expire_days")?,
-            transition_days: days("transition_days")?,
+            transition_days: glacier_days,
+            transitions,
             tag_key,
             tag_value,
         });
@@ -2923,17 +3232,64 @@ impl AppState {
         });
     }
 
-    /// One webhook delivery attempt. Ok = 2xx.
-    pub async fn deliver_notification(url: &str, payload: &Value) -> Result<(), String> {
+    /// One webhook delivery attempt. Ok = 2xx. When `secret` is set the
+    /// exact JSON body is signed with HMAC-SHA256 and sent as
+    /// `X-Vaultine-Signature: sha256=<hex>` (+ `X-Vaultine-Timestamp`).
+    pub async fn deliver_notification_signed(
+        url: &str,
+        payload: &Value,
+        secret: Option<&str>,
+    ) -> Result<(), String> {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
             .build()
             .map_err(|e| format!("webhook client error: {}", e))?;
-        match client.post(url).json(payload).send().await {
+        let body = serde_json::to_vec(payload).map_err(|e| format!("payload encode: {}", e))?;
+        let mut req = client
+            .post(url)
+            .header("content-type", "application/json")
+            .body(body.clone());
+        if let Some(secret) = secret.filter(|s| !s.is_empty()) {
+            use hmac::Mac;
+            use sha2::Sha256;
+            let mut mac = hmac::Hmac::<Sha256>::new_from_slice(secret.as_bytes())
+                .map_err(|e| format!("webhook signature key: {}", e))?;
+            mac.update(&body);
+            let sig = hex::encode(mac.finalize().into_bytes());
+            let ts = Utc::now().timestamp().to_string();
+            req = req
+                .header("x-vaultine-signature", format!("sha256={}", sig))
+                .header("x-vaultine-timestamp", ts);
+        }
+        match req.send().await {
             Ok(resp) if resp.status().is_success() => Ok(()),
             Ok(resp) => Err(format!("webhook {} -> HTTP {}", url, resp.status())),
             Err(e) => Err(format!("webhook {} failed: {}", url, e)),
         }
+    }
+
+    /// Decrypt a webhook signing secret stored under `secret_encrypted`
+    /// inside a notification config object.
+    pub fn decrypt_webhook_secret(&self, cfg: &Value) -> Option<String> {
+        let enc = cfg
+            .get("secret_encrypted")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())?;
+        auth::decrypt_secret(&self.master_key, enc)
+    }
+
+    /// Publish a notification payload to a Redis channel (for `redis`
+    /// notification targets). Returns Err when Redis is not configured.
+    pub async fn deliver_notification_redis(&self, channel: &str, payload: &Value) -> Result<(), String> {
+        let Some(redis) = &self.redis else {
+            return Err("redis notification target requires REDIS_URL".to_string());
+        };
+        let mut conn = redis.clone();
+        let body = serde_json::to_string(payload).map_err(|e| format!("payload encode: {}", e))?;
+        let _: i64 = redis::AsyncCommands::publish(&mut conn, channel, body)
+            .await
+            .map_err(|e| format!("redis publish {} failed: {}", channel, e))?;
+        Ok(())
     }
 
     /// Backoff before retry attempt `attempts` (1-based failure count):
@@ -2950,8 +3306,21 @@ impl AppState {
     pub async fn notify_event(&self, bucket: &str, event: &str, key: &str, size: i64, etag: &str) {
         let Ok(Some(info)) = self.get_bucket(bucket).await else { return };
         let Some(cfg) = info.notification else { return };
+        let target_type = cfg
+            .get("type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("webhook")
+            .to_ascii_lowercase();
         let url = cfg.get("url").and_then(|v| v.as_str()).unwrap_or("").to_string();
-        if url.is_empty() {
+        let channel = cfg
+            .get("channel")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        if (target_type == "webhook" || target_type == "http") && url.is_empty() {
+            return;
+        }
+        if target_type == "redis" && channel.is_empty() {
             return;
         }
         let events: Vec<String> = cfg
@@ -2959,7 +3328,30 @@ impl AppState {
             .and_then(|v| v.as_array())
             .map(|a| a.iter().filter_map(|e| e.as_str().map(|s| s.to_string())).collect())
             .unwrap_or_else(|| vec!["put".to_string(), "delete".to_string()]);
-        if !events.iter().any(|e| e == event) {
+        // Accept control-plane short names ("put"/"delete"), S3 event names
+        // ("s3:ObjectCreated:*", "ObjectRemoved:Delete") and wildcards.
+        let matches_event = |pattern: &str| -> bool {
+            let p = pattern.trim().to_ascii_lowercase();
+            if p.is_empty() || p == "*" || p == "s3:*" || p == "all" {
+                return true;
+            }
+            match event {
+                "put" => {
+                    p == "put"
+                        || p == "objectcreated"
+                        || p.starts_with("s3:objectcreated")
+                        || p.contains("objectcreated")
+                }
+                "delete" => {
+                    p == "delete"
+                        || p == "objectremoved"
+                        || p.starts_with("s3:objectremoved")
+                        || p.contains("objectremoved")
+                }
+                other => p == other,
+            }
+        };
+        if !events.iter().any(|e| matches_event(e)) {
             return;
         }
         let prefix = cfg.get("prefix").and_then(|v| v.as_str()).unwrap_or("");
@@ -2973,20 +3365,93 @@ impl AppState {
         });
         let state = self.clone();
         let (bucket, event, key) = (bucket.to_string(), event.to_string(), key.to_string());
+        if target_type == "log" {
+            log_line(
+                "info",
+                format!(
+                    "notification log {} {}/{} size={} etag={}",
+                    event, bucket, key, size, etag
+                ),
+            );
+            return;
+        }
+        if target_type == "redis" {
+            tokio::spawn(async move {
+                if let Err(e) = state.deliver_notification_redis(&channel, &payload).await {
+                    log_line(
+                        "warn",
+                        format!("notification redis {} {}/{} failed: {}", event, bucket, key, e),
+                    );
+                }
+            });
+            return;
+        }
+        let secret_stored = cfg
+            .get("secret_encrypted")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let secret = state.decrypt_webhook_secret(&cfg);
         tokio::spawn(async move {
-            if let Err(e) = Self::deliver_notification(&url, &payload).await {
+            if let Err(e) =
+                Self::deliver_notification_signed(&url, &payload, secret.as_deref()).await
+            {
                 log_line("warn", format!("notification {} {}/{} failed, queued for retry: {}", event, bucket, key, e));
                 let next = Utc::now() + chrono::Duration::seconds(Self::notification_backoff_secs(1));
                 let _ = sqlx::query(
-                    "INSERT INTO notification_queue(bucket,key,event,url,payload,attempts,next_retry_at,status,last_error) \
-                     VALUES($1,$2,$3,$4,$5,1,$6,'pending',$7)",
+                    "INSERT INTO notification_queue(bucket,key,event,url,payload,attempts,next_retry_at,status,last_error,secret_encrypted) \
+                     VALUES($1,$2,$3,$4,$5,1,$6,'pending',$7,$8)",
                 )
                 .bind(&bucket).bind(&key).bind(&event).bind(&url).bind(&payload)
-                .bind(next).bind(&e)
+                .bind(next).bind(&e).bind(&secret_stored)
                 .execute(&state.db)
                 .await;
             }
         });
+    }
+
+    /// Append one S3 server-access-log line as an object under the target
+    /// bucket/prefix. Uses from_replication so logging never triggers
+    /// notification/replication loops. Failures are logged and swallowed.
+    pub async fn write_access_log_object(&self, target_bucket: &str, prefix: &str, line: &str) {
+        if target_bucket.is_empty() || !self.bucket_exists(target_bucket).await.unwrap_or(false) {
+            return;
+        }
+        let bytes = line.as_bytes();
+        let md5 = hex::encode(Md5::digest(bytes));
+        let tmp = self.tmp_dir().join(format!("accesslog-{}.tmp", util::random_hex(12)));
+        if let Err(e) = tokio::fs::create_dir_all(self.tmp_dir()).await {
+            log_line("warn", format!("access log tmp dir failed: {}", e));
+            return;
+        }
+        if let Err(e) = tokio::fs::write(&tmp, bytes).await {
+            log_line("warn", format!("access log write failed: {}", e));
+            return;
+        }
+        let ts = Utc::now().format("%Y%m%d-%H%M%S");
+        let key = format!(
+            "{}{}-{}.json",
+            prefix.trim_start_matches('/'),
+            ts,
+            util::random_hex(4)
+        );
+        let opts = FinalizeOpts { from_replication: true, ..Default::default() };
+        if let Err(e) = self
+            .finalize_object_ex(
+                target_bucket,
+                &key,
+                &tmp,
+                bytes.len() as i64,
+                &md5,
+                "application/x-ndjson",
+                &json!({}),
+                &opts,
+            )
+            .await
+        {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            log_line("warn", format!("access log object write failed: {}", e));
+        }
     }
 
     /// Post-write hooks: webhook + replication to the target bucket.
@@ -3562,12 +4027,21 @@ pub async fn zip_to_temp(
     Ok((path, size, hex::encode(hasher.finalize())))
 }
 
-// ---------- S3 Select (basic SQL over CSV / JSON) ----------
+// ---------- S3 Select (SQL over CSV / TSV / JSON / NDJSON, gzip) ----------
 
 pub struct SelectResult {
     pub columns: Vec<String>,
     pub rows: Vec<Vec<Value>>,
     pub truncated: bool,
+}
+
+/// Input options for S3 Select: delimiter override, header mode and format
+/// hint ("auto" | "csv" | "tsv" | "json" | "ndjson").
+#[derive(Clone, Debug, Default)]
+pub struct SelectOptions {
+    pub delimiter: Option<char>,
+    pub header: Option<bool>,
+    pub format: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -3577,6 +4051,8 @@ enum SqlTok {
     Num(f64),
     Star,
     Comma,
+    LParen,
+    RParen,
     Op(String),
 }
 
@@ -3593,6 +4069,12 @@ fn sql_tokenize(sql: &str) -> Result<Vec<SqlTok>, String> {
             i += 1;
         } else if c == ',' {
             out.push(SqlTok::Comma);
+            i += 1;
+        } else if c == '(' {
+            out.push(SqlTok::LParen);
+            i += 1;
+        } else if c == ')' {
+            out.push(SqlTok::RParen);
             i += 1;
         } else if c == '\'' {
             let mut s = String::new();
@@ -3652,7 +4134,10 @@ fn sql_tokenize(sql: &str) -> Result<Vec<SqlTok>, String> {
                 i += 1;
             }
             while i < chars.len()
-                && (chars[i].is_ascii_digit() || chars[i] == '.' || chars[i] == 'e' || chars[i] == 'E'
+                && (chars[i].is_ascii_digit()
+                    || chars[i] == '.'
+                    || chars[i] == 'e'
+                    || chars[i] == 'E'
                     || ((chars[i] == '-' || chars[i] == '+')
                         && i > start
                         && (chars[i - 1] == 'e' || chars[i - 1] == 'E')))
@@ -3662,7 +4147,7 @@ fn sql_tokenize(sql: &str) -> Result<Vec<SqlTok>, String> {
             let raw: String = chars[start..i].iter().collect();
             let n: f64 = raw.parse().map_err(|_| format!("invalid number {}", raw))?;
             out.push(SqlTok::Num(n));
-        } else if c.is_alphanumeric() || c == '_' || c == '.' || c == '$' {
+        } else if c.is_alphanumeric() || c == '_' || c == '$' {
             let start = i;
             while i < chars.len()
                 && (chars[i].is_alphanumeric() || matches!(chars[i], '_' | '.' | '$' | '-'))
@@ -3677,7 +4162,323 @@ fn sql_tokenize(sql: &str) -> Result<Vec<SqlTok>, String> {
     Ok(out)
 }
 
-fn parse_csv(text: &str) -> Vec<Vec<String>> {
+#[derive(Clone, Debug)]
+enum Expr {
+    Star,
+    Column(String),
+    Literal(Value),
+    Func(String, Vec<Expr>),
+}
+
+#[derive(Clone, Debug)]
+struct SelectItem {
+    expr: Expr,
+    alias: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct OrderItem {
+    expr: Expr,
+    desc: bool,
+}
+
+#[derive(Clone, Debug)]
+enum Cond {
+    Or(Box<Cond>, Box<Cond>),
+    And(Box<Cond>, Box<Cond>),
+    Not(Box<Cond>),
+    Compare { left: Expr, op: String, right: Expr },
+    Between { expr: Expr, low: Expr, high: Expr, negated: bool },
+    In { expr: Expr, list: Vec<Expr>, negated: bool },
+    IsNull { expr: Expr, negated: bool },
+}
+
+fn is_agg_func(name: &str) -> bool {
+    matches!(
+        name.to_ascii_uppercase().as_str(),
+        "COUNT" | "SUM" | "AVG" | "MIN" | "MAX"
+    )
+}
+
+fn expr_has_aggregate(e: &Expr) -> bool {
+    match e {
+        Expr::Func(name, args) => {
+            is_agg_func(name) || args.iter().any(expr_has_aggregate)
+        }
+        _ => false,
+    }
+}
+
+fn strip_table_qualifier(name: &str) -> String {
+    name.rsplit('.').next().unwrap_or(name).to_string()
+}
+
+struct SqlParser {
+    toks: Vec<SqlTok>,
+    pos: usize,
+}
+
+impl SqlParser {
+    fn new(sql: &str) -> Result<Self, String> {
+        Ok(SqlParser {
+            toks: sql_tokenize(sql)?,
+            pos: 0,
+        })
+    }
+    fn peek(&self) -> Option<SqlTok> {
+        self.toks.get(self.pos).cloned()
+    }
+    fn peek_at(&self, n: usize) -> Option<SqlTok> {
+        self.toks.get(self.pos + n).cloned()
+    }
+    fn peek_kw(&self, kw: &str) -> bool {
+        matches!(self.peek(), Some(SqlTok::Ident(s)) if s.eq_ignore_ascii_case(kw))
+    }
+    fn eat_kw(&mut self, kw: &str) -> bool {
+        if self.peek_kw(kw) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+    fn expect_kw(&mut self, kw: &str) -> Result<(), String> {
+        if self.eat_kw(kw) {
+            Ok(())
+        } else {
+            Err(format!("expected {} in SQL", kw))
+        }
+    }
+    fn expect_ident(&mut self, what: &str) -> Result<String, String> {
+        match self.peek() {
+            Some(SqlTok::Ident(s)) => {
+                self.pos += 1;
+                Ok(s)
+            }
+            _ => Err(format!("expected {} in SQL", what)),
+        }
+    }
+    fn parse_number(&mut self, what: &str) -> Result<f64, String> {
+        match self.peek() {
+            Some(SqlTok::Num(n)) => {
+                self.pos += 1;
+                Ok(n)
+            }
+            _ => Err(format!("expected {} in SQL", what)),
+        }
+    }
+    fn is_clause_kw(s: &str) -> bool {
+        matches!(
+            s.to_ascii_uppercase().as_str(),
+            "FROM"
+                | "WHERE"
+                | "GROUP"
+                | "ORDER"
+                | "LIMIT"
+                | "OFFSET"
+                | "AND"
+                | "OR"
+                | "HAVING"
+                | "ASC"
+                | "DESC"
+        )
+    }
+    fn parse_alias(&mut self) -> Result<Option<String>, String> {
+        if self.eat_kw("AS") {
+            let alias = self.expect_ident("alias")?;
+            return Ok(Some(alias));
+        }
+        if let Some(SqlTok::Ident(s)) = self.peek() {
+            if !Self::is_clause_kw(&s) {
+                self.pos += 1;
+                return Ok(Some(s));
+            }
+        }
+        Ok(None)
+    }
+    fn parse_expr(&mut self) -> Result<Expr, String> {
+        match self.peek() {
+            Some(SqlTok::Star) => {
+                self.pos += 1;
+                Ok(Expr::Star)
+            }
+            Some(SqlTok::Str(s)) => {
+                self.pos += 1;
+                Ok(Expr::Literal(json!(s)))
+            }
+            Some(SqlTok::Num(n)) => {
+                self.pos += 1;
+                Ok(Expr::Literal(json!(n)))
+            }
+            Some(SqlTok::LParen) => {
+                self.pos += 1;
+                let e = self.parse_expr()?;
+                match self.peek() {
+                    Some(SqlTok::RParen) => {
+                        self.pos += 1;
+                        Ok(e)
+                    }
+                    _ => Err("expected ')' in SQL".to_string()),
+                }
+            }
+            Some(SqlTok::Ident(name)) => {
+                self.pos += 1;
+                if name.eq_ignore_ascii_case("true") {
+                    return Ok(Expr::Literal(json!(true)));
+                }
+                if name.eq_ignore_ascii_case("false") {
+                    return Ok(Expr::Literal(json!(false)));
+                }
+                if name.eq_ignore_ascii_case("null") {
+                    return Ok(Expr::Literal(Value::Null));
+                }
+                if self.peek() == Some(SqlTok::LParen) {
+                    self.pos += 1;
+                    let mut args = Vec::new();
+                    if self.peek() != Some(SqlTok::RParen) {
+                        loop {
+                            args.push(self.parse_expr()?);
+                            match self.peek() {
+                                Some(SqlTok::Comma) => {
+                                    self.pos += 1;
+                                }
+                                Some(SqlTok::RParen) => break,
+                                _ => return Err("expected ',' or ')' in function call".to_string()),
+                            }
+                        }
+                    }
+                    match self.peek() {
+                        Some(SqlTok::RParen) => {
+                            self.pos += 1;
+                        }
+                        _ => return Err("expected ')' after function arguments".to_string()),
+                    }
+                    let upper = name.to_ascii_uppercase();
+                    if is_agg_func(&upper) && args.len() > 1 {
+                        return Err(format!("{} takes one argument", upper));
+                    }
+                    return Ok(Expr::Func(upper, args));
+                }
+                Ok(Expr::Column(strip_table_qualifier(&name)))
+            }
+            _ => Err("expected column or literal in SQL".to_string()),
+        }
+    }
+    fn parse_cond(&mut self) -> Result<Cond, String> {
+        self.parse_or()
+    }
+    fn parse_or(&mut self) -> Result<Cond, String> {
+        let mut left = self.parse_and()?;
+        while self.eat_kw("OR") {
+            let right = self.parse_and()?;
+            left = Cond::Or(Box::new(left), Box::new(right));
+        }
+        Ok(left)
+    }
+    fn parse_and(&mut self) -> Result<Cond, String> {
+        let mut left = self.parse_not()?;
+        while self.eat_kw("AND") {
+            let right = self.parse_not()?;
+            left = Cond::And(Box::new(left), Box::new(right));
+        }
+        Ok(left)
+    }
+    fn parse_not(&mut self) -> Result<Cond, String> {
+        if self.eat_kw("NOT") {
+            let inner = self.parse_not()?;
+            return Ok(Cond::Not(Box::new(inner)));
+        }
+        if self.peek() == Some(SqlTok::LParen) {
+            let save = self.pos;
+            self.pos += 1;
+            if let Ok(c) = self.parse_or() {
+                if self.peek() == Some(SqlTok::RParen) {
+                    self.pos += 1;
+                    return Ok(c);
+                }
+            }
+            self.pos = save;
+        }
+        self.parse_predicate()
+    }
+    fn parse_predicate(&mut self) -> Result<Cond, String> {
+        let left = self.parse_expr()?;
+        if self.eat_kw("IS") {
+            let negated = self.eat_kw("NOT");
+            self.expect_kw("NULL")?;
+            return Ok(Cond::IsNull { expr: left, negated });
+        }
+        let mut negated = false;
+        if self.peek_kw("NOT") {
+            if let Some(SqlTok::Ident(next)) = self.peek_at(1) {
+                if matches!(
+                    next.to_ascii_uppercase().as_str(),
+                    "IN" | "BETWEEN" | "LIKE" | "ILIKE"
+                ) {
+                    self.pos += 1;
+                    negated = true;
+                }
+            }
+        }
+        if self.eat_kw("IN") {
+            if self.peek() != Some(SqlTok::LParen) {
+                return Err("expected '(' after IN".to_string());
+            }
+            self.pos += 1;
+            let mut list = Vec::new();
+            if self.peek() != Some(SqlTok::RParen) {
+                loop {
+                    list.push(self.parse_expr()?);
+                    match self.peek() {
+                        Some(SqlTok::Comma) => {
+                            self.pos += 1;
+                        }
+                        Some(SqlTok::RParen) => break,
+                        _ => return Err("expected ',' or ')' in IN list".to_string()),
+                    }
+                }
+            }
+            match self.peek() {
+                Some(SqlTok::RParen) => {
+                    self.pos += 1;
+                }
+                _ => return Err("expected ')' after IN list".to_string()),
+            }
+            return Ok(Cond::In { expr: left, list, negated });
+        }
+        if self.eat_kw("BETWEEN") {
+            let low = self.parse_expr()?;
+            self.expect_kw("AND")?;
+            let high = self.parse_expr()?;
+            return Ok(Cond::Between { expr: left, low, high, negated });
+        }
+        if self.eat_kw("LIKE") {
+            let right = self.parse_expr()?;
+            let c = Cond::Compare { left, op: "LIKE".to_string(), right };
+            return Ok(if negated { Cond::Not(Box::new(c)) } else { c });
+        }
+        if self.eat_kw("ILIKE") {
+            let right = self.parse_expr()?;
+            let c = Cond::Compare { left, op: "ILIKE".to_string(), right };
+            return Ok(if negated { Cond::Not(Box::new(c)) } else { c });
+        }
+        let op = match self.peek() {
+            Some(SqlTok::Op(o)) => {
+                self.pos += 1;
+                o
+            }
+            Some(SqlTok::Ident(s)) if s.eq_ignore_ascii_case("LIKE") => {
+                self.pos += 1;
+                "LIKE".to_string()
+            }
+            _ => return Err("expected operator (= != > < >= <= LIKE IN BETWEEN IS) in WHERE".to_string()),
+        };
+        let right = self.parse_expr()?;
+        Ok(Cond::Compare { left, op, right })
+    }
+}
+
+fn parse_csv_delim(text: &str, delim: char) -> Vec<Vec<String>> {
     let mut rows: Vec<Vec<String>> = Vec::new();
     let mut row: Vec<String> = Vec::new();
     let mut field = String::new();
@@ -3699,7 +4500,7 @@ fn parse_csv(text: &str) -> Vec<Vec<String>> {
         } else if c == '"' && !field_started {
             in_quotes = true;
             field_started = true;
-        } else if c == ',' {
+        } else if c == delim {
             row.push(std::mem::take(&mut field));
             field_started = false;
         } else if c == '\r' {
@@ -3722,11 +4523,14 @@ fn parse_csv(text: &str) -> Vec<Vec<String>> {
         row.push(field);
         rows.push(row);
     }
-    rows.into_iter().filter(|r| !(r.len() == 1 && r[0].is_empty())).collect()
+    rows.into_iter()
+        .filter(|r| !(r.len() == 1 && r[0].is_empty()))
+        .collect()
 }
 
-fn like_match(pattern: &str, text: &str) -> bool {
-    // SQL LIKE: % any sequence, _ any single char (case-sensitive).
+fn like_match(pattern: &str, text: &str, case_insensitive: bool) -> bool {
+    let pattern = if case_insensitive { pattern.to_lowercase() } else { pattern.to_string() };
+    let text = if case_insensitive { text.to_lowercase() } else { text.to_string() };
     let p: Vec<char> = pattern.chars().collect();
     let t: Vec<char> = text.chars().collect();
     let mut dp = vec![vec![false; t.len() + 1]; p.len() + 1];
@@ -3765,19 +4569,25 @@ fn value_as_string(v: &Value) -> String {
     }
 }
 
-fn compare_values(cell: &Value, op: &str, literal: &Value) -> bool {
-    if op == "LIKE" {
-        return like_match(&value_as_string(literal), &value_as_string(cell));
+fn sql_cmp(a: &Value, b: &Value) -> std::cmp::Ordering {
+    match (value_as_f64(a), value_as_f64(b)) {
+        (Some(x), Some(y)) => x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal),
+        _ => value_as_string(a).cmp(&value_as_string(b)),
     }
-    let ord = match (value_as_f64(cell), value_as_f64(literal)) {
-        (Some(a), Some(b)) => a.partial_cmp(&b),
-        _ => Some(value_as_string(cell).cmp(&value_as_string(literal))),
-    };
-    let Some(ord) = ord else { return false };
+}
+
+fn compare_op(left: &Value, right: &Value, op: &str) -> bool {
+    if op == "LIKE" || op == "ILIKE" {
+        return like_match(&value_as_string(right), &value_as_string(left), op == "ILIKE");
+    }
+    if left.is_null() || right.is_null() {
+        return false;
+    }
+    let ord = sql_cmp(left, right);
     use std::cmp::Ordering::*;
     match op {
         "=" => ord == Equal,
-        "!=" => ord != Equal,
+        "!=" | "<>" => ord != Equal,
         ">" => ord == Greater,
         "<" => ord == Less,
         ">=" => ord != Less,
@@ -3786,144 +4596,285 @@ fn compare_values(cell: &Value, op: &str, literal: &Value) -> bool {
     }
 }
 
-/// Execute the basic S3 Select grammar:
-/// SELECT col,...|* FROM s3object [WHERE col op literal [AND ...]] [LIMIT n]
-/// over CSV (first row = header) or JSON (array of objects / NDJSON).
-/// At most 1000 rows are returned; `truncated` flags further matches.
-pub fn execute_select(data: &[u8], key: &str, content_type: &str, sql: &str) -> Result<SelectResult, String> {
-    let toks = sql_tokenize(sql)?;
-    let mut pos = 0usize;
-    let peek = |toks: &Vec<SqlTok>, pos: usize| toks.get(pos).cloned();
-    let expect_kw = |toks: &Vec<SqlTok>, pos: &mut usize, kw: &str| -> Result<(), String> {
-        match toks.get(*pos) {
-            Some(SqlTok::Ident(s)) if s.eq_ignore_ascii_case(kw) => {
-                *pos += 1;
-                Ok(())
+fn col_index(columns: &[String], name: &str) -> Result<usize, String> {
+    if let Some(i) = columns.iter().position(|c| c == name) {
+        return Ok(i);
+    }
+    if let Some(i) = columns.iter().position(|c| c.eq_ignore_ascii_case(name)) {
+        return Ok(i);
+    }
+    // Delimited files without headers: accept both `_N` and `column_N`.
+    let stripped = name
+        .strip_prefix("column_")
+        .or_else(|| name.strip_prefix("_"));
+    if let Some(rest) = stripped {
+        if let Ok(n) = rest.parse::<usize>() {
+            if n >= 1 && n <= columns.len() {
+                return Ok(n - 1);
             }
-            _ => Err(format!("expected {} in SQL", kw)),
         }
+    }
+    Err(format!("unknown column: {}", name))
+}
+
+fn eval_agg(name: &str, args: &[Expr], columns: &[String], group: &[&Vec<Value>]) -> Result<Value, String> {
+    let upper = name.to_ascii_uppercase();
+    let is_star = matches!(args.first(), Some(Expr::Star));
+    if upper == "COUNT" && (args.is_empty() || is_star) {
+        return Ok(json!(group.len() as i64));
+    }
+    let Some(arg) = args.first() else {
+        return Err(format!("{} requires an argument", upper));
     };
-    expect_kw(&toks, &mut pos, "SELECT")?;
-    let mut select_star = false;
-    let mut select_cols: Vec<String> = Vec::new();
-    loop {
-        match peek(&toks, pos) {
-            Some(SqlTok::Star) => {
-                select_star = true;
-                pos += 1;
+    if upper == "COUNT" {
+        let mut n = 0i64;
+        for row in group {
+            let v = eval_expr(arg, columns, row, None)?;
+            if !v.is_null() {
+                n += 1;
             }
-            Some(SqlTok::Ident(name)) => {
-                // Strip table qualifier: s.col / s3object.col -> col.
-                let col = name.rsplit('.').next().unwrap_or(&name).to_string();
-                select_cols.push(col);
-                pos += 1;
-                // Optional [AS] alias.
-                if let Some(SqlTok::Ident(a)) = peek(&toks, pos) {
-                    if a.eq_ignore_ascii_case("AS") {
-                        pos += 1;
-                        if matches!(peek(&toks, pos), Some(SqlTok::Ident(_))) {
-                            pos += 1;
+        }
+        return Ok(json!(n));
+    }
+    let mut nums: Vec<f64> = Vec::new();
+    let mut vals: Vec<Value> = Vec::new();
+    for row in group {
+        let v = eval_expr(arg, columns, row, None)?;
+        if v.is_null() {
+            continue;
+        }
+        if matches!(upper.as_str(), "SUM" | "AVG") {
+            if let Some(n) = value_as_f64(&v) {
+                nums.push(n);
+            }
+        } else {
+            vals.push(v);
+        }
+    }
+    match upper.as_str() {
+        "SUM" => {
+            if nums.is_empty() {
+                Ok(Value::Null)
+            } else {
+                let sum: f64 = nums.iter().sum();
+                if sum.fract() == 0.0 && sum.abs() < 9e15 {
+                    Ok(json!(sum as i64))
+                } else {
+                    Ok(json!(sum))
+                }
+            }
+        }
+        "AVG" => {
+            if nums.is_empty() {
+                Ok(Value::Null)
+            } else {
+                Ok(json!(nums.iter().sum::<f64>() / nums.len() as f64))
+            }
+        }
+        "MIN" => Ok(vals
+            .into_iter()
+            .min_by(|a, b| sql_cmp(a, b))
+            .unwrap_or(Value::Null)),
+        "MAX" => Ok(vals
+            .into_iter()
+            .max_by(|a, b| sql_cmp(a, b))
+            .unwrap_or(Value::Null)),
+        _ => Err(format!("unknown aggregate {}", name)),
+    }
+}
+
+fn eval_expr(
+    expr: &Expr,
+    columns: &[String],
+    record: &[Value],
+    group: Option<&[&Vec<Value>]>,
+) -> Result<Value, String> {
+    match expr {
+        Expr::Star => Err("'*' is only valid in SELECT * or COUNT(*)".to_string()),
+        Expr::Column(name) => {
+            if record.is_empty() && group.is_some() {
+                return Ok(Value::Null);
+            }
+            let idx = col_index(columns, name)?;
+            Ok(record.get(idx).cloned().unwrap_or(Value::Null))
+        }
+        Expr::Literal(v) => Ok(v.clone()),
+        Expr::Func(name, args) => {
+            if is_agg_func(name) {
+                let Some(group) = group else {
+                    return Err(format!(
+                        "aggregate {} is only allowed in SELECT with grouping",
+                        name
+                    ));
+                };
+                eval_agg(name, args, columns, group)
+            } else {
+                let mut vals = Vec::with_capacity(args.len());
+                for a in args {
+                    vals.push(eval_expr(a, columns, record, group)?);
+                }
+                match name.to_ascii_uppercase().as_str() {
+                    "LOWER" => {
+                        if vals.len() != 1 {
+                            return Err("LOWER takes one argument".to_string());
                         }
+                        if vals[0].is_null() {
+                            Ok(Value::Null)
+                        } else {
+                            Ok(json!(value_as_string(&vals[0]).to_lowercase()))
+                        }
+                    }
+                    "UPPER" => {
+                        if vals.len() != 1 {
+                            return Err("UPPER takes one argument".to_string());
+                        }
+                        if vals[0].is_null() {
+                            Ok(Value::Null)
+                        } else {
+                            Ok(json!(value_as_string(&vals[0]).to_uppercase()))
+                        }
+                    }
+                    "TRIM" => {
+                        if vals.len() != 1 {
+                            return Err("TRIM takes one argument".to_string());
+                        }
+                        if vals[0].is_null() {
+                            Ok(Value::Null)
+                        } else {
+                            Ok(json!(value_as_string(&vals[0]).trim()))
+                        }
+                    }
+                    "LENGTH" => {
+                        if vals.len() != 1 {
+                            return Err("LENGTH takes one argument".to_string());
+                        }
+                        if vals[0].is_null() {
+                            Ok(Value::Null)
+                        } else {
+                            Ok(json!(value_as_string(&vals[0]).chars().count() as i64))
+                        }
+                    }
+                    "COALESCE" => Ok(vals.into_iter().find(|v| !v.is_null()).unwrap_or(Value::Null)),
+                    "CONCAT" => Ok(json!(vals
+                        .iter()
+                        .filter(|v| !v.is_null())
+                        .map(value_as_string)
+                        .collect::<String>())),
+                    "ABS" => {
+                        if vals.len() != 1 {
+                            return Err("ABS takes one argument".to_string());
+                        }
+                        match value_as_f64(&vals[0]) {
+                            Some(n) => Ok(json!(n.abs())),
+                            None => Ok(Value::Null),
+                        }
+                    }
+                    other => Err(format!("unknown function {}", other)),
+                }
+            }
+        }
+    }
+}
+
+fn eval_cond(
+    cond: &Cond,
+    columns: &[String],
+    record: &[Value],
+    group: Option<&[&Vec<Value>]>,
+) -> Result<bool, String> {
+    match cond {
+        Cond::Or(a, b) => {
+            Ok(eval_cond(a, columns, record, group)? || eval_cond(b, columns, record, group)?)
+        }
+        Cond::And(a, b) => {
+            Ok(eval_cond(a, columns, record, group)? && eval_cond(b, columns, record, group)?)
+        }
+        Cond::Not(a) => Ok(!eval_cond(a, columns, record, group)?),
+        Cond::Compare { left, op, right } => {
+            let l = eval_expr(left, columns, record, group)?;
+            let r = eval_expr(right, columns, record, group)?;
+            Ok(compare_op(&l, &r, op))
+        }
+        Cond::Between { expr, low, high, negated } => {
+            let v = eval_expr(expr, columns, record, group)?;
+            let lo = eval_expr(low, columns, record, group)?;
+            let hi = eval_expr(high, columns, record, group)?;
+            let matched = !v.is_null()
+                && !lo.is_null()
+                && !hi.is_null()
+                && compare_op(&v, &lo, ">=")
+                && compare_op(&v, &hi, "<=");
+            Ok(if *negated { !matched } else { matched })
+        }
+        Cond::In { expr, list, negated } => {
+            let v = eval_expr(expr, columns, record, group)?;
+            let mut matched = false;
+            if !v.is_null() {
+                for item in list {
+                    let lit = eval_expr(item, columns, record, group)?;
+                    if compare_op(&v, &lit, "=") {
+                        matched = true;
+                        break;
                     }
                 }
             }
-            _ => return Err("expected column list after SELECT".to_string()),
+            Ok(if *negated { !matched } else { matched })
         }
-        if peek(&toks, pos) == Some(SqlTok::Comma) {
-            pos += 1;
-            continue;
-        }
-        break;
-    }
-    expect_kw(&toks, &mut pos, "FROM")?;
-    match peek(&toks, pos) {
-        Some(SqlTok::Ident(name)) if name.eq_ignore_ascii_case("s3object") => pos += 1,
-        _ => return Err("FROM must be s3object".to_string()),
-    }
-    // Optional table alias.
-    if let Some(SqlTok::Ident(a)) = peek(&toks, pos) {
-        if !a.eq_ignore_ascii_case("WHERE") && !a.eq_ignore_ascii_case("LIMIT") {
-            pos += 1;
+        Cond::IsNull { expr, negated } => {
+            let v = eval_expr(expr, columns, record, group)?;
+            Ok(if *negated { !v.is_null() } else { v.is_null() })
         }
     }
-    let mut conditions: Vec<(String, String, Value)> = Vec::new();
-    if matches!(peek(&toks, pos), Some(SqlTok::Ident(ref s)) if s.eq_ignore_ascii_case("WHERE")) {
-        pos += 1;
-        loop {
-            let col = match peek(&toks, pos) {
-                Some(SqlTok::Ident(name)) => {
-                    pos += 1;
-                    name.rsplit('.').next().unwrap_or(&name).to_string()
-                }
-                _ => return Err("expected column in WHERE".to_string()),
-            };
-            let op = match peek(&toks, pos) {
-                Some(SqlTok::Op(o)) => {
-                    pos += 1;
-                    o
-                }
-                Some(SqlTok::Ident(s)) if s.eq_ignore_ascii_case("LIKE") => {
-                    pos += 1;
-                    "LIKE".to_string()
-                }
-                _ => return Err("expected operator (= != > < >= <= LIKE) in WHERE".to_string()),
-            };
-            let literal = match peek(&toks, pos) {
-                Some(SqlTok::Str(s)) => {
-                    pos += 1;
-                    json!(s)
-                }
-                Some(SqlTok::Num(n)) => {
-                    pos += 1;
-                    json!(n)
-                }
-                Some(SqlTok::Ident(s)) if s.eq_ignore_ascii_case("true") => {
-                    pos += 1;
-                    json!(true)
-                }
-                Some(SqlTok::Ident(s)) if s.eq_ignore_ascii_case("false") => {
-                    pos += 1;
-                    json!(false)
-                }
-                Some(SqlTok::Ident(s)) if s.eq_ignore_ascii_case("null") => {
-                    pos += 1;
-                    Value::Null
-                }
-                _ => return Err("expected literal in WHERE".to_string()),
-            };
-            conditions.push((col, op, literal));
-            if matches!(peek(&toks, pos), Some(SqlTok::Ident(ref s)) if s.eq_ignore_ascii_case("AND")) {
-                pos += 1;
-                continue;
-            }
-            break;
-        }
-    }
-    let mut limit: usize = 1000;
-    if matches!(peek(&toks, pos), Some(SqlTok::Ident(ref s)) if s.eq_ignore_ascii_case("LIMIT")) {
-        pos += 1;
-        match peek(&toks, pos) {
-            Some(SqlTok::Num(n)) if n >= 0.0 => {
-                limit = (n as usize).min(1000);
-                pos += 1;
-            }
-            _ => return Err("LIMIT must be a non-negative number".to_string()),
-        }
-    }
-    if pos != toks.len() {
-        return Err("unsupported trailing SQL (only SELECT/FROM s3object/WHERE AND/LIMIT)".to_string());
-    }
+}
 
-    // Load rows as (columns, Vec<Vec<Value>>).
-    let text = String::from_utf8_lossy(data).into_owned();
-    let lower_key = key.to_ascii_lowercase();
-    let is_json = lower_key.ends_with(".json")
-        || lower_key.ends_with(".ndjson")
-        || content_type.contains("json")
-        || text.trim_start().starts_with('[')
-        || text.trim_start().starts_with('{');
-    let (columns, records): (Vec<String>, Vec<Vec<Value>>) = if is_json {
+fn load_select_rows(
+    data: &[u8],
+    key: &str,
+    content_type: &str,
+    opts: &SelectOptions,
+) -> Result<(Vec<String>, Vec<Vec<Value>>), String> {
+    // Transparent gzip input (object body compressed as .gz).
+    let (owned, key_hint): (Vec<u8>, String) = if data.len() >= 2 && data[0] == 0x1f && data[1] == 0x8b {
+        let mut dec = flate2::read::GzDecoder::new(data);
+        let mut out = Vec::new();
+        dec.read_to_end(&mut out)
+            .map_err(|e| format!("gzip decode failed: {}", e))?;
+        let k = key
+            .strip_suffix(".gz")
+            .or_else(|| key.strip_suffix(".GZ"))
+            .unwrap_or(key)
+            .to_string();
+        (out, k)
+    } else {
+        (data.to_vec(), key.to_string())
+    };
+    let text = String::from_utf8_lossy(&owned).into_owned();
+    let lower_key = key_hint.to_ascii_lowercase();
+    let ct = content_type.to_ascii_lowercase();
+    let format = opts
+        .format
+        .as_deref()
+        .unwrap_or("auto")
+        .trim()
+        .to_ascii_lowercase();
+    let trimmed = text.trim_start();
+    let is_json = match format.as_str() {
+        "json" | "ndjson" | "jsonl" => true,
+        "csv" | "tsv" => false,
+        _ => {
+            lower_key.ends_with(".json")
+                || lower_key.ends_with(".ndjson")
+                || lower_key.ends_with(".jsonl")
+                || ct.contains("json")
+                || trimmed.starts_with('[')
+                || trimmed.starts_with('{')
+        }
+    };
+    if is_json {
         let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Ok((vec![], vec![]));
+        }
         let objects: Vec<Value> = if trimmed.starts_with('[') {
             match serde_json::from_str::<Value>(trimmed) {
                 Ok(Value::Array(items)) => items,
@@ -3961,59 +4912,292 @@ pub fn execute_select(data: &[u8], key: &str, content_type: &str, sql: &str) -> 
                     .collect::<Vec<_>>()
             })
             .collect();
-        (cols, records)
+        return Ok((cols, records));
+    }
+    let delim = if let Some(d) = opts.delimiter {
+        d
+    } else if format == "tsv"
+        || lower_key.ends_with(".tsv")
+        || lower_key.ends_with(".tab")
+        || ct.contains("tab-separated")
+    {
+        '\t'
     } else {
-        let mut rows = parse_csv(&text);
-        if rows.is_empty() {
-            return Ok(SelectResult { columns: vec![], rows: vec![], truncated: false });
-        }
-        let header = rows.remove(0);
-        let records = rows
-            .into_iter()
-            .map(|r| {
-                header
-                    .iter()
-                    .enumerate()
-                    .map(|(i, _)| json!(r.get(i).cloned().unwrap_or_default()))
-                    .collect::<Vec<_>>()
-            })
-            .collect();
-        (header, records)
+        ','
     };
-
-    let col_index = |name: &str| -> Result<usize, String> {
-        columns
-            .iter()
-            .position(|c| c == name)
-            .or_else(|| columns.iter().position(|c| c.eq_ignore_ascii_case(name)))
-            .ok_or_else(|| format!("unknown column: {}", name))
-    };
-    let out_idx: Vec<usize> = if select_star {
-        (0..columns.len()).collect()
+    let mut rows = parse_csv_delim(&text, delim);
+    if rows.is_empty() {
+        return Ok((vec![], vec![]));
+    }
+    let header = opts.header.unwrap_or(true);
+    let columns: Vec<String> = if header {
+        rows.remove(0)
     } else {
-        select_cols.iter().map(|c| col_index(c)).collect::<Result<_, _>>()?
+        let width = rows.iter().map(|r| r.len()).max().unwrap_or(0);
+        (1..=width).map(|i| format!("_{}", i)).collect()
     };
-    let out_columns: Vec<String> = out_idx.iter().map(|i| columns[*i].clone()).collect();
-    let cond_idx: Vec<(usize, String, Value)> = conditions
-        .iter()
-        .map(|(c, op, lit)| Ok((col_index(c)?, op.clone(), lit.clone())))
-        .collect::<Result<_, String>>()?;
+    let records: Vec<Vec<Value>> = rows
+        .into_iter()
+        .map(|r| {
+            (0..columns.len())
+                .map(|i| match r.get(i) {
+                    Some(s) if !s.is_empty() => json!(s.clone()),
+                    _ => Value::Null,
+                })
+                .collect()
+        })
+        .collect();
+    Ok((columns, records))
+}
 
-    let mut rows: Vec<Vec<Value>> = Vec::new();
-    let mut truncated = false;
-    for record in &records {
-        let matched = cond_idx
-            .iter()
-            .all(|(idx, op, lit)| compare_values(&record[*idx], op, lit));
-        if !matched {
+/// Execute SQL over an object body:
+/// SELECT [DISTINCT] expr [AS alias], ... | *
+/// FROM s3object [alias]
+/// [WHERE cond] [GROUP BY col, ...]
+/// [ORDER BY expr [ASC|DESC], ...] [LIMIT n [OFFSET m]]
+/// Supports AND/OR/NOT/parentheses, comparison operators, [NOT] IN,
+/// [NOT] BETWEEN, [NOT] LIKE/ILIKE, IS [NOT] NULL, aggregates
+/// COUNT/SUM/AVG/MIN/MAX, scalar LOWER/UPPER/TRIM/LENGTH/COALESCE/CONCAT/ABS.
+/// Formats: CSV, TSV, JSON array, NDJSON, gzip-compressed inputs; at most
+/// 1000 rows are returned and `truncated` flags further matches.
+pub fn execute_select_with(
+    data: &[u8],
+    key: &str,
+    content_type: &str,
+    sql: &str,
+    opts: &SelectOptions,
+) -> Result<SelectResult, String> {
+    let mut p = SqlParser::new(sql)?;
+    p.expect_kw("SELECT")?;
+    let distinct = p.eat_kw("DISTINCT");
+    let mut items: Vec<SelectItem> = Vec::new();
+    loop {
+        let expr = p.parse_expr()?;
+        let alias = p.parse_alias()?;
+        items.push(SelectItem { expr, alias });
+        if p.peek() == Some(SqlTok::Comma) {
+            p.pos += 1;
             continue;
         }
-        if rows.len() >= limit {
-            truncated = true;
+        break;
+    }
+    p.expect_kw("FROM")?;
+    let from = p.expect_ident("table name")?;
+    if !from.eq_ignore_ascii_case("s3object") {
+        return Err("FROM must be s3object".to_string());
+    }
+    if let Some(SqlTok::Ident(a)) = p.peek() {
+        if !SqlParser::is_clause_kw(&a) {
+            p.pos += 1; // table alias
+        }
+    }
+    let where_cond = if p.eat_kw("WHERE") {
+        Some(p.parse_cond()?)
+    } else {
+        None
+    };
+    let mut group_by: Vec<Expr> = Vec::new();
+    if p.eat_kw("GROUP") {
+        p.expect_kw("BY")?;
+        loop {
+            group_by.push(p.parse_expr()?);
+            if p.peek() == Some(SqlTok::Comma) {
+                p.pos += 1;
+                continue;
+            }
             break;
         }
-        rows.push(out_idx.iter().map(|i| record[*i].clone()).collect());
     }
+    let mut order_by: Vec<OrderItem> = Vec::new();
+    if p.eat_kw("ORDER") {
+        p.expect_kw("BY")?;
+        loop {
+            let expr = p.parse_expr()?;
+            let desc = if p.eat_kw("DESC") {
+                true
+            } else {
+                p.eat_kw("ASC");
+                false
+            };
+            order_by.push(OrderItem { expr, desc });
+            if p.peek() == Some(SqlTok::Comma) {
+                p.pos += 1;
+                continue;
+            }
+            break;
+        }
+    }
+    let mut limit: usize = 1000;
+    let mut offset: usize = 0;
+    if p.eat_kw("LIMIT") {
+        let n = p.parse_number("LIMIT")?;
+        if n < 0.0 {
+            return Err("LIMIT must be a non-negative number".to_string());
+        }
+        limit = (n as usize).min(1000);
+        if p.eat_kw("OFFSET") {
+            let o = p.parse_number("OFFSET")?;
+            if o < 0.0 {
+                return Err("OFFSET must be a non-negative number".to_string());
+            }
+            offset = o as usize;
+        }
+    } else if p.eat_kw("OFFSET") {
+        let o = p.parse_number("OFFSET")?;
+        if o < 0.0 {
+            return Err("OFFSET must be a non-negative number".to_string());
+        }
+        offset = o as usize;
+    }
+    if p.pos != p.toks.len() {
+        return Err("unsupported trailing SQL".to_string());
+    }
+
+    let (columns, records) = load_select_rows(data, key, content_type, opts)?;
+
+    // Expand `*` select items into explicit columns now that input columns
+    // are known.
+    let mut expanded: Vec<(Expr, Option<String>)> = Vec::new();
+    for item in &items {
+        if matches!(item.expr, Expr::Star) {
+            for c in &columns {
+                expanded.push((Expr::Column(c.clone()), Some(c.clone())));
+            }
+        } else {
+            expanded.push((item.expr.clone(), item.alias.clone()));
+        }
+    }
+    if expanded.is_empty() {
+        return Ok(SelectResult { columns: vec![], rows: vec![], truncated: false });
+    }
+    let out_columns: Vec<String> = expanded
+        .iter()
+        .enumerate()
+        .map(|(i, (expr, alias))| match alias {
+            Some(a) => a.clone(),
+            None => match expr {
+                Expr::Column(c) => c.clone(),
+                Expr::Func(name, _) => {
+                    if is_agg_func(name) {
+                        name.to_ascii_lowercase()
+                    } else {
+                        name.to_ascii_lowercase()
+                    }
+                }
+                Expr::Literal(_) => format!("_{}", i + 1),
+                Expr::Star => format!("_{}", i + 1),
+            },
+        })
+        .collect();
+
+    // WHERE filtering.
+    let mut filtered: Vec<Vec<Value>> = Vec::new();
+    for rec in records {
+        if let Some(cond) = &where_cond {
+            if !eval_cond(cond, &columns, &rec, None)? {
+                continue;
+            }
+        }
+        filtered.push(rec);
+    }
+
+    let grouped_mode = !group_by.is_empty()
+        || expanded.iter().any(|(e, _)| expr_has_aggregate(e))
+        || order_by.iter().any(|o| expr_has_aggregate(&o.expr));
+
+    // Build row contexts: each context is (first record / empty, group rows).
+    let mut contexts: Vec<(Vec<Value>, Vec<&Vec<Value>>)> = Vec::new();
+    if grouped_mode {
+        if group_by.is_empty() {
+            let group: Vec<&Vec<Value>> = filtered.iter().collect();
+            let first = filtered.first().cloned().unwrap_or_default();
+            contexts.push((first, group));
+        } else {
+            let mut keys: Vec<String> = Vec::new();
+            let mut groups: Vec<(Vec<Value>, Vec<&Vec<Value>>)> = Vec::new();
+            for rec in &filtered {
+                let mut key_vals: Vec<Value> = Vec::with_capacity(group_by.len());
+                for g in &group_by {
+                    key_vals.push(eval_expr(g, &columns, rec, None)?);
+                }
+                let key = serde_json::to_string(&key_vals).unwrap_or_default();
+                if let Some(pos) = keys.iter().position(|k| k == &key) {
+                    groups[pos].1.push(rec);
+                } else {
+                    keys.push(key);
+                    groups.push((rec.clone(), vec![rec]));
+                }
+            }
+            contexts = groups;
+        }
+    } else {
+        for rec in &filtered {
+            contexts.push((rec.clone(), vec![rec]));
+        }
+    }
+
+    // Project + order keys + DISTINCT.
+    let empty_row: Vec<Value> = Vec::new();
+    let mut out_rows: Vec<(Vec<Value>, Vec<Value>)> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for (record, group) in &contexts {
+        let group_opt: Option<&[&Vec<Value>]> = if grouped_mode { Some(group.as_slice()) } else { None };
+        let rec_ref: &[Value] = if record.is_empty() { &empty_row } else { record };
+        let mut values: Vec<Value> = Vec::with_capacity(expanded.len());
+        for (expr, _) in &expanded {
+            values.push(eval_expr(expr, &columns, rec_ref, group_opt)?);
+        }
+        if distinct {
+            let key = serde_json::to_string(&values).unwrap_or_default();
+            if !seen.insert(key) {
+                continue;
+            }
+        }
+        let mut order_vals: Vec<Value> = Vec::with_capacity(order_by.len());
+        for o in &order_by {
+            if let Expr::Column(name) = &o.expr {
+                if let Some(idx) = out_columns
+                    .iter()
+                    .position(|c| c == name)
+                    .or_else(|| out_columns.iter().position(|c| c.eq_ignore_ascii_case(name)))
+                {
+                    order_vals.push(values.get(idx).cloned().unwrap_or(Value::Null));
+                    continue;
+                }
+            }
+            order_vals.push(eval_expr(&o.expr, &columns, rec_ref, group_opt)?);
+        }
+        out_rows.push((values, order_vals));
+    }
+
+    if !order_by.is_empty() {
+        out_rows.sort_by(|a, b| {
+            for (i, o) in order_by.iter().enumerate() {
+                let av = a.1.get(i).cloned().unwrap_or(Value::Null);
+                let bv = b.1.get(i).cloned().unwrap_or(Value::Null);
+                let ord = match (av.is_null(), bv.is_null()) {
+                    (true, true) => std::cmp::Ordering::Equal,
+                    (true, false) => std::cmp::Ordering::Greater,
+                    (false, true) => std::cmp::Ordering::Less,
+                    _ => sql_cmp(&av, &bv),
+                };
+                let ord = if o.desc { ord.reverse() } else { ord };
+                if ord != std::cmp::Ordering::Equal {
+                    return ord;
+                }
+            }
+            std::cmp::Ordering::Equal
+        });
+    }
+
+    let total = out_rows.len();
+    let truncated = total > offset.saturating_add(limit);
+    let rows: Vec<Vec<Value>> = out_rows
+        .into_iter()
+        .skip(offset)
+        .take(limit)
+        .map(|(v, _)| v)
+        .collect();
     Ok(SelectResult { columns: out_columns, rows, truncated })
 }
 

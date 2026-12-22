@@ -2283,10 +2283,11 @@ pub async fn run_lifecycle(State(state): State<AppState>, Extension(user): Exten
         return resp;
     }
     match state.run_lifecycle().await {
-        Ok((expired_objects, aborted_multipart, expired_versions)) => ok(json!({
+        Ok((expired_objects, aborted_multipart, expired_versions, transitioned_objects)) => ok(json!({
             "expired_objects": expired_objects,
             "aborted_multipart": aborted_multipart,
             "expired_versions": expired_versions,
+            "transitioned_objects": transitioned_objects,
         })),
         Err(e) => any_err(e),
     }
@@ -2366,6 +2367,279 @@ pub async fn restore_version(
         Ok(None) => err(StatusCode::NOT_FOUND, "object version not found"),
         Err(e) => err(StatusCode::BAD_REQUEST, &format!("{}", e)),
     }
+}
+
+#[derive(Deserialize)]
+pub struct BatchRestoreVersionItem {
+    key: String,
+    version_id: String,
+}
+
+#[derive(Deserialize)]
+pub struct BatchRestoreVersionsReq {
+    items: Vec<BatchRestoreVersionItem>,
+}
+
+pub async fn batch_restore_versions(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Path(name): Path<String>,
+    Json(req): Json<BatchRestoreVersionsReq>,
+) -> Response {
+    if req.items.is_empty() || req.items.len() > 1000 {
+        return err(StatusCode::BAD_REQUEST, "items must contain 1-1000 entries");
+    }
+    if req.items.iter().any(|i| i.key.is_empty() || i.version_id.is_empty()) {
+        return err(StatusCode::BAD_REQUEST, "items require key and version_id");
+    }
+    if let Err(resp) =
+        authorize_bucket_action(&state, &user, &name, "s3:PutObject", None).await
+    {
+        return resp;
+    }
+    let mut restored = 0i64;
+    let _ = &user;
+    let mut errors: Vec<Value> = Vec::new();
+    for item in &req.items {
+        if let Err(resp) =
+            authorize_bucket_action(&state, &user, &name, "s3:PutObject", Some(&item.key)).await
+        {
+            let _ = resp;
+            if errors.len() < 100 {
+                errors.push(json!({"key": item.key, "version_id": item.version_id, "error": "access denied"}));
+            }
+            continue;
+        }
+        match state.restore_version(&name, &item.key, &item.version_id).await {
+            Ok(Some(m)) => {
+                restored += 1;
+                let _ = m;
+            }
+            Ok(None) => {
+                if errors.len() < 100 {
+                    errors.push(json!({"key": item.key, "version_id": item.version_id, "error": "object version not found"}));
+                }
+            }
+            Err(e) => {
+                if errors.len() < 100 {
+                    errors.push(json!({"key": item.key, "version_id": item.version_id, "error": format!("{}", e)}));
+                }
+            }
+        }
+    }
+    state.audit(
+        "object_version_batch_restore",
+        &name,
+        &format!("{} restored, {} errors", restored, errors.len()),
+    );
+    ok(json!({"restored": restored, "errors": errors, "total": req.items.len()}))
+}
+
+#[derive(Deserialize)]
+pub struct CompareVersionsQuery {
+    key: String,
+    v1: String,
+    v2: String,
+}
+
+fn version_summary(m: &store::ObjectMeta) -> Value {
+    json!({
+        "key": m.key,
+        "version_id": m.version_id,
+        "size": m.size,
+        "etag": m.etag,
+        "content_type": m.content_type,
+        "last_modified": util::iso8601(m.updated_at),
+        "is_latest": m.is_latest,
+        "is_delete_marker": m.is_delete_marker,
+        "storage_class": m.storage_class,
+        "restore_until": m.restore_until.map(util::iso8601),
+        "acl": m.acl,
+        "tags": m.tags,
+        "metadata": m.metadata,
+        "legal_hold": m.legal_hold,
+        "retain_until": m.retain_until.map(util::iso8601),
+    })
+}
+
+fn simple_line_diff(a: &str, b: &str) -> (Vec<Value>, bool) {
+    let la: Vec<&str> = a.lines().collect();
+    let lb: Vec<&str> = b.lines().collect();
+    if la.len() > 1200 || lb.len() > 1200 || la.len().saturating_mul(lb.len()) > 1_200_000 {
+        return (
+            vec![json!({"op": "info", "text": "files too large for line-by-line diff; showing summary only"})],
+            true,
+        );
+    }
+    let n = la.len();
+    let m = lb.len();
+    let mut lcs = vec![vec![0u32; m + 1]; n + 1];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            lcs[i][j] = if la[i] == lb[j] {
+                lcs[i + 1][j + 1] + 1
+            } else {
+                lcs[i + 1][j].max(lcs[i][j + 1])
+            };
+        }
+    }
+    let mut out: Vec<Value> = Vec::new();
+    let (mut i, mut j) = (0usize, 0usize);
+    let mut truncated = false;
+    while i < n || j < m {
+        if out.len() >= 3000 {
+            truncated = true;
+            break;
+        }
+        if i < n && j < m && la[i] == lb[j] {
+            out.push(json!({"op": "same", "line_a": i + 1, "line_b": j + 1, "text": la[i]}));
+            i += 1;
+            j += 1;
+        } else if j < m && (i >= n || lcs[i][j + 1] >= lcs[i + 1][j]) {
+            out.push(json!({"op": "add", "line_b": j + 1, "text": lb[j]}));
+            j += 1;
+        } else {
+            out.push(json!({"op": "del", "line_a": i + 1, "text": la[i]}));
+            i += 1;
+        }
+    }
+    (out, truncated)
+}
+
+pub async fn compare_versions(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Path(name): Path<String>,
+    Query(q): Query<CompareVersionsQuery>,
+) -> Response {
+    if q.key.is_empty() || q.v1.is_empty() || q.v2.is_empty() {
+        return err(StatusCode::BAD_REQUEST, "key, v1 and v2 are required");
+    }
+    if let Err(resp) =
+        authorize_bucket_action(&state, &user, &name, "s3:GetObject", Some(&q.key)).await
+    {
+        return resp;
+    }
+    let m1 = match state.get_object_version(&name, &q.key, &q.v1).await {
+        Ok(Some(m)) => m,
+        Ok(None) => return err(StatusCode::NOT_FOUND, "version v1 not found"),
+        Err(e) => return db_err(e),
+    };
+    let m2 = match state.get_object_version(&name, &q.key, &q.v2).await {
+        Ok(Some(m)) => m,
+        Ok(None) => return err(StatusCode::NOT_FOUND, "version v2 not found"),
+        Err(e) => return db_err(e),
+    };
+    let mut changes: Vec<Value> = Vec::new();
+    let fields: Vec<(&str, Value, Value)> = vec![
+        ("size", json!(m1.size), json!(m2.size)),
+        ("etag", json!(m1.etag), json!(m2.etag)),
+        ("content_type", json!(m1.content_type), json!(m2.content_type)),
+        ("storage_class", json!(m1.storage_class), json!(m2.storage_class)),
+        ("acl", json!(m1.acl), json!(m2.acl)),
+        ("tags", m1.tags.clone(), m2.tags.clone()),
+        ("metadata", m1.metadata.clone(), m2.metadata.clone()),
+        ("legal_hold", json!(m1.legal_hold), json!(m2.legal_hold)),
+        (
+            "retain_until",
+            json!(m1.retain_until.map(util::iso8601)),
+            json!(m2.retain_until.map(util::iso8601)),
+        ),
+        ("is_delete_marker", json!(m1.is_delete_marker), json!(m2.is_delete_marker)),
+    ];
+    for (field, left, right) in fields {
+        if left != right {
+            changes.push(json!({"field": field, "left": left, "right": right}));
+        }
+    }
+    const MAX_DIFF_BYTES: i64 = 1024 * 1024;
+    let content = if m1.is_delete_marker || m2.is_delete_marker {
+        json!({
+            "comparable": false,
+            "same": false,
+            "text": false,
+            "reason": "delete marker has no content",
+            "diff": [],
+            "diff_truncated": false,
+        })
+    } else if m1.is_glacier_locked() || m2.is_glacier_locked() {
+        json!({
+            "comparable": false,
+            "same": false,
+            "text": false,
+            "reason": "one version is archived and not restored",
+            "diff": [],
+            "diff_truncated": false,
+        })
+    } else if m1.size > MAX_DIFF_BYTES || m2.size > MAX_DIFF_BYTES {
+        let same = m1.size == m2.size && m1.etag == m2.etag;
+        json!({
+            "comparable": false,
+            "same": same,
+            "text": false,
+            "reason": "version content too large to diff (max 1MB); compare ETag/size",
+            "diff": [],
+            "diff_truncated": false,
+        })
+    } else {
+        let b1 = match read_object_bytes(&state, &m1).await {
+            Ok(b) => b,
+            Err(e) => return any_err(e),
+        };
+        let b2 = match read_object_bytes(&state, &m2).await {
+            Ok(b) => b,
+            Err(e) => return any_err(e),
+        };
+        let same = b1 == b2;
+        let is_text = |b: &[u8]| -> bool {
+            !b.contains(&0) && std::str::from_utf8(b).is_ok()
+        };
+        if is_text(&b1) && is_text(&b2) {
+            let s1 = String::from_utf8_lossy(&b1);
+            let s2 = String::from_utf8_lossy(&b2);
+            if same {
+                json!({
+                    "comparable": true,
+                    "same": true,
+                    "text": true,
+                    "reason": null,
+                    "diff": [],
+                    "diff_truncated": false,
+                })
+            } else {
+                let (diff, truncated) = simple_line_diff(&s1, &s2);
+                json!({
+                    "comparable": true,
+                    "same": false,
+                    "text": true,
+                    "reason": null,
+                    "diff": diff,
+                    "diff_truncated": truncated,
+                })
+            }
+        } else {
+            json!({
+                "comparable": true,
+                "same": same,
+                "text": false,
+                "reason": "binary content differs",
+                "diff": [],
+                "diff_truncated": false,
+            })
+        }
+    };
+    state.audit(
+        "object_version_compare",
+        &format!("{}/{}", name, q.key),
+        &format!("{} vs {}", q.v1, q.v2),
+    );
+    ok(json!({
+        "key": q.key,
+        "v1": version_summary(&m1),
+        "v2": version_summary(&m2),
+        "changes": changes,
+        "content": content,
+    }))
 }
 
 pub async fn delete_version(
@@ -2513,8 +2787,11 @@ pub async fn settings_json(state: &AppState) -> Value {
         "backup_target_bucket": state.get_setting("backup_target_bucket").await.unwrap_or_default(),
         "backup_keep": state.setting_i64("backup_keep", 7).await,
         "alert_webhook_url": state.get_setting("alert_webhook_url").await.unwrap_or_default(),
+        "alert_webhook_has_secret": !state.get_setting("alert_webhook_secret").await.unwrap_or_default().is_empty(),
         "alert_disk_pct": state.setting_f64("alert_disk_pct", 90.0).await,
         "alert_quota_pct": state.setting_f64("alert_quota_pct", 90.0).await,
+        "read_only_mode": state.read_only.load(std::sync::atomic::Ordering::Relaxed),
+        "maintenance_mode": state.maintenance.load(std::sync::atomic::Ordering::Relaxed),
         "oidc_issuer": state.get_setting("oidc_issuer").await.unwrap_or_default(),
         "oidc_client_id": state.get_setting("oidc_client_id").await.unwrap_or_default(),
         "oidc_has_secret": !oidc_secret.is_empty(),
@@ -2553,8 +2830,11 @@ pub struct SettingsReq {
     backup_target_bucket: Option<String>,
     backup_keep: Option<i64>,
     alert_webhook_url: Option<String>,
+    alert_webhook_secret: Option<String>,
     alert_disk_pct: Option<f64>,
     alert_quota_pct: Option<f64>,
+    read_only_mode: Option<bool>,
+    maintenance_mode: Option<bool>,
     oidc_issuer: Option<String>,
     oidc_client_id: Option<String>,
     oidc_client_secret: Option<String>,
@@ -2752,6 +3032,35 @@ pub async fn put_settings(
             return db_err(e);
         }
     }
+    if let Some(secret) = &req.alert_webhook_secret {
+        // Stored encrypted with the master key; empty clears it. Never echoed.
+        let stored = if secret.is_empty() {
+            String::new()
+        } else {
+            auth::encrypt_secret(&state.master_key, secret)
+        };
+        if let Err(e) = state.set_setting("alert_webhook_secret", &stored).await {
+            return db_err(e);
+        }
+    }
+    if let Some(v) = req.read_only_mode {
+        state
+            .read_only
+            .store(v, std::sync::atomic::Ordering::Relaxed);
+        if let Err(e) = state.set_setting("read_only_mode", if v { "1" } else { "0" }).await {
+            return db_err(e);
+        }
+        state.audit("setting_read_only_mode", "system", if v { "on" } else { "off" });
+    }
+    if let Some(v) = req.maintenance_mode {
+        state
+            .maintenance
+            .store(v, std::sync::atomic::Ordering::Relaxed);
+        if let Err(e) = state.set_setting("maintenance_mode", if v { "1" } else { "0" }).await {
+            return db_err(e);
+        }
+        state.audit("setting_maintenance_mode", "system", if v { "on" } else { "off" });
+    }
     for (value, key) in [
         (&req.oidc_issuer, "oidc_issuer"),
         (&req.oidc_client_id, "oidc_client_id"),
@@ -2942,6 +3251,9 @@ fn presign_signature(state: &AppState, bucket: &str, key: &str, exp: i64) -> Str
 pub struct PresignReq {
     key: String,
     expires_secs: Option<i64>,
+    password: Option<String>,
+    max_downloads: Option<i64>,
+    note: Option<String>,
 }
 
 pub async fn presign(
@@ -2961,17 +3273,39 @@ pub async fn presign(
         Ok(None) => return err(StatusCode::NOT_FOUND, "object not found"),
         Err(e) => return db_err(e),
     }
+    if let Some(max) = req.max_downloads {
+        if max < 1 || max > 1_000_000 {
+            return err(StatusCode::BAD_REQUEST, "max_downloads must be between 1 and 1000000");
+        }
+    }
+    let password = req.password.unwrap_or_default();
+    if password.len() > 200 {
+        return err(StatusCode::BAD_REQUEST, "password too long (max 200 chars)");
+    }
+    let note = req.note.unwrap_or_default().trim().to_string();
+    if note.chars().count() > 200 {
+        return err(StatusCode::BAD_REQUEST, "note too long (max 200 chars)");
+    }
+    let password_hash = if password.is_empty() {
+        String::new()
+    } else {
+        util::hash_password(&password)
+    };
     let expires = req.expires_secs.unwrap_or(3600).clamp(60, 7 * 24 * 3600);
     let exp = chrono::Utc::now().timestamp() + expires;
     let expires_at = chrono::DateTime::<chrono::Utc>::from_timestamp(exp, 0)
         .unwrap_or_else(chrono::Utc::now);
     let link_id: i64 = match sqlx::query_scalar(
-        "INSERT INTO presigned_links(bucket,key,expires_at,created_by) VALUES($1,$2,$3,$4) RETURNING id",
+        "INSERT INTO presigned_links(bucket,key,expires_at,created_by,password_hash,max_downloads,note) \
+         VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING id",
     )
     .bind(&name)
     .bind(&req.key)
     .bind(expires_at)
     .bind(&user.username)
+    .bind(&password_hash)
+    .bind(req.max_downloads)
+    .bind(&note)
     .fetch_one(&state.db)
     .await
     {
@@ -2985,12 +3319,31 @@ pub async fn presign(
         .map(|seg| util::aws_uri_encode(seg, true))
         .collect::<Vec<_>>()
         .join("/");
-    state.audit("presign_create", &format!("{}/{}", name, req.key), &format!("{}s", expires));
+    let mut url = format!(
+        "/presigned/{}/{}?exp={}&sig={}&lid={}",
+        name, encoded_key, exp, sig, link_id
+    );
+    if !password.is_empty() {
+        url.push_str(&format!("&pwd={}", util::aws_uri_encode(&password, true)));
+    }
+    state.audit(
+        "presign_create",
+        &format!("{}/{}", name, req.key),
+        &format!(
+            "{}s password={} max_downloads={:?}",
+            expires,
+            !password.is_empty(),
+            req.max_downloads
+        ),
+    );
     ok(json!({
-        "url": format!("/presigned/{}/{}?exp={}&sig={}&lid={}", name, encoded_key, exp, sig, link_id),
+        "url": url,
         "expires_at": exp,
         "expires_secs": expires,
         "id": link_id,
+        "has_password": !password.is_empty(),
+        "max_downloads": req.max_downloads,
+        "note": note,
     }))
 }
 
@@ -2999,6 +3352,56 @@ pub struct PresignedQuery {
     exp: Option<i64>,
     sig: Option<String>,
     lid: Option<i64>,
+    pwd: Option<String>,
+}
+
+fn presigned_password_page(
+    bucket: &str,
+    key: &str,
+    exp: i64,
+    sig: &str,
+    lid: Option<i64>,
+    error: Option<&str>,
+) -> Response {
+    let lid_input = lid
+        .map(|l| format!("<input type=\"hidden\" name=\"lid\" value=\"{}\">", l))
+        .unwrap_or_default();
+    let err_html = error
+        .map(|e| format!("<p class=\"err\">{}</p>", util::xml_escape(e)))
+        .unwrap_or_default();
+    let html = format!(
+        "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">\
+         <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
+         <title>需要访问密码</title><style>\
+         *{{box-sizing:border-box}}body{{margin:0;min-height:100vh;display:grid;place-items:center;\
+         background:#f6f7f9;color:#111827;font-family:system-ui,-apple-system,\"Segoe UI\",sans-serif}}\
+         .card{{width:min(92vw,380px);padding:26px;border:1px solid #e5e7eb;border-radius:16px;background:#fff;\
+         box-shadow:0 12px 30px rgba(15,23,42,.08)}}h1{{margin:0 0 6px;font-size:17px}}\
+         .muted{{margin:0 0 16px;color:#6b7280;font-size:12.5px;word-break:break-all}}\
+         .err{{margin:0 0 12px;padding:8px 10px;border-radius:8px;background:#fef2f2;color:#b91c1c;font-size:12.5px}}\
+         input[type=password]{{width:100%;height:40px;padding:0 12px;border:1px solid #d1d5db;border-radius:10px;\
+         font-size:14px;outline:none}}input[type=password]:focus{{border-color:#111827}}\
+         button{{margin-top:12px;width:100%;height:40px;border:0;border-radius:10px;background:#111827;color:#fff;\
+         font-size:13.5px;font-weight:600;cursor:pointer}}button:hover{{background:#1f2937}}\
+         </style></head><body><div class=\"card\"><h1>受保护的分享链接</h1>\
+         <p class=\"muted\">{}/{}</p>{}<form method=\"get\">\
+         <input type=\"hidden\" name=\"exp\" value=\"{}\">\
+         <input type=\"hidden\" name=\"sig\" value=\"{}\">{}\
+         <input type=\"password\" name=\"pwd\" placeholder=\"请输入访问密码\" autofocus required>\
+         <button type=\"submit\">访问文件</button></form></div></body></html>",
+        util::xml_escape(bucket),
+        util::xml_escape(key),
+        err_html,
+        exp,
+        util::xml_escape(sig),
+        lid_input
+    );
+    Response::builder()
+        .status(StatusCode::FORBIDDEN)
+        .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(Body::from(html))
+        .unwrap()
 }
 
 pub async fn presigned_serve(
@@ -3019,9 +3422,11 @@ pub async fn presigned_serve(
     }
     // Links issued after v4 carry lid and are checked against the DB so
     // they can be revoked; legacy links without lid stay signature-only.
+    let mut counted_link: Option<i64> = None;
     if let Some(lid) = q.lid {
         let row = sqlx::query(
-            "SELECT revoked, expires_at FROM presigned_links WHERE id=$1 AND bucket=$2 AND key=$3",
+            "SELECT revoked, expires_at, password_hash, max_downloads, download_count \
+             FROM presigned_links WHERE id=$1 AND bucket=$2 AND key=$3",
         )
         .bind(lid)
         .bind(&bucket)
@@ -3038,13 +3443,59 @@ pub async fn presigned_serve(
                 if expires_at <= chrono::Utc::now() {
                     return err(StatusCode::FORBIDDEN, "presigned link expired");
                 }
+                let password_hash: String = r.try_get("password_hash").unwrap_or_default();
+                if !password_hash.is_empty() {
+                    let supplied = q.pwd.clone().unwrap_or_default();
+                    let wants_html = headers
+                        .get(header::ACCEPT)
+                        .and_then(|v| v.to_str().ok())
+                        .map(|v| v.contains("text/html"))
+                        .unwrap_or(false);
+                    if supplied.is_empty() {
+                        if wants_html {
+                            return presigned_password_page(&bucket, &key, exp, &sig, Some(lid), None);
+                        }
+                        return err(StatusCode::FORBIDDEN, "share password required (append ?pwd=...)");
+                    }
+                    if !util::verify_password(&supplied, &password_hash) {
+                        if wants_html {
+                            return presigned_password_page(
+                                &bucket,
+                                &key,
+                                exp,
+                                &sig,
+                                Some(lid),
+                                Some("密码不正确，请重试"),
+                            );
+                        }
+                        return err(StatusCode::FORBIDDEN, "invalid share password");
+                    }
+                }
+                let max_downloads: Option<i64> = r.try_get("max_downloads").ok().flatten();
+                let download_count: i64 = r.try_get("download_count").unwrap_or(0);
+                if let Some(max) = max_downloads {
+                    if download_count >= max {
+                        return err(StatusCode::FORBIDDEN, "share download limit reached");
+                    }
+                }
+                counted_link = Some(lid);
             }
             Ok(None) => return err(StatusCode::FORBIDDEN, "presigned link not found"),
             Err(e) => return db_err(e),
         }
     }
     match state.get_object_meta(&bucket, &key).await {
-        Ok(Some(m)) => serve_object(&state, &m, &headers, true).await,
+        Ok(Some(m)) => {
+            if let Some(lid) = counted_link {
+                let _ = sqlx::query(
+                    "UPDATE presigned_links SET download_count=download_count+1, last_download_at=now() WHERE id=$1",
+                )
+                .bind(lid)
+                .execute(&state.db)
+                .await;
+            }
+            serve_object(&state, &m, &headers, true).await
+        }
         Ok(None) => err(StatusCode::NOT_FOUND, "object not found"),
         Err(e) => db_err(e),
     }
@@ -3264,9 +3715,27 @@ pub async fn get_bucket_config(
         "object_lock_days": b.object_lock_days,
         "encryption": b.encryption,
         "replication": b.replication,
-        "notification": b.notification,
+        "notification": sanitize_notification_output(b.notification),
         "inventory": b.inventory,
+        "logging": b.logging,
     }))
+}
+
+/// Strip the encrypted webhook secret from a bucket notification config
+/// before returning it to the console; expose `has_secret` instead.
+pub fn sanitize_notification_output(cfg: Option<Value>) -> Value {
+    match cfg {
+        Some(Value::Object(mut map)) => {
+            let has_secret = map
+                .remove("secret_encrypted")
+                .and_then(|v| v.as_str().map(|s| !s.is_empty()))
+                .unwrap_or(false);
+            map.insert("has_secret".to_string(), json!(has_secret));
+            Value::Object(map)
+        }
+        Some(other) => other,
+        None => Value::Null,
+    }
 }
 
 
@@ -3298,6 +3767,93 @@ pub struct BucketConfigReq {
     notification: Option<Option<Value>>,
     #[serde(default, deserialize_with = "double_option")]
     inventory: Option<Option<Value>>,
+    #[serde(default, deserialize_with = "double_option")]
+    logging: Option<Option<Value>>,
+}
+
+async fn validate_notification_config(
+    state: &AppState,
+    bucket: &str,
+    n: &Value,
+) -> Result<Value, String> {
+    let obj = n.as_object().ok_or("notification must be an object or null")?;
+    let target_type = obj
+        .get("type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("webhook")
+        .trim()
+        .to_ascii_lowercase();
+    let target_type = match target_type.as_str() {
+        "" | "webhook" | "http" | "https" => "webhook".to_string(),
+        "redis" => "redis".to_string(),
+        "log" => "log".to_string(),
+        other => return Err(format!("notification.type {} is not supported (webhook, redis, log)", other)),
+    };
+    let mut out = serde_json::Map::new();
+    out.insert("type".to_string(), json!(target_type));
+    if target_type == "webhook" {
+        let url = obj.get("url").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+        if !(url.starts_with("http://") || url.starts_with("https://")) {
+            return Err("notification.url must start with http:// or https://".to_string());
+        }
+        out.insert("url".to_string(), json!(url));
+    } else if target_type == "redis" {
+        let channel = obj.get("channel").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+        if channel.is_empty() {
+            return Err("notification.channel is required for redis targets".to_string());
+        }
+        out.insert("channel".to_string(), json!(channel));
+    }
+    let events = match obj.get("events") {
+        None | Some(Value::Null) => json!(["put", "delete"]),
+        Some(Value::Array(items)) => {
+            let mut list: Vec<String> = Vec::new();
+            for x in items {
+                let s = x.as_str().ok_or("notification.events must contain strings")?;
+                if !s.trim().is_empty() {
+                    list.push(s.trim().to_string());
+                }
+            }
+            if list.is_empty() {
+                json!(["put", "delete"])
+            } else {
+                json!(list)
+            }
+        }
+        Some(_) => return Err("notification.events must be an array".to_string()),
+    };
+    out.insert("events".to_string(), events);
+    for field in ["prefix", "suffix"] {
+        let v = match obj.get(field) {
+            None | Some(Value::Null) => String::new(),
+            Some(Value::String(s)) => s.clone(),
+            Some(_) => return Err(format!("notification.{} must be a string", field)),
+        };
+        out.insert(field.to_string(), json!(v));
+    }
+    if target_type == "webhook" {
+        let existing_secret = sqlx::query_scalar::<_, Option<Value>>(
+            "SELECT notification FROM buckets WHERE name=$1",
+        )
+        .bind(bucket)
+        .fetch_optional(&state.db)
+        .await
+        .ok()
+        .flatten()
+        .flatten()
+        .and_then(|v| v.get("secret_encrypted").and_then(|s| s.as_str()).map(|s| s.to_string()))
+        .unwrap_or_default();
+        let secret_encrypted = match obj.get("secret") {
+            None | Some(Value::Null) => existing_secret,
+            Some(Value::String(s)) if s.is_empty() => String::new(),
+            Some(Value::String(s)) => auth::encrypt_secret(&state.master_key, s),
+            Some(_) => return Err("notification.secret must be a string".to_string()),
+        };
+        if !secret_encrypted.is_empty() {
+            out.insert("secret_encrypted".to_string(), json!(secret_encrypted));
+        }
+    }
+    Ok(Value::Object(out))
 }
 
 fn validate_cors(v: &Value) -> Result<Value, String> {
@@ -3445,21 +4001,49 @@ pub async fn put_bucket_config(
             .bind(&inv).bind(&name).execute(&state.db).await { return db_err(e); }
     }
     if let Some(notif) = req.notification {
-        if let Some(n) = &notif {
-            let url = n.get("url").and_then(|v| v.as_str()).unwrap_or("");
-            if !(url.starts_with("http://") || url.starts_with("https://")) {
-                return err(StatusCode::BAD_REQUEST, "notification.url must start with http:// or https://");
-            }
-            for field in ["prefix", "suffix"] {
-                if let Some(v) = n.get(field) {
-                    if !v.is_string() {
-                        return err(StatusCode::BAD_REQUEST, &format!("notification.{} must be a string", field));
+        let stored = match notif {
+            None => None,
+            Some(n) => match validate_notification_config(&state, &name, &n).await {
+                Ok(v) => Some(v),
+                Err(msg) => return err(StatusCode::BAD_REQUEST, &msg),
+            },
+        };
+        if let Err(e) = sqlx::query("UPDATE buckets SET notification=$1 WHERE name=$2")
+            .bind(&stored).bind(&name).execute(&state.db).await { return db_err(e); }
+    }
+    if let Some(logging) = req.logging {
+        let stored = match logging {
+            None => None,
+            Some(cfg) => {
+                let enabled = cfg.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
+                let target = cfg.get("target_bucket").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+                let prefix = cfg.get("target_prefix").and_then(|v| v.as_str()).unwrap_or("").trim().trim_start_matches('/').to_string();
+                if prefix.contains("..") {
+                    return err(StatusCode::BAD_REQUEST, "logging.target_prefix must not contain ..");
+                }
+                if enabled {
+                    if target.is_empty() {
+                        return err(StatusCode::BAD_REQUEST, "logging.target_bucket is required when enabled");
+                    }
+                    match state.get_bucket(&target).await {
+                        Ok(Some(tb)) => {
+                            if !user.is_admin() && tb.owner_id != Some(user.id) {
+                                return err(StatusCode::BAD_REQUEST, "logging target bucket does not belong to you");
+                            }
+                        }
+                        Ok(None) => return err(StatusCode::BAD_REQUEST, "logging target bucket does not exist"),
+                        Err(e) => return db_err(e),
                     }
                 }
+                if enabled {
+                    Some(json!({"enabled": true, "target_bucket": target, "target_prefix": prefix}))
+                } else {
+                    None
+                }
             }
-        }
-        if let Err(e) = sqlx::query("UPDATE buckets SET notification=$1 WHERE name=$2")
-            .bind(&notif).bind(&name).execute(&state.db).await { return db_err(e); }
+        };
+        if let Err(e) = sqlx::query("UPDATE buckets SET logging=$1 WHERE name=$2")
+            .bind(&stored).bind(&name).execute(&state.db).await { return db_err(e); }
     }
     state.audit("bucket_config_update", &name, "");
     get_bucket_config(State(state), Extension(user), Path(name)).await
@@ -3541,6 +4125,11 @@ pub struct AuditQuery {
     limit: Option<i64>,
     offset: Option<i64>,
     action: Option<String>,
+    actor: Option<String>,
+    target: Option<String>,
+    q: Option<String>,
+    from: Option<String>,
+    to: Option<String>,
 }
 
 pub async fn list_audit(
@@ -3554,18 +4143,56 @@ pub async fn list_audit(
     let limit = q.limit.unwrap_or(50).clamp(1, 200);
     let offset = q.offset.unwrap_or(0).max(0);
     let action = q.action.filter(|a| !a.is_empty());
-    let total: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM audit_log WHERE ($1::text IS NULL OR action=$1)",
-    )
+    let actor = q.actor.filter(|a| !a.is_empty());
+    let target = q.target.filter(|a| !a.is_empty());
+    let keyword = q.q.filter(|a| !a.trim().is_empty()).map(|s| format!("%{}%", util::like_escape(s.trim())));
+    let from = match q.from.as_deref().filter(|s| !s.is_empty()) {
+        Some(raw) => match parse_time_param(raw) {
+            Some(t) => Some(t),
+            None => return err(StatusCode::BAD_REQUEST, "from must be RFC3339 or YYYY-MM-DD"),
+        },
+        None => None,
+    };
+    let to = match q.to.as_deref().filter(|s| !s.is_empty()) {
+        Some(raw) => match parse_time_param(raw) {
+            Some(t) => Some(t),
+            None => return err(StatusCode::BAD_REQUEST, "to must be RFC3339 or YYYY-MM-DD"),
+        },
+        None => None,
+    };
+    let filter = "($1::text IS NULL OR action=$1) \
+         AND ($2::text IS NULL OR actor ILIKE $2 ESCAPE '\\') \
+         AND ($3::text IS NULL OR target ILIKE $3 ESCAPE '\\') \
+         AND ($4::text IS NULL OR actor ILIKE $4 ESCAPE '\\' OR target ILIKE $4 ESCAPE '\\' \
+              OR detail ILIKE $4 ESCAPE '\\' OR ip ILIKE $4 ESCAPE '\\') \
+         AND ($5::timestamptz IS NULL OR created_at >= $5) \
+         AND ($6::timestamptz IS NULL OR created_at <= $6)";
+    let total: i64 = sqlx::query_scalar(&format!(
+        "SELECT count(*) FROM audit_log WHERE {}",
+        filter
+    ))
     .bind(&action)
+    .bind(&actor)
+    .bind(&target)
+    .bind(&keyword)
+    .bind(from)
+    .bind(to)
     .fetch_one(&state.db)
     .await
     .unwrap_or(0);
-    match sqlx::query(
+    match sqlx::query(&format!(
         "SELECT id,actor,action,target,ip,detail,created_at FROM audit_log \
-         WHERE ($1::text IS NULL OR action=$1) ORDER BY id DESC LIMIT $2 OFFSET $3",
-    )
-    .bind(&action).bind(limit).bind(offset)
+         WHERE {} ORDER BY id DESC LIMIT $7 OFFSET $8",
+        filter
+    ))
+    .bind(&action)
+    .bind(&actor)
+    .bind(&target)
+    .bind(&keyword)
+    .bind(from)
+    .bind(to)
+    .bind(limit)
+    .bind(offset)
     .fetch_all(&state.db)
     .await
     {
@@ -3585,6 +4212,40 @@ pub async fn list_audit(
     }
 }
 
+pub async fn audit_detail(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Path(id): Path<i64>,
+) -> Response {
+    if let Err(resp) = require_admin(&user) {
+        return resp;
+    }
+    match sqlx::query(
+        "SELECT id,actor,action,target,ip,detail,created_at FROM audit_log WHERE id=$1",
+    )
+    .bind(id)
+    .fetch_optional(&state.db)
+    .await
+    {
+        Ok(Some(r)) => {
+            let detail: String = r.get("detail");
+            let detail_json: Option<Value> = serde_json::from_str(&detail).ok();
+            ok(json!({
+                "id": r.get::<i64,_>("id"),
+                "actor": r.get::<String,_>("actor"),
+                "action": r.get::<String,_>("action"),
+                "target": r.get::<String,_>("target"),
+                "ip": r.get::<String,_>("ip"),
+                "detail": detail,
+                "detail_json": detail_json,
+                "created_at": util::iso8601(r.get("created_at")),
+            }))
+        }
+        Ok(None) => err(StatusCode::NOT_FOUND, "audit entry not found"),
+        Err(e) => db_err(e),
+    }
+}
+
 pub async fn export_config(
     State(state): State<AppState>,
     Extension(user): Extension<UserInfo>,
@@ -3594,7 +4255,7 @@ pub async fn export_config(
     }
     let buckets = sqlx::query(
         "SELECT b.name,b.versioning,b.policy,b.lifecycle,b.quota_bytes,b.quota_objects,b.cors, \
-                b.website,b.object_lock_days,b.encryption,b.replication,b.notification,b.inventory, \
+                b.website,b.object_lock_days,b.encryption,b.replication,b.notification,b.inventory,b.logging, \
                 coalesce(u.username,'') AS owner, b.created_at \
          FROM buckets b LEFT JOIN admin_users u ON u.id=b.owner_id ORDER BY b.name",
     )
@@ -3614,8 +4275,9 @@ pub async fn export_config(
             "object_lock_days": r.try_get::<Option<i32>,_>("object_lock_days").ok().flatten(),
             "encryption": r.try_get::<bool,_>("encryption").unwrap_or(false),
             "replication": r.try_get::<Option<Value>,_>("replication").ok().flatten(),
-            "notification": r.try_get::<Option<Value>,_>("notification").ok().flatten(),
+            "notification": sanitize_notification_output(r.try_get::<Option<Value>,_>("notification").ok().flatten()),
             "inventory": r.try_get::<Option<Value>,_>("inventory").ok().flatten(),
+            "logging": r.try_get::<Option<Value>,_>("logging").ok().flatten(),
             "created_at": util::iso8601(r.get("created_at")),
         })).collect::<Vec<_>>(),
         Err(e) => return db_err(e),
@@ -3659,6 +4321,368 @@ pub async fn export_config(
         .header(header::CONTENT_DISPOSITION, "attachment; filename=\"object-store-config.json\"")
         .body(Body::from(body.to_string()))
         .unwrap()
+}
+
+pub async fn import_config(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Err(resp) = require_admin(&user) {
+        return resp;
+    }
+    let dry_run = body.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(false);
+    let cfg = body.get("config").unwrap_or(&body);
+    if !cfg.is_object() || (cfg.get("settings").is_none() && cfg.get("buckets").is_none()) {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "import body must be an exported config JSON with settings/buckets",
+        );
+    }
+    let mut settings_applied = 0i64;
+    let mut buckets_created = 0i64;
+    let mut buckets_updated = 0i64;
+    let mut warnings: Vec<String> = Vec::new();
+    let mut errors: Vec<Value> = Vec::new();
+    let ignored_fields = vec![
+        "storage_prefix",
+        "read_only_mode",
+        "maintenance_mode",
+        "oidc_has_secret",
+        "ldap_has_password",
+        "external_backup_has_secret",
+        "alert_webhook_has_secret",
+    ];
+
+    if let Some(settings) = cfg.get("settings").and_then(|v| v.as_object()) {
+        let mut apply: Vec<(String, String)> = Vec::new();
+        let num_ranges: Vec<(&str, f64, f64)> = vec![
+            ("backup_interval_hours", 0.0, 8760.0),
+            ("backup_keep", 0.0, 1000.0),
+            ("alert_disk_pct", 0.0, 100.0),
+            ("alert_quota_pct", 0.0, 100.0),
+            ("upload_rate_mbps", 0.0, 100000.0),
+            ("download_rate_mbps", 0.0, 100000.0),
+            ("recycle_retention_days", 0.0, 3650.0),
+            ("integrity_interval_hours", 0.0, 8760.0),
+            ("external_backup_interval_hours", 0.0, 8760.0),
+            ("audit_retention_days", 0.0, 3650.0),
+            ("multipart_part_size_mb", 1.0, 1024.0),
+        ];
+        for (key, min, max) in num_ranges {
+            if let Some(v) = settings.get(key) {
+                match v.as_f64() {
+                    Some(n) if n >= min && n <= max => {
+                        let stored = if key == "backup_keep"
+                            || key == "recycle_retention_days"
+                            || key == "integrity_interval_hours"
+                            || key == "external_backup_interval_hours"
+                            || key == "audit_retention_days"
+                            || key == "backup_interval_hours"
+                            || key == "multipart_part_size_mb"
+                        {
+                            format!("{}", n as i64)
+                        } else {
+                            format!("{}", n)
+                        };
+                        apply.push((key.to_string(), stored));
+                        settings_applied += 1;
+                    }
+                    _ => warnings.push(format!("settings.{} out of range or invalid; skipped", key)),
+                }
+            }
+        }
+        let string_fields = [
+            "backup_target_bucket",
+            "alert_webhook_url",
+            "oidc_issuer",
+            "oidc_client_id",
+            "oidc_redirect_uri",
+            "oidc_admin_group",
+            "ldap_url",
+            "ldap_base_dn",
+            "ldap_bind_dn",
+            "ldap_user_attr",
+            "external_backup_endpoint",
+            "external_backup_bucket",
+            "external_backup_access_key",
+            "external_backup_prefix",
+            "external_backup_region",
+            "virtual_host_domain",
+        ];
+        for key in string_fields {
+            if let Some(v) = settings.get(key) {
+                let Some(s) = v.as_str() else {
+                    warnings.push(format!("settings.{} is not a string; skipped", key));
+                    continue;
+                };
+                let s = s.trim();
+                let lower = s.to_ascii_lowercase();
+                let mut bad = false;
+                match key {
+                    "backup_target_bucket" | "external_backup_bucket" => {
+                        if !s.is_empty() && !util::valid_bucket_name(s) {
+                            bad = true;
+                        }
+                    }
+                    "alert_webhook_url" => {
+                        if !s.is_empty()
+                            && !(lower.starts_with("http://") || lower.starts_with("https://"))
+                        {
+                            bad = true;
+                        }
+                    }
+                    "oidc_issuer" | "oidc_redirect_uri" | "external_backup_endpoint" => {
+                        if !s.is_empty()
+                            && !(lower.starts_with("http://") || lower.starts_with("https://"))
+                        {
+                            bad = true;
+                        }
+                    }
+                    "ldap_url" => {
+                        if !s.is_empty()
+                            && !(lower.starts_with("ldap://") || lower.starts_with("ldaps://"))
+                        {
+                            bad = true;
+                        }
+                    }
+                    "external_backup_prefix" => {
+                        if s.contains("..") {
+                            bad = true;
+                        }
+                    }
+                    "virtual_host_domain" => {
+                        let d = s.trim_start_matches('.').trim_end_matches('.');
+                        if !d.is_empty()
+                            && !(d.contains('.')
+                                && d.split('.').all(|seg| {
+                                    !seg.is_empty()
+                                        && seg.chars().all(|c| {
+                                            c.is_ascii_alphanumeric() || c == '-'
+                                        })
+                                }))
+                        {
+                            bad = true;
+                        }
+                    }
+                    _ => {}
+                }
+                if bad {
+                    warnings.push(format!("settings.{} invalid; skipped", key));
+                    continue;
+                }
+                let cleaned = if key == "external_backup_prefix" || key == "external_backup_endpoint" {
+                    s.trim_end_matches('/').trim_start_matches('/').to_string()
+                } else if key == "virtual_host_domain" {
+                    s.trim_start_matches('.').trim_end_matches('.').to_ascii_lowercase()
+                } else {
+                    s.to_string()
+                };
+                if key == "virtual_host_domain" {
+                    if !dry_run {
+                        if let Err(e) = state.set_setting(key, &cleaned).await {
+                            return db_err(e);
+                        }
+                        *state.virtual_host_domain.write().unwrap() = cleaned;
+                    }
+                } else {
+                    apply.push((key.to_string(), cleaned));
+                }
+                settings_applied += 1;
+            }
+        }
+        if !dry_run {
+            for (key, value) in &apply {
+                if let Err(e) = state.set_setting(key, value).await {
+                    return db_err(e);
+                }
+            }
+        }
+    }
+
+    if let Some(buckets) = cfg.get("buckets").and_then(|v| v.as_array()) {
+        let mut seen: Vec<String> = Vec::new();
+        for (idx, b) in buckets.iter().enumerate() {
+            let Some(name) = b.get("name").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
+                errors.push(json!({"index": idx, "error": "bucket name is required"}));
+                continue;
+            };
+            if !util::valid_bucket_name(name) {
+                errors.push(json!({"bucket": name, "error": "invalid bucket name"}));
+                continue;
+            }
+            if seen.contains(&name.to_string()) {
+                errors.push(json!({"bucket": name, "error": "duplicate bucket entry"}));
+                continue;
+            }
+            seen.push(name.to_string());
+            let existing = match state.get_bucket(name).await {
+                Ok(v) => v,
+                Err(e) => {
+                    errors.push(json!({"bucket": name, "error": format!("{}", e)}));
+                    continue;
+                }
+            };
+            let mut owner_id: Option<i32> = match b.get("owner").and_then(|v| v.as_str()) {
+                Some(owner) if !owner.is_empty() => sqlx::query_scalar::<_, i32>(
+                    "SELECT id FROM admin_users WHERE username=$1",
+                )
+                .bind(owner)
+                .fetch_optional(&state.db)
+                .await
+                .ok()
+                .flatten(),
+                _ => existing.as_ref().and_then(|e| e.owner_id),
+            };
+            if owner_id.is_none() && existing.is_none() && !dry_run {
+                owner_id = Some(user.id);
+            }
+            let existing_versioning = existing
+                .as_ref()
+                .map(|e| e.versioning.clone())
+                .unwrap_or_else(|| "disabled".to_string());
+            let versioning = b
+                .get("versioning")
+                .and_then(|v| v.as_str())
+                .filter(|v| *v == "enabled" || *v == "suspended")
+                .map(|v| v.to_string())
+                .unwrap_or(existing_versioning);
+            let quota_bytes = b.get("quota_bytes").and_then(|v| v.as_i64());
+            let quota_objects = b.get("quota_objects").and_then(|v| v.as_i64());
+            let object_lock_days = b
+                .get("object_lock_days")
+                .and_then(|v| v.as_i64())
+                .filter(|d| (1..=36500).contains(d))
+                .map(|d| d as i32);
+            let encryption = b.get("encryption").and_then(|v| v.as_bool()).unwrap_or(false);
+            let null_if_null = |key: &str| -> Option<Value> {
+                match b.get(key) {
+                    Some(v) if !v.is_null() => Some(v.clone()),
+                    _ => None,
+                }
+            };
+            let notification = null_if_null("notification").and_then(|mut n| {
+                if let Some(obj) = n.as_object_mut() {
+                    obj.remove("secret_encrypted");
+                    obj.remove("has_secret");
+                }
+                if n.get("type").and_then(|v| v.as_str()) == Some("webhook")
+                    && n.get("url").and_then(|v| v.as_str()).unwrap_or("").is_empty()
+                {
+                    None
+                } else {
+                    Some(n)
+                }
+            });
+            let lifecycle_clean: Option<Value> = match b.get("lifecycle").filter(|v| !v.is_null()) {
+                Some(lc) => match store::validate_lifecycle_rules(lc) {
+                    Ok(rules) if !rules.is_empty() => {
+                        Some(Value::Array(rules.iter().map(|r| r.to_json()).collect()))
+                    }
+                    Ok(_) => None,
+                    Err(msg) => {
+                        warnings.push(format!(
+                            "buckets.{} lifecycle invalid ({}); skipped",
+                            name, msg
+                        ));
+                        None
+                    }
+                },
+                None => None,
+            };
+            if b.get("notification")
+                .and_then(|n| n.get("has_secret"))
+                .and_then(|v| v.as_bool())
+                == Some(true)
+            {
+                warnings.push(format!(
+                    "buckets.{} notification webhook signing secret is never exported; re-enter it after import",
+                    name
+                ));
+            }
+            if !dry_run {
+                if existing.is_none() {
+                    if let Err(e) = sqlx::query(
+                        "INSERT INTO buckets(name,owner_id) VALUES($1,$2) ON CONFLICT(name) DO NOTHING",
+                    )
+                    .bind(name)
+                    .bind(owner_id)
+                    .execute(&state.db)
+                    .await
+                    {
+                        errors.push(json!({"bucket": name, "error": format!("{}", e)}));
+                        continue;
+                    }
+                }
+                if encryption {
+                    if let Err(e) = state.ensure_sse_key().await {
+                        errors.push(json!({"bucket": name, "error": format!("{}", e)}));
+                        continue;
+                    }
+                }
+                if let Err(e) = sqlx::query(
+                    "UPDATE buckets SET owner_id=coalesce($2,owner_id), versioning=$3, policy=$4, \
+                        lifecycle=$5, quota_bytes=$6, quota_objects=$7, cors=$8, website=$9, \
+                        object_lock_days=$10, encryption=$11, replication=$12, notification=$13, \
+                        inventory=$14, logging=$15 WHERE name=$1",
+                )
+                .bind(name)
+                .bind(owner_id)
+                .bind(&versioning)
+                .bind(null_if_null("policy"))
+                .bind(lifecycle_clean)
+                .bind(quota_bytes)
+                .bind(quota_objects)
+                .bind(null_if_null("cors"))
+                .bind(null_if_null("website"))
+                .bind(object_lock_days)
+                .bind(encryption)
+                .bind(null_if_null("replication"))
+                .bind(&notification)
+                .bind(null_if_null("inventory"))
+                .bind(null_if_null("logging"))
+                .execute(&state.db)
+                .await
+                {
+                    errors.push(json!({"bucket": name, "error": format!("{}", e)}));
+                    continue;
+                }
+            }
+            if existing.is_some() {
+                buckets_updated += 1;
+            } else {
+                buckets_created += 1;
+            }
+        }
+    }
+    if cfg.get("users").is_some() {
+        warnings.push("users are not modified by config import (passwords are never exported)".to_string());
+    }
+    if cfg.get("access_keys").is_some() {
+        warnings.push("access keys are not modified by config import (secrets are never exported)".to_string());
+    }
+    let summary = json!({
+        "dry_run": dry_run,
+        "settings_applied": settings_applied,
+        "buckets_created": buckets_created,
+        "buckets_updated": buckets_updated,
+        "warnings": warnings,
+        "errors": errors,
+        "ignored_fields": ignored_fields,
+    });
+    state.audit(
+        "config_import",
+        "system",
+        &format!(
+            "dry_run={} settings={} created={} updated={} errors={}",
+            dry_run,
+            settings_applied,
+            buckets_created,
+            buckets_updated,
+            summary["errors"].as_array().map(|a| a.len()).unwrap_or(0)
+        ),
+    );
+    ok(summary)
 }
 
 #[derive(Deserialize)]
@@ -4170,48 +5194,82 @@ pub async fn list_recycle(
 }
 
 #[derive(Deserialize)]
-pub struct RecycleReq {
+pub struct RecycleItemRef {
     bucket: String,
     key: String,
 }
 
-pub async fn restore_recycle(
-    State(state): State<AppState>,
-    Extension(user): Extension<UserInfo>,
-    Json(req): Json<RecycleReq>,
-) -> Response {
-    if req.key.is_empty() {
-        return err(StatusCode::BAD_REQUEST, "key is required");
+#[derive(Deserialize)]
+pub struct RecycleReq {
+    bucket: Option<String>,
+    key: Option<String>,
+    items: Option<Vec<RecycleItemRef>>,
+}
+
+impl RecycleReq {
+    fn into_items(self) -> Result<Vec<RecycleItemRef>, String> {
+        if let Some(items) = self.items {
+            if items.is_empty() || items.len() > 1000 {
+                return Err("items must contain 1-1000 entries".to_string());
+            }
+            if items.iter().any(|i| i.bucket.is_empty() || i.key.is_empty()) {
+                return Err("items entries require bucket and key".to_string());
+            }
+            return Ok(items);
+        }
+        let bucket = self.bucket.unwrap_or_default();
+        let key = self.key.unwrap_or_default();
+        if key.is_empty() || bucket.is_empty() {
+            return Err("key is required".to_string());
+        }
+        Ok(vec![RecycleItemRef { bucket, key }])
     }
-    if let Err(resp) =
-        authorize_bucket_action(&state, &user, &req.bucket, "s3:PutObject", Some(&req.key)).await
+}
+
+async fn restore_recycle_one(
+    state: &AppState,
+    user: &UserInfo,
+    bucket: &str,
+    key: &str,
+) -> Result<(), (StatusCode, String)> {
+    if authorize_bucket_action(state, user, bucket, "s3:PutObject", Some(key))
+        .await
+        .is_err()
     {
-        return resp;
+        return Err((StatusCode::FORBIDDEN, "access denied".to_string()));
     }
-    let ptr = match state.get_object_row(&req.bucket, &req.key).await {
+    let ptr = match state.get_object_row(bucket, key).await {
         Ok(Some(m)) if m.is_delete_marker => m,
-        Ok(_) => return err(StatusCode::NOT_FOUND, "deleted object not found in recycle bin"),
-        Err(e) => return db_err(e),
+        Ok(Some(_)) => {
+            return Err((
+                StatusCode::NOT_FOUND,
+                "deleted object not found in recycle bin".to_string(),
+            ))
+        }
+        Ok(None) => {
+            return Err((
+                StatusCode::NOT_FOUND,
+                "deleted object not found in recycle bin".to_string(),
+            ))
+        }
+        Err(e) => return Err((StatusCode::INTERNAL_SERVER_ERROR, format!("{}", e))),
     };
-    // There must be a live version underneath the marker to restore.
     let has_live: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM object_versions WHERE bucket=$1 AND key=$2 AND NOT is_delete_marker)",
     )
-    .bind(&req.bucket)
-    .bind(&req.key)
+    .bind(bucket)
+    .bind(key)
     .fetch_one(&state.db)
     .await
     .unwrap_or(false);
     if !has_live {
-        return err(StatusCode::NOT_FOUND, "no previous version to restore");
+        return Err((StatusCode::NOT_FOUND, "no previous version to restore".to_string()));
     }
-    // Removing the delete-marker version makes the previous version the
-    // current pointer again (delete_version falls back to it).
     let result = match &ptr.version_id {
-        Some(vid) => state.delete_version(&req.bucket, &req.key, vid).await.map(|_| ()),
+        Some(vid) => state.delete_version(bucket, key, vid).await.map(|_| ()),
         None => sqlx::query("DELETE FROM objects WHERE bucket=$1 AND key=$2")
-            .bind(&req.bucket)
-            .bind(&req.key)
+            .bind(bucket)
+            .bind(key)
             .execute(&state.db)
             .await
             .map(|_| ())
@@ -4219,12 +5277,86 @@ pub async fn restore_recycle(
     };
     match result {
         Ok(()) => {
-            state.invalidate_object(&req.bucket, &req.key).await;
-            state.audit("recycle_restore", &format!("{}/{}", req.bucket, req.key), "");
-            ok(json!({}))
+            state.invalidate_object(bucket, key).await;
+            state.audit("recycle_restore", &format!("{}/{}", bucket, key), "");
+            Ok(())
         }
-        Err(e) => any_err(e),
+        Err(e) => Err((StatusCode::BAD_REQUEST, format!("{}", e))),
     }
+}
+
+async fn purge_recycle_one(
+    state: &AppState,
+    user: &UserInfo,
+    bucket: &str,
+    key: &str,
+) -> Result<(), (StatusCode, String)> {
+    if authorize_bucket_action(state, user, bucket, "s3:DeleteObject", Some(key))
+        .await
+        .is_err()
+    {
+        return Err((StatusCode::FORBIDDEN, "access denied".to_string()));
+    }
+    match state.get_object_row(bucket, key).await {
+        Ok(Some(m)) if m.is_delete_marker => {}
+        Ok(Some(_)) => {
+            return Err((
+                StatusCode::CONFLICT,
+                "object is not deleted; delete it before purging".to_string(),
+            ))
+        }
+        Ok(None) => {
+            return Err((
+                StatusCode::NOT_FOUND,
+                "deleted object not found in recycle bin".to_string(),
+            ))
+        }
+        Err(e) => return Err((StatusCode::INTERNAL_SERVER_ERROR, format!("{}", e))),
+    }
+    match state.purge_object(bucket, key).await {
+        Ok(_) => {
+            state.audit("recycle_purge", &format!("{}/{}", bucket, key), "");
+            Ok(())
+        }
+        Err(e) => Err((StatusCode::BAD_REQUEST, format!("{}", e))),
+    }
+}
+
+pub async fn restore_recycle(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Json(req): Json<RecycleReq>,
+) -> Response {
+    let batch = req.items.is_some();
+    let items = match req.into_items() {
+        Ok(i) => i,
+        Err(msg) => return err(StatusCode::BAD_REQUEST, &msg),
+    };
+    if !batch {
+        let item = &items[0];
+        return match restore_recycle_one(&state, &user, &item.bucket, &item.key).await {
+            Ok(()) => ok(json!({})),
+            Err((status, msg)) => err(status, &msg),
+        };
+    }
+    let mut restored = 0i64;
+    let mut errors: Vec<Value> = Vec::new();
+    for item in &items {
+        match restore_recycle_one(&state, &user, &item.bucket, &item.key).await {
+            Ok(()) => restored += 1,
+            Err((_, msg)) => {
+                if errors.len() < 100 {
+                    errors.push(json!({"bucket": item.bucket, "key": item.key, "error": msg}));
+                }
+            }
+        }
+    }
+    state.audit(
+        "recycle_batch_restore",
+        "recycle",
+        &format!("{} restored, {} errors", restored, errors.len()),
+    );
+    ok(json!({"restored": restored, "errors": errors}))
 }
 
 pub async fn purge_recycle(
@@ -4232,36 +5364,95 @@ pub async fn purge_recycle(
     Extension(user): Extension<UserInfo>,
     Json(req): Json<RecycleReq>,
 ) -> Response {
-    if req.key.is_empty() {
-        return err(StatusCode::BAD_REQUEST, "key is required");
+    let batch = req.items.is_some();
+    let items = match req.into_items() {
+        Ok(i) => i,
+        Err(msg) => return err(StatusCode::BAD_REQUEST, &msg),
+    };
+    if !batch {
+        let item = &items[0];
+        return match purge_recycle_one(&state, &user, &item.bucket, &item.key).await {
+            Ok(()) => ok(json!({})),
+            Err((status, msg)) => err(status, &msg),
+        };
     }
-    if let Err(resp) = authorize_bucket_action(
-        &state,
-        &user,
-        &req.bucket,
-        "s3:DeleteObject",
-        Some(&req.key),
+    let mut purged = 0i64;
+    let mut errors: Vec<Value> = Vec::new();
+    for item in &items {
+        match purge_recycle_one(&state, &user, &item.bucket, &item.key).await {
+            Ok(()) => purged += 1,
+            Err((_, msg)) => {
+                if errors.len() < 100 {
+                    errors.push(json!({"bucket": item.bucket, "key": item.key, "error": msg}));
+                }
+            }
+        }
+    }
+    state.audit(
+        "recycle_batch_purge",
+        "recycle",
+        &format!("{} purged, {} errors", purged, errors.len()),
+    );
+    ok(json!({"purged": purged, "errors": errors}))
+}
+
+#[derive(Deserialize, Default)]
+pub struct EmptyRecycleReq {
+    #[serde(default)]
+    bucket: Option<String>,
+}
+
+pub async fn empty_recycle(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Json(req): Json<EmptyRecycleReq>,
+) -> Response {
+    let bucket_filter = req.bucket.filter(|b| !b.is_empty());
+    let allowed = iam_allowed_buckets(&state, &user).await;
+    let rows = match sqlx::query(
+        "SELECT o.bucket,o.key FROM objects o JOIN buckets b ON b.name=o.bucket \
+         WHERE o.is_delete_marker AND ($1 OR b.owner_id=$2) \
+           AND ($3::text IS NULL OR o.bucket=$3) \
+           AND ($4::text[] IS NULL OR o.bucket = ANY($4)) \
+         ORDER BY o.bucket, o.key",
     )
+    .bind(user.is_admin())
+    .bind(user.id)
+    .bind(&bucket_filter)
+    .bind(&allowed)
+    .fetch_all(&state.db)
     .await
     {
-        return resp;
-    }
-    match state.get_object_row(&req.bucket, &req.key).await {
-        Ok(Some(m)) if m.is_delete_marker => {}
-        Ok(Some(_)) => {
-            return err(StatusCode::CONFLICT, "object is not deleted; delete it before purging")
-        }
-        Ok(None) => return err(StatusCode::NOT_FOUND, "deleted object not found in recycle bin"),
+        Ok(r) => r,
         Err(e) => return db_err(e),
-    }
-    // purge_object refuses when any version is under retention/legal hold.
-    match state.purge_object(&req.bucket, &req.key).await {
-        Ok(_) => {
-            state.audit("recycle_purge", &format!("{}/{}", req.bucket, req.key), "");
-            ok(json!({}))
+    };
+    let total = rows.len() as i64;
+    let mut purged = 0i64;
+    let mut errors: Vec<Value> = Vec::new();
+    for r in rows {
+        let bucket: String = r.get("bucket");
+        let key: String = r.get("key");
+        if !user.is_admin() && !policy_allows(&user, "s3:DeleteObject", &bucket, Some(&key)) {
+            if errors.len() < 100 {
+                errors.push(json!({"bucket": bucket, "key": key, "error": "Access Denied by IAM user policy"}));
+            }
+            continue;
         }
-        Err(e) => any_err(e),
+        match state.purge_object(&bucket, &key).await {
+            Ok(_) => purged += 1,
+            Err(e) => {
+                if errors.len() < 100 {
+                    errors.push(json!({"bucket": bucket, "key": key, "error": format!("{}", e)}));
+                }
+            }
+        }
     }
+    state.audit(
+        "recycle_empty",
+        "recycle",
+        &format!("{} purged, {} errors", purged, errors.len()),
+    );
+    ok(json!({"purged": purged, "total": total, "errors": errors}))
 }
 
 // ----- 3. presigned link management -----
@@ -4301,7 +5492,9 @@ pub async fn list_presigned_links(
         Err(e) => return db_err(e),
     };
     match sqlx::query(
-        "SELECT id,bucket,key,expires_at,created_by,revoked,created_at FROM presigned_links \
+        "SELECT id,bucket,key,expires_at,created_by,revoked,created_at,password_hash, \
+                max_downloads,download_count,note,last_download_at \
+         FROM presigned_links \
          WHERE $1 OR created_by=$2 ORDER BY id DESC LIMIT $3 OFFSET $4",
     )
     .bind(user.is_admin())
@@ -4317,6 +5510,7 @@ pub async fn list_presigned_links(
                 let bucket: String = r.get("bucket");
                 let key: String = r.get("key");
                 let expires_at: chrono::DateTime<chrono::Utc> = r.get("expires_at");
+                let password_hash: String = r.try_get("password_hash").unwrap_or_default();
                 json!({
                     "id": id,
                     "bucket": bucket,
@@ -4326,6 +5520,11 @@ pub async fn list_presigned_links(
                     "revoked": r.get::<bool,_>("revoked"),
                     "created_at": util::iso8601(r.get("created_at")),
                     "url": presigned_url(&state, &bucket, &key, expires_at.timestamp(), id),
+                    "has_password": !password_hash.is_empty(),
+                    "max_downloads": r.try_get::<Option<i64>,_>("max_downloads").ok().flatten(),
+                    "download_count": r.try_get::<i64,_>("download_count").unwrap_or(0),
+                    "note": r.try_get::<String,_>("note").unwrap_or_default(),
+                    "last_download_at": r.try_get::<Option<chrono::DateTime<chrono::Utc>>,_>("last_download_at").ok().flatten().map(util::iso8601),
                 })
             }).collect::<Vec<_>>(),
             "total": total,
@@ -5132,10 +6331,15 @@ pub async fn put_storage_class(
     if req.key.is_empty() {
         return err(StatusCode::BAD_REQUEST, "key is required");
     }
-    let class = req.storage_class.to_ascii_uppercase();
-    if class != "STANDARD" && class != "GLACIER" {
-        return err(StatusCode::BAD_REQUEST, "storage_class must be STANDARD or GLACIER");
-    }
+    let class = match store::normalize_storage_class(&req.storage_class) {
+        Some(c) => c,
+        None => {
+            return err(
+                StatusCode::BAD_REQUEST,
+                "storage_class must be STANDARD, STANDARD_IA, ONEZONE_IA, GLACIER_IR, GLACIER or DEEP_ARCHIVE",
+            )
+        }
+    };
     if let Err(resp) =
         authorize_bucket_action(&state, &user, &name, "s3:PutObject", Some(&req.key)).await
     {
@@ -5146,7 +6350,7 @@ pub async fn put_storage_class(
         Ok(_) => return err(StatusCode::NOT_FOUND, "object not found"),
         Err(e) => return db_err(e),
     }
-    let clear_restore = class == "STANDARD";
+    let clear_restore = !store::is_archived_storage_class(&class);
     if let Err(e) = sqlx::query(
         "UPDATE objects SET storage_class=$1, restore_until=CASE WHEN $2 THEN NULL ELSE restore_until END \
          WHERE bucket=$3 AND key=$4",
@@ -5437,6 +6641,9 @@ pub async fn run_inventory_due(state: &AppState) {
 pub struct SelectReq {
     key: String,
     sql: String,
+    delimiter: Option<String>,
+    header: Option<bool>,
+    format: Option<String>,
 }
 
 pub async fn select_object(
@@ -5468,7 +6675,17 @@ pub async fn select_object(
         Ok(d) => d,
         Err(e) => return any_err(e),
     };
-    match store::execute_select(&data, &meta.key, &meta.content_type, &req.sql) {
+    let delimiter = req.delimiter.as_deref().and_then(|s| match s {
+        "\\t" => Some('\t'),
+        "\\n" => Some('\n'),
+        _ => s.chars().next(),
+    });
+    let opts = store::SelectOptions {
+        delimiter,
+        header: req.header,
+        format: req.format.clone(),
+    };
+    match store::execute_select_with(&data, &meta.key, &meta.content_type, &req.sql, &opts) {
         Ok(result) => {
             state.audit(
                 "object_select",
@@ -5602,7 +6819,7 @@ pub async fn do_backup(state: &AppState) -> Result<Value, String> {
     // Config export (same content as /api/admin/export, no secrets).
     let buckets = sqlx::query(
         "SELECT b.name,b.versioning,b.policy,b.lifecycle,b.quota_bytes,b.quota_objects,b.cors, \
-                b.website,b.object_lock_days,b.encryption,b.replication,b.notification,b.inventory, \
+                b.website,b.object_lock_days,b.encryption,b.replication,b.notification,b.inventory,b.logging, \
                 coalesce(u.username,'') AS owner, b.created_at \
          FROM buckets b LEFT JOIN admin_users u ON u.id=b.owner_id ORDER BY b.name",
     )
@@ -5626,8 +6843,9 @@ pub async fn do_backup(state: &AppState) -> Result<Value, String> {
             "object_lock_days": r.try_get::<Option<i32>,_>("object_lock_days").ok().flatten(),
             "encryption": r.try_get::<bool,_>("encryption").unwrap_or(false),
             "replication": r.try_get::<Option<Value>,_>("replication").ok().flatten(),
-            "notification": r.try_get::<Option<Value>,_>("notification").ok().flatten(),
+            "notification": sanitize_notification_output(r.try_get::<Option<Value>,_>("notification").ok().flatten()),
             "inventory": r.try_get::<Option<Value>,_>("inventory").ok().flatten(),
+            "logging": r.try_get::<Option<Value>,_>("logging").ok().flatten(),
             "created_at": util::iso8601(r.get("created_at")),
         })).collect::<Vec<_>>(),
         "users": sqlx::query("SELECT username,role,disabled,totp_enabled,created_at,policy FROM admin_users ORDER BY id")
@@ -5732,10 +6950,14 @@ pub async fn run_backup(
     }
     match do_backup(&state).await {
         Ok(v) => {
+            store::record_backup_run(&state, "local_backup", "ok", &v, "").await;
             state.audit("backup_run", "system", &format!("{}", v));
             ok(v)
         }
-        Err(msg) => err(StatusCode::BAD_REQUEST, &msg),
+        Err(msg) => {
+            store::record_backup_run(&state, "local_backup", "failed", &json!({}), &msg).await;
+            err(StatusCode::BAD_REQUEST, &msg)
+        }
     }
 }
 
@@ -5755,14 +6977,29 @@ pub async fn run_backup_due(state: &AppState) {
         return;
     }
     match do_backup(state).await {
-        Ok(v) => eprintln!("scheduled backup done: {}", v),
-        Err(e) => eprintln!("scheduled backup failed: {}", e),
+        Ok(v) => {
+            store::record_backup_run(state, "local_backup", "ok", &v, "").await;
+            eprintln!("scheduled backup done: {}", v);
+        }
+        Err(e) => {
+            store::record_backup_run(state, "local_backup", "failed", &json!({}), &e).await;
+            eprintln!("scheduled backup failed: {}", e);
+        }
     }
 }
 
 // ----- 15. alerts -----
 
 pub async fn check_alerts(state: &AppState) -> Value {
+    let alert_secret_stored = state
+        .get_setting("alert_webhook_secret")
+        .await
+        .unwrap_or_default();
+    let alert_secret = if alert_secret_stored.is_empty() {
+        None
+    } else {
+        auth::decrypt_secret(&state.master_key, &alert_secret_stored)
+    };
     let disk = store::disk_usage(&state.data_dir)
         .or_else(|| store::disk_usage(std::path::Path::new(&state.storage_prefix())));
     let disk_pct = disk.map(|(pct, _, _)| (pct * 10.0).round() / 10.0);
@@ -5836,23 +7073,11 @@ pub async fn check_alerts(state: &AppState) -> Value {
                 "quota_pct": alert.get("quota_pct").cloned().unwrap_or(Value::Null),
                 "time": util::iso8601(chrono::Utc::now()),
             });
-            let sent = async {
-                let client = reqwest::Client::builder()
-                    .timeout(std::time::Duration::from_secs(10))
-                    .build()
-                    .map_err(|e| format!("{}", e))?;
-                let resp = client
-                    .post(&webhook)
-                    .json(&payload)
-                    .send()
-                    .await
-                    .map_err(|e| format!("{}", e))?;
-                if resp.status().is_success() {
-                    Ok::<(), String>(())
-                } else {
-                    Err(format!("webhook HTTP {}", resp.status()))
-                }
-            }
+            let sent = AppState::deliver_notification_signed(
+                &webhook,
+                &payload,
+                alert_secret.as_deref(),
+            )
             .await;
             match sent {
                 Ok(()) => {
@@ -21465,6 +22690,393 @@ const OPENAPI_JSON: &str = r##"{
           },
           "tags": [
             "系统"
+          ]
+        }
+      },
+      "/api/admin/metrics/overview": {
+        "get": {
+          "summary": "请求监控概览",
+          "description": "返回最近 N 分钟请求量、5xx/4xx 错误数与平均/最大延迟时间序列，以及最近 5 分钟窗口的 QPS、错误率、平均延迟和进程累计统计（管理员）。",
+          "parameters": [
+            {
+              "name": "minutes",
+              "in": "query",
+              "required": false,
+              "description": "回溯分钟数，默认 60，范围 5-360"
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "成功信封，data 含 series/qps/error_rate/avg_latency_ms/requests_total 等"
+            },
+            "401": {
+              "description": "未登录或 session 失效"
+            },
+            "403": {
+              "description": "需要管理员"
+            }
+          },
+          "tags": [
+            "系统"
+          ]
+        }
+      },
+      "/api/admin/audit/{id}": {
+        "get": {
+          "summary": "审计日志详情",
+          "description": "按 id 返回单条审计记录；detail 若为 JSON 会在 detail_json 中结构化返回。",
+          "parameters": [
+            {
+              "name": "id",
+              "in": "path",
+              "required": true,
+              "description": "审计日志 ID"
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "成功信封"
+            },
+            "401": {
+              "description": "未登录或 session 失效"
+            },
+            "403": {
+              "description": "需要管理员"
+            },
+            "404": {
+              "description": "记录不存在"
+            }
+          },
+          "tags": [
+            "系统"
+          ]
+        }
+      },
+      "/api/admin/import": {
+        "post": {
+          "summary": "导入配置（恢复/演练）",
+          "description": "从导出的配置 JSON 恢复系统设置与存储桶配置；支持 dry_run 预览。不会修改用户密码、访问密钥或对象数据，storage_prefix 与服务模式字段会被忽略。",
+          "requestBody": {
+            "required": true,
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "导出配置 JSON，可附加 dry_run 布尔字段"
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "description": "成功信封，data 含 settings_applied/buckets_created/buckets_updated/warnings/errors"
+            },
+            "400": {
+              "description": "配置格式错误"
+            },
+            "401": {
+              "description": "未登录或 session 失效"
+            },
+            "403": {
+              "description": "需要管理员"
+            }
+          },
+          "tags": [
+            "系统"
+          ]
+        }
+      },
+      "/api/admin/backup/runs": {
+        "get": {
+          "summary": "备份任务历史",
+          "description": "分页列出本地备份、外部备份与备份校验（恢复演练）记录。",
+          "parameters": [
+            {
+              "name": "limit",
+              "in": "query",
+              "required": false
+            },
+            {
+              "name": "offset",
+              "in": "query",
+              "required": false
+            },
+            {
+              "name": "kind",
+              "in": "query",
+              "required": false,
+              "description": "local_backup / external_backup / verify"
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "分页信封"
+            },
+            "401": {
+              "description": "未登录或 session 失效"
+            },
+            "403": {
+              "description": "需要管理员"
+            }
+          },
+          "tags": [
+            "系统"
+          ]
+        }
+      },
+      "/api/admin/backup/verify": {
+        "post": {
+          "summary": "备份校验与恢复演练",
+          "description": "校验最新（或指定）本地备份 ZIP 的完整性与 config.json，并与当前桶配置对比输出漂移（不修改线上配置），结果写入备份历史。",
+          "requestBody": {
+            "required": false,
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "source": {
+                      "type": "string",
+                      "description": "固定 local"
+                    },
+                    "bucket": {
+                      "type": "string"
+                    },
+                    "key": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "description": "成功信封，data 含 ok/entries/config_ok/drift/missing_buckets/errors"
+            },
+            "400": {
+              "description": "参数或未找到归档"
+            },
+            "401": {
+              "description": "未登录或 session 失效"
+            },
+            "403": {
+              "description": "需要管理员"
+            }
+          },
+          "tags": [
+            "系统"
+          ]
+        }
+      },
+      "/api/admin/notifications/stats": {
+        "get": {
+          "summary": "通知投递统计",
+          "description": "返回通知重试队列的 pending/done/failed 数量、失败率、平均尝试次数与最近失败记录。",
+          "responses": {
+            "200": {
+              "description": "成功信封"
+            },
+            "401": {
+              "description": "未登录或 session 失效"
+            },
+            "403": {
+              "description": "需要管理员"
+            }
+          },
+          "tags": [
+            "系统"
+          ]
+        }
+      },
+      "/api/batch-jobs/{id}/cancel": {
+        "post": {
+          "summary": "取消批量任务",
+          "description": "协作式取消正在执行或排队的批量任务；任务会在当前对象处理完成后停止并标记 cancelled。已结束任务返回 409。",
+          "parameters": [
+            {
+              "name": "id",
+              "in": "path",
+              "required": true,
+              "description": "批量任务 ID"
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "成功信封，返回更新后的任务"
+            },
+            "401": {
+              "description": "未登录或 session 失效"
+            },
+            "404": {
+              "description": "任务不存在"
+            },
+            "409": {
+              "description": "任务已结束"
+            }
+          },
+          "tags": [
+            "批量任务"
+          ]
+        }
+      },
+      "/api/batch-jobs/{id}/retry": {
+        "post": {
+          "summary": "重试批量任务",
+          "description": "以原任务参数创建一个新的批量任务（适用于 failed / completed_with_errors / cancelled），返回新任务 id。",
+          "parameters": [
+            {
+              "name": "id",
+              "in": "path",
+              "required": true,
+              "description": "批量任务 ID"
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "成功信封，返回新任务信息"
+            },
+            "401": {
+              "description": "未登录或 session 失效"
+            },
+            "404": {
+              "description": "任务不存在"
+            },
+            "409": {
+              "description": "任务仍在运行"
+            }
+          },
+          "tags": [
+            "批量任务"
+          ]
+        }
+      },
+      "/api/recycle/empty": {
+        "post": {
+          "summary": "清空回收站",
+          "description": "彻底删除当前用户有权管理的回收站对象（可选 body.bucket 限定存储桶）。",
+          "requestBody": {
+            "required": false,
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "bucket": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "description": "成功信封，data 含 purged/total/errors"
+            },
+            "401": {
+              "description": "未登录或 session 失效"
+            }
+          },
+          "tags": [
+            "存储"
+          ]
+        }
+      },
+      "/api/buckets/{name}/versions/batch-restore": {
+        "post": {
+          "summary": "批量恢复历史版本",
+          "description": "将多个对象版本批量恢复为当前对象（每个恢复会按版本控制语义写入新版本）。",
+          "parameters": [
+            {
+              "name": "name",
+              "in": "path",
+              "required": true,
+              "description": "存储桶名"
+            }
+          ],
+          "requestBody": {
+            "required": true,
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "key": {
+                            "type": "string"
+                          },
+                          "version_id": {
+                            "type": "string"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "description": "成功信封，data 含 restored/errors/total"
+            },
+            "400": {
+              "description": "参数错误"
+            },
+            "401": {
+              "description": "未登录或 session 失效"
+            }
+          },
+          "tags": [
+            "存储"
+          ]
+        }
+      },
+      "/api/buckets/{name}/versions/compare": {
+        "get": {
+          "summary": "对比两个历史版本",
+          "description": "返回两个版本的元数据差异与内容差异（文本版本输出行级 diff，二进制/超大/未解冻版本仅返回摘要）。",
+          "parameters": [
+            {
+              "name": "name",
+              "in": "path",
+              "required": true,
+              "description": "存储桶名"
+            },
+            {
+              "name": "key",
+              "in": "query",
+              "required": true
+            },
+            {
+              "name": "v1",
+              "in": "query",
+              "required": true
+            },
+            {
+              "name": "v2",
+              "in": "query",
+              "required": true
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "成功信封，data 含 v1/v2/changes/content"
+            },
+            "401": {
+              "description": "未登录或 session 失效"
+            },
+            "404": {
+              "description": "版本不存在"
+            }
+          },
+          "tags": [
+            "存储"
           ]
         }
       },

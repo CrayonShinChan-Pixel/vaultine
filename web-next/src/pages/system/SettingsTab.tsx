@@ -13,6 +13,7 @@ export function SettingsTab() {
   const [oidcSecret, setOidcSecret] = React.useState("")
   const [externalSecret, setExternalSecret] = React.useState("")
   const [ldapPassword, setLdapPassword] = React.useState("")
+  const [alertSecret, setAlertSecret] = React.useState("")
   const [saving, setSaving] = React.useState(false)
 
   React.useEffect(() => {
@@ -22,7 +23,7 @@ export function SettingsTab() {
   if (settings.initialLoading || !form) return <LoadingRows rows={6} />
   if (settings.error) return <ErrorState error={settings.error} onRetry={settings.reload} />
 
-  const save = async (patch: Partial<SystemSettings>) => {
+  const save = async (patch: Partial<SystemSettings> & Record<string, unknown>) => {
     setSaving(true)
     try {
       await admin.saveSettings(patch)
@@ -30,6 +31,7 @@ export function SettingsTab() {
       setOidcSecret("")
       setExternalSecret("")
       setLdapPassword("")
+      setAlertSecret("")
       settings.reload()
     } catch (e) {
       toast.error(e instanceof Error ? e.message : "保存失败")
@@ -98,7 +100,7 @@ export function SettingsTab() {
         </div>
       </Panel>
 
-      <Panel title="自动备份与告警">
+      <Panel title="备份策略与告警规则">
         <div className="flex flex-col gap-3">
           <FormInput
             label="备份间隔（小时，0 = 关闭）"
@@ -124,8 +126,30 @@ export function SettingsTab() {
             label="告警 Webhook"
             value={form.alert_webhook_url}
             onChange={(v) => setForm({ ...form, alert_webhook_url: v })}
+            placeholder="https://example.com/hook"
             className="font-mono text-xs"
           />
+          <FormInput
+            label="Webhook 签名密钥（可选）"
+            value={alertSecret}
+            onChange={setAlertSecret}
+            type="password"
+            placeholder={form.alert_webhook_has_secret ? "已配置，留空则不修改" : "未配置（不签名）"}
+          />
+          <div className="flex flex-wrap items-center gap-2 text-[10.5px] leading-5 text-[var(--ink-3)]">
+            <span>启用后请求头附带 X-Vaultine-Signature: sha256=&lt;HMAC-SHA256(secret, body)&gt; 与 X-Vaultine-Timestamp。</span>
+            {form.alert_webhook_has_secret ? (
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                disabled={saving}
+                onClick={() => void save({ alert_webhook_secret: "" })}
+              >
+                清除签名密钥
+              </Button>
+            ) : null}
+          </div>
           <div className="grid grid-cols-2 gap-2">
             <FormInput
               label="磁盘阈值（%）"
@@ -179,6 +203,7 @@ export function SettingsTab() {
                 recycle_retention_days: form.recycle_retention_days,
                 integrity_interval_hours: form.integrity_interval_hours,
                 audit_retention_days: form.audit_retention_days,
+                ...(alertSecret ? { alert_webhook_secret: alertSecret } : {}),
               })
             }
           >

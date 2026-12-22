@@ -37,7 +37,7 @@ import { Switch } from "@/components/ui/switch"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { Textarea } from "@/components/ui/textarea"
 import { useAsync } from "@/hooks/use-async"
-import { buckets as bucketApi, type BucketConfig, type LifecycleRule } from "@/lib/api"
+import { buckets as bucketApi, type BucketConfig, type LifecycleRule, type LifecycleTransition } from "@/lib/api"
 import { formatBytes, formatDateTime, formatNumber } from "@/lib/format"
 
 export function BucketSettingsPage() {
@@ -364,6 +364,22 @@ function PolicyTab({ bucket }: { bucket: string }) {
 
 /* ───────────────────────── 生命周期 ───────────────────────── */
 
+const TRANSITION_CLASSES = [
+  { value: "STANDARD_IA", label: "标准不频繁访问（STANDARD_IA）" },
+  { value: "ONEZONE_IA", label: "单区不频繁访问（ONEZONE_IA）" },
+  { value: "GLACIER_IR", label: "归档即时检索（GLACIER_IR）" },
+  { value: "GLACIER", label: "归档（GLACIER）" },
+  { value: "DEEP_ARCHIVE", label: "深度归档（DEEP_ARCHIVE）" },
+]
+
+function normalizeTransitions(rule: LifecycleRule): LifecycleTransition[] {
+  if (rule.transitions && rule.transitions.length > 0) return rule.transitions
+  if (rule.transition_days && rule.transition_days > 0) {
+    return [{ days: Number(rule.transition_days), storage_class: "GLACIER" }]
+  }
+  return []
+}
+
 const EMPTY_RULE: LifecycleRule = {
   prefix: "",
   expire_days: 0,
@@ -371,6 +387,7 @@ const EMPTY_RULE: LifecycleRule = {
   abort_multipart_days: 0,
   noncurrent_expire_days: 0,
   transition_days: 0,
+  transitions: [],
   tag_key: null,
   tag_value: null,
 }
@@ -381,25 +398,65 @@ function LifecycleTab({ bucket }: { bucket: string }) {
   const [saving, setSaving] = React.useState(false)
 
   React.useEffect(() => {
-    setRules(lc.data?.rules ?? [])
+    setRules(
+      (lc.data?.rules ?? []).map((r) => ({
+        ...r,
+        transitions: normalizeTransitions(r),
+      })),
+    )
   }, [lc.data])
 
   const update = (i: number, patch: Partial<LifecycleRule>) =>
     setRules((prev) => prev.map((r, j) => (j === i ? { ...r, ...patch } : r)))
+
+  const updateTransition = (i: number, ti: number, patch: Partial<LifecycleTransition>) =>
+    setRules((prev) =>
+      prev.map((r, j) =>
+        j === i
+          ? {
+              ...r,
+              transitions: (r.transitions ?? []).map((t, tj) => (tj === ti ? { ...t, ...patch } : t)),
+            }
+          : r,
+      ),
+    )
+
+  const addTransition = (i: number) =>
+    setRules((prev) =>
+      prev.map((r, j) =>
+        j === i
+          ? { ...r, transitions: [...(r.transitions ?? []), { days: 30, storage_class: "GLACIER" }] }
+          : r,
+      ),
+    )
+
+  const removeTransition = (i: number, ti: number) =>
+    setRules((prev) =>
+      prev.map((r, j) =>
+        j === i ? { ...r, transitions: (r.transitions ?? []).filter((_, tj) => tj !== ti) } : r,
+      ),
+    )
 
   const save = async () => {
     setSaving(true)
     try {
       await bucketApi.setLifecycle(
         bucket,
-        rules.map((r) => ({
-          ...r,
-          expire_days: Number(r.expire_days) || 0,
-          abort_multipart_days: Number(r.abort_multipart_days) || 0,
-          noncurrent_expire_days: Number(r.noncurrent_expire_days) || 0,
-          transition_days: Number(r.transition_days) || 0,
-          expire_date: r.expire_date || null,
-        })),
+        rules.map((r) => {
+          const transitions = (r.transitions ?? [])
+            .map((t) => ({ days: Number(t.days) || 0, storage_class: t.storage_class }))
+            .filter((t) => t.days > 0)
+          const glacier = transitions.find((t) => t.storage_class === "GLACIER")
+          return {
+            ...r,
+            expire_days: Number(r.expire_days) || 0,
+            abort_multipart_days: Number(r.abort_multipart_days) || 0,
+            noncurrent_expire_days: Number(r.noncurrent_expire_days) || 0,
+            transition_days: glacier?.days ?? 0,
+            transitions,
+            expire_date: r.expire_date || null,
+          }
+        }),
       )
       toast.success("生命周期规则已保存")
       lc.reload()
@@ -417,7 +474,7 @@ function LifecycleTab({ bucket }: { bucket: string }) {
     <div className="flex flex-col gap-3">
       <SectionTitle
         title="生命周期规则"
-        description="后台按小时自动执行过期清理、历史版本清理、分片清理与转归档。"
+        description="后台按小时自动执行过期清理、历史版本清理、分片清理与存储层级分级转换。"
         actions={
           <Button size="sm" variant="outline" onClick={() => setRules((p) => [...p, { ...EMPTY_RULE }])}>
             <PlusIcon className="size-3.5" />
@@ -466,13 +523,6 @@ function LifecycleTab({ bucket }: { bucket: string }) {
                 type="number"
                 placeholder="不启用"
               />
-              <FormInput
-                label="转归档（天）"
-                value={rule.transition_days ? String(rule.transition_days) : ""}
-                onChange={(v) => update(i, { transition_days: Number(v) || 0 })}
-                type="number"
-                placeholder="不启用"
-              />
               <div className="flex flex-col gap-1.5">
                 <span className="text-[12px] font-medium text-[var(--ink-2)]">标签匹配（键 / 值）</span>
                 <div className="flex gap-2">
@@ -490,6 +540,53 @@ function LifecycleTab({ bucket }: { bucket: string }) {
                   />
                 </div>
               </div>
+            </div>
+            <div className="mt-3 rounded-xl border border-[var(--line)] bg-[var(--card)] p-3">
+              <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <p className="text-[12px] font-medium text-[var(--ink-2)]">存储层级转换</p>
+                  <p className="text-[10.5px] text-[var(--ink-3)]">
+                    对象达到设定天数后按顺序转为更冷层级（只升级不降级），可配置多级转换。
+                  </p>
+                </div>
+                <Button size="xs" variant="outline" onClick={() => addTransition(i)}>
+                  <PlusIcon className="size-3" />
+                  添加转换层级
+                </Button>
+              </div>
+              {(rule.transitions ?? []).length === 0 ? (
+                <p className="text-[11px] text-[var(--ink-3)]">未配置存储层级转换</p>
+              ) : (
+                <div className="flex flex-col gap-2">
+                  {(rule.transitions ?? []).map((t, ti) => (
+                    <div key={ti} className="grid gap-2 sm:grid-cols-[1fr_140px_auto] sm:items-end">
+                      <FormSelect
+                        label="目标存储类"
+                        value={t.storage_class}
+                        onChange={(v) => updateTransition(i, ti, { storage_class: v })}
+                        options={TRANSITION_CLASSES}
+                      />
+                      <FormInput
+                        label="天数"
+                        value={t.days ? String(t.days) : ""}
+                        onChange={(v) => updateTransition(i, ti, { days: Number(v) || 0 })}
+                        type="number"
+                        min="1"
+                        placeholder="30"
+                      />
+                      <Button
+                        variant="ghost"
+                        size="icon-sm"
+                        aria-label="移除转换层级"
+                        className="mb-1 text-[var(--rose)] hover:text-[var(--rose)]"
+                        onClick={() => removeTransition(i, ti)}
+                      >
+                        <Trash2Icon className="size-3.5" />
+                      </Button>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
             <div className="mt-3">
               <Button
@@ -533,6 +630,7 @@ function AdvancedTab({ bucket }: { bucket: string }) {
   )
   const [form, setForm] = React.useState<BucketConfig | null>(null)
   const [saving, setSaving] = React.useState(false)
+  const [notificationSecret, setNotificationSecret] = React.useState("")
   const [restoreConflict, setRestoreConflict] = React.useState<"skip" | "overwrite">("skip")
   const [restoreSource, setRestoreSource] = React.useState({ bucket: "", key: "" })
   const restoreInput = React.useRef<HTMLInputElement>(null)
@@ -560,7 +658,37 @@ function AdvancedTab({ bucket }: { bucket: string }) {
   const website = form.website ?? {}
   const replication = form.replication ?? {}
   const notification = form.notification ?? {}
+  const notificationType = notification.type ?? "webhook"
   const inventory = form.inventory ?? {}
+  const logging = form.logging ?? {}
+
+  const saveNotification = async () => {
+    setSaving(true)
+    try {
+      const body: Record<string, unknown> = {
+        type: notificationType,
+        events: notification.events ?? [],
+        prefix: notification.prefix ?? "",
+        suffix: notification.suffix ?? "",
+      }
+      if (notificationType === "webhook") {
+        body.url = notification.url ?? ""
+        if (notificationSecret) body.secret = notificationSecret
+      } else if (notificationType === "redis") {
+        body.channel = notification.channel ?? ""
+      }
+      await bucketApi.setConfig(bucket, {
+        notification: body as unknown as BucketConfig["notification"],
+      })
+      setNotificationSecret("")
+      toast.success("配置已保存")
+      cfg.reload()
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "保存失败")
+    } finally {
+      setSaving(false)
+    }
+  }
 
   return (
     <div className="flex flex-col gap-3">
@@ -632,13 +760,56 @@ function AdvancedTab({ bucket }: { bucket: string }) {
 
         <Panel title="事件通知" icon={<BellIcon className="size-3.5" />}>
           <div className="flex flex-col gap-3">
-            <FormInput
-              label="Webhook 地址"
-              value={notification.url ?? ""}
-              onChange={(v) => setForm({ ...form, notification: { ...notification, url: v } })}
-              placeholder="https://example.com/hook"
-              className="font-mono text-xs"
+            <FormSelect
+              label="目标类型"
+              value={notificationType}
+              onChange={(v) =>
+                setForm({ ...form, notification: { ...notification, type: v as "webhook" | "redis" | "log" } })
+              }
+              options={[
+                { value: "webhook", label: "Webhook（HTTP POST，支持签名）" },
+                { value: "redis", label: "Redis Pub/Sub 频道" },
+                { value: "log", label: "写入服务日志" },
+              ]}
             />
+            {notificationType === "webhook" ? (
+              <>
+                <FormInput
+                  label="Webhook 地址"
+                  value={notification.url ?? ""}
+                  onChange={(v) => setForm({ ...form, notification: { ...notification, url: v } })}
+                  placeholder="https://example.com/hook"
+                  className="font-mono text-xs"
+                />
+                <FormInput
+                  label="签名密钥（可选）"
+                  value={notificationSecret}
+                  onChange={setNotificationSecret}
+                  type="password"
+                  placeholder={notification.has_secret ? "已配置，留空则不修改" : "未配置（不签名）"}
+                />
+                <p className="-mt-1 text-[10.5px] leading-5 text-[var(--ink-3)]">
+                  设置后请求头附带 X-Vaultine-Signature: sha256=&lt;HMAC-SHA256(secret, body)&gt;。
+                </p>
+              </>
+            ) : notificationType === "redis" ? (
+              <>
+                <FormInput
+                  label="Redis Channel"
+                  value={notification.channel ?? ""}
+                  onChange={(v) => setForm({ ...form, notification: { ...notification, channel: v } })}
+                  placeholder="vaultine:events"
+                  className="font-mono text-xs"
+                />
+                <p className="-mt-1 text-[10.5px] leading-5 text-[var(--ink-3)]">
+                  事件 JSON 会通过 Redis PUBLISH 发布到该频道，需要服务端配置 REDIS_URL。
+                </p>
+              </>
+            ) : (
+              <p className="rounded-xl border border-[var(--line)] bg-[var(--surface-2)] px-3 py-2 text-[11px] leading-5 text-[var(--ink-3)]">
+                事件会写入服务日志（logs/app.log 与控制台日志面板），适合本地调试与审计留痕。
+              </p>
+            )}
             <FormInput
               label="事件（逗号分隔）"
               value={(notification.events ?? []).join(",")}
@@ -654,7 +825,7 @@ function AdvancedTab({ bucket }: { bucket: string }) {
                   },
                 })
               }
-              placeholder="ObjectCreated,ObjectRemoved"
+              placeholder="put,delete 或 ObjectCreated,ObjectRemoved"
               className="font-mono text-xs"
             />
             <div className="grid grid-cols-2 gap-2">
@@ -671,7 +842,54 @@ function AdvancedTab({ bucket }: { bucket: string }) {
                 className="font-mono text-xs"
               />
             </div>
-            <Button size="sm" className="self-start" disabled={saving} onClick={() => void save({ notification: form.notification })}>
+            <Button size="sm" className="self-start" disabled={saving} onClick={() => void saveNotification()}>
+              保存
+            </Button>
+          </div>
+        </Panel>
+
+        <Panel title="服务端访问日志" icon={<FileSpreadsheetIcon className="size-3.5" />}>
+          <div className="flex flex-col gap-3">
+            <div className="flex items-center justify-between gap-3 rounded-xl border border-[var(--line)] px-3 py-2.5">
+              <span className="text-[12px] font-medium text-[var(--ink-2)]">启用 S3 访问日志</span>
+              <Switch
+                checked={!!logging.enabled}
+                onCheckedChange={(v) => setForm({ ...form, logging: { ...logging, enabled: v } })}
+              />
+            </div>
+            <FormInput
+              label="目标桶"
+              value={logging.target_bucket ?? ""}
+              onChange={(v) => setForm({ ...form, logging: { ...logging, target_bucket: v } })}
+              placeholder="logging-bucket"
+              className="font-mono text-xs"
+            />
+            <FormInput
+              label="目标前缀"
+              value={logging.target_prefix ?? ""}
+              onChange={(v) => setForm({ ...form, logging: { ...logging, target_prefix: v } })}
+              placeholder="logs/"
+              className="font-mono text-xs"
+            />
+            <p className="text-[10.5px] leading-5 text-[var(--ink-3)]">
+              每个发往本桶的 S3 请求会以 JSON 行写入目标桶（含来源 IP、请求方法、资源、状态码与耗时），可通过 S3 的 Bucket Logging 接口或控制台管理。
+            </p>
+            <Button
+              size="sm"
+              className="self-start"
+              disabled={saving}
+              onClick={() =>
+                void save({
+                  logging: logging.enabled
+                    ? {
+                        enabled: true,
+                        target_bucket: logging.target_bucket ?? "",
+                        target_prefix: logging.target_prefix ?? "",
+                      }
+                    : null,
+                })
+              }
+            >
               保存
             </Button>
           </div>

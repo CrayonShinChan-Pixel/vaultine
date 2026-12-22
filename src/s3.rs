@@ -179,18 +179,47 @@ pub async fn cors_preflight(
     Some(builder.body(Body::empty()).unwrap())
 }
 
+fn redact_query(query: &str) -> String {
+    query
+        .split('&')
+        .filter(|s| !s.is_empty())
+        .map(|pair| match pair.split_once('=') {
+            Some((k, _)) if {
+                let kl = k.to_ascii_lowercase();
+                matches!(
+                    kl.as_str(),
+                    "x-amz-signature"
+                        | "x-amz-credential"
+                        | "x-amz-security-token"
+                        | "sig"
+                        | "pwd"
+                        | "password"
+                )
+            } => format!("{}=***", k),
+            _ => pair.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
 pub async fn handle(state: AppState, req: Request) -> Response {
+    let started = std::time::Instant::now();
     let resource = req.uri().path().to_string();
+    let method = req.method().to_string();
+    let query_log = redact_query(req.uri().query().unwrap_or(""));
+    let signed_log = auth::has_s3_auth(req.headers(), req.uri());
     let origin = req.headers().get(header::ORIGIN).and_then(|v| v.to_str().ok()).map(|s| s.to_string());
     let vhost_bucket = virtual_host_bucket(&state, req.headers());
     let path_bucket = req.uri().path().trim_start_matches('/').split('/').next()
         .filter(|s| !s.is_empty()).map(|s| util::percent_decode(s, false));
+    let log_bucket = vhost_bucket.clone().or_else(|| path_bucket.clone());
     let cors_bucket = vhost_bucket.or(path_bucket);
     let ip = req
         .extensions()
         .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
         .map(|c| store::normalize_ip(c.0.ip()).to_string())
         .unwrap_or_default();
+    let ip_for_log = ip.clone();
     let mut resp = store::with_audit_ctx("s3".to_string(), ip, async {
             match handle_inner(&state, req).await {
                 Ok(resp) => resp,
@@ -213,6 +242,45 @@ pub async fn handle(state: AppState, req: Request) -> Response {
                             h.insert(header::ACCESS_CONTROL_EXPOSE_HEADERS, v);
                         }
                     }
+                }
+            }
+        }
+    }
+    // Server access logging: append one JSON line object to the configured
+    // target bucket/prefix after the response is built.
+    if let Some(source_bucket) = log_bucket {
+        if let Ok(Some(info)) = state.get_bucket(&source_bucket).await {
+            if let Some(cfg) = info.logging {
+                let enabled = cfg.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
+                let target = cfg.get("target_bucket").and_then(|v| v.as_str()).unwrap_or("");
+                let prefix = cfg.get("target_prefix").and_then(|v| v.as_str()).unwrap_or("");
+                if enabled && !target.is_empty() {
+                    let status = resp.status().as_u16();
+                    let bytes = resp
+                        .headers()
+                        .get(header::CONTENT_LENGTH)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .unwrap_or(0);
+                    let line = json!({
+                        "time": util::iso8601(chrono::Utc::now()),
+                        "bucket": source_bucket,
+                        "remote_ip": ip_for_log,
+                        "requester": if signed_log { "signed" } else { "anonymous" },
+                        "method": method,
+                        "resource": resource,
+                        "query": query_log,
+                        "status": status,
+                        "bytes": bytes,
+                        "duration_ms": started.elapsed().as_millis() as u64,
+                        "request_id": util::random_hex(8),
+                    })
+                    .to_string();
+                    let st = state.clone();
+                    let (target, prefix) = (target.to_string(), prefix.to_string());
+                    tokio::spawn(async move {
+                        st.write_access_log_object(&target, &prefix, &line).await;
+                    });
                 }
             }
         }
@@ -301,6 +369,8 @@ async fn handle_inner(state: &AppState, req: Request) -> Result<Response, S3Erro
                     | "website"
                     | "object-lock"
                     | "encryption"
+                    | "notification"
+                    | "logging"
             )
         });
     let ctx = Ctx {
@@ -339,6 +409,8 @@ async fn handle_inner(state: &AppState, req: Request) -> Result<Response, S3Erro
                     put_encryption(state, bucket, &ctx, req).await
                 } else if ctx.has_q("notification") {
                     put_notification(state, bucket, &ctx, req).await
+                } else if ctx.has_q("logging") {
+                    put_bucket_logging(state, bucket, &ctx, req).await
                 } else {
                     create_bucket(state, bucket, &ctx).await
                 }
@@ -357,6 +429,8 @@ async fn handle_inner(state: &AppState, req: Request) -> Result<Response, S3Erro
                     sqlx::query("UPDATE buckets SET encryption=false WHERE name=$1")
                         .bind(bucket).execute(&state.db).await?;
                     Ok(Response::builder().status(StatusCode::NO_CONTENT).body(Body::empty()).unwrap())
+                } else if ctx.has_q("logging") {
+                    delete_bucket_json(state, bucket, &ctx, "logging").await
                 } else {
                     delete_bucket(state, bucket, &ctx).await
                 }
@@ -387,6 +461,8 @@ async fn handle_inner(state: &AppState, req: Request) -> Result<Response, S3Erro
                     get_encryption(state, bucket, &ctx).await
                 } else if ctx.has_q("notification") {
                     get_notification(state, bucket, &ctx).await
+                } else if ctx.has_q("logging") {
+                    get_bucket_logging(state, bucket, &ctx).await
                 } else {
                     list_objects(state, bucket, &ctx).await
                 }
@@ -2176,7 +2252,15 @@ fn lifecycle_to_xml(rules: &[store::LifecycleRule]) -> String {
                 r.noncurrent_expire_days.round() as i64
             ));
         }
-        if r.transition_days > 0.0 {
+        if !r.transitions.is_empty() {
+            for t in &r.transitions {
+                out.push_str(&format!(
+                    "<Transition><Days>{}</Days><StorageClass>{}</StorageClass></Transition>",
+                    t.days.round() as i64,
+                    util::xml_escape(&t.storage_class)
+                ));
+            }
+        } else if r.transition_days > 0.0 {
             out.push_str(&format!(
                 "<Transition><Days>{}</Days><StorageClass>GLACIER</StorageClass></Transition>",
                 r.transition_days.round() as i64
@@ -2225,6 +2309,63 @@ fn parse_lifecycle_xml(xml: &str) -> Result<Vec<store::LifecycleRule>, S3Error> 
             ),
             None => None,
         };
+        let mut transitions: Vec<store::TransitionRule> = Vec::new();
+        let mut trest = block;
+        while let Some(tstart) = trest.find("<Transition>") {
+            let tafter = &trest[tstart + "<Transition>".len()..];
+            let Some(tend) = tafter.find("</Transition>") else { break };
+            let tblock = &tafter[..tend];
+            trest = &tafter[tend + "</Transition>".len()..];
+            let class_raw = extract_tag(tblock, "StorageClass")
+                .map(|v| util::xml_unescape(v.trim()))
+                .unwrap_or_default();
+            let class = store::normalize_storage_class(&class_raw).ok_or_else(|| {
+                S3Error::invalid_argument(&format!(
+                    "Transition StorageClass {} is not supported (use STANDARD_IA, ONEZONE_IA, GLACIER_IR, GLACIER or DEEP_ARCHIVE)",
+                    class_raw
+                ))
+            })?;
+            if class == "STANDARD" {
+                return Err(S3Error::invalid_argument(
+                    "Transition StorageClass cannot be STANDARD",
+                ));
+            }
+            let d = match extract_tag(tblock, "Days") {
+                Some(raw) => {
+                    let v: i64 = raw.trim().parse().map_err(|_| {
+                        S3Error::new(400, "MalformedXML", "invalid Transition Days value")
+                    })?;
+                    if v < 0 {
+                        return Err(S3Error::invalid_argument("lifecycle days must be >= 0"));
+                    }
+                    v as f64
+                }
+                None => {
+                    if extract_tag(tblock, "Date").is_some() {
+                        0.0 // Date-based transitions are not supported; ignore safely.
+                    } else {
+                        return Err(S3Error::new(
+                            400,
+                            "MalformedXML",
+                            "Transition requires Days",
+                        ));
+                    }
+                }
+            };
+            if d > 0.0 {
+                transitions.push(store::TransitionRule { days: d, storage_class: class });
+            }
+        }
+        transitions.sort_by(|a, b| {
+            a.days
+                .partial_cmp(&b.days)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let transition_days = transitions
+            .iter()
+            .find(|t| t.storage_class == "GLACIER")
+            .map(|t| t.days)
+            .unwrap_or(0.0);
         rules.push(store::LifecycleRule {
             id: extract_tag(block, "ID")
                 .map(|v| util::xml_unescape(v.trim()))
@@ -2244,21 +2385,8 @@ fn parse_lifecycle_xml(xml: &str) -> Result<Vec<store::LifecycleRule>, S3Error> 
             tag_value: extract_tag(block, "Tag")
                 .and_then(|t| extract_tag(&t, "Value"))
                 .map(|v| util::xml_unescape(v.trim())),
-            transition_days: {
-                let class = extract_tag(block, "Transition")
-                    .and_then(|t| extract_tag(&t, "StorageClass"))
-                    .map(|v| v.trim().to_ascii_uppercase());
-                match class.as_deref() {
-                    None => 0.0,
-                    Some("GLACIER") => days("Transition", "Days")?,
-                    Some(other) => {
-                        return Err(S3Error::invalid_argument(&format!(
-                            "Transition StorageClass {} is not supported (GLACIER only)",
-                            other
-                        )))
-                    }
-                }
-            },
+            transition_days,
+            transitions,
         });
     }
     if rules.is_empty() {
@@ -2651,11 +2779,104 @@ async fn put_cors(state: &AppState, bucket: &str, ctx: &Ctx, req: Request) -> Re
 }
 
 async fn delete_bucket_json(state: &AppState, bucket: &str, ctx: &Ctx, column: &str) -> Result<Response, S3Error> {
-    authorize_management(state, ctx, bucket, "s3:PutBucketCORS", true).await?;
-    // column is a fixed internal literal ("cors" | "website").
+    let action = match column {
+        "logging" => "s3:PutBucketLogging",
+        "website" => "s3:PutBucketWebsite",
+        _ => "s3:PutBucketCORS",
+    };
+    authorize_management(state, ctx, bucket, action, true).await?;
+    // column is a fixed internal literal ("cors" | "website" | "logging").
     sqlx::query(&format!("UPDATE buckets SET {}=NULL WHERE name=$1", column))
         .bind(bucket).execute(&state.db).await?;
     Ok(Response::builder().status(StatusCode::NO_CONTENT).body(Body::empty()).unwrap())
+}
+
+async fn get_bucket_logging(state: &AppState, bucket: &str, ctx: &Ctx) -> Result<Response, S3Error> {
+    let info = authorize_management(state, ctx, bucket, "s3:GetBucketLogging", false).await?;
+    let enabled = info
+        .logging
+        .as_ref()
+        .and_then(|cfg| {
+            if cfg.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false) {
+                let target = cfg.get("target_bucket").and_then(|v| v.as_str()).unwrap_or("");
+                if target.is_empty() {
+                    None
+                } else {
+                    Some((
+                        target.to_string(),
+                        cfg.get("target_prefix").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                    ))
+                }
+            } else {
+                None
+            }
+        });
+    let inner = match enabled {
+        Some((target, prefix)) => format!(
+            "<LoggingEnabled><TargetBucket>{}</TargetBucket><TargetPrefix>{}</TargetPrefix></LoggingEnabled>",
+            util::xml_escape(&target),
+            util::xml_escape(&prefix)
+        ),
+        None => String::new(),
+    };
+    Ok(xml_ok(format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><BucketLoggingStatus xmlns=\"{}\">{}</BucketLoggingStatus>",
+        XMLNS, inner
+    )))
+}
+
+async fn put_bucket_logging(
+    state: &AppState,
+    bucket: &str,
+    ctx: &Ctx,
+    req: Request,
+) -> Result<Response, S3Error> {
+    authorize_management(state, ctx, bucket, "s3:PutBucketLogging", true).await?;
+    let body = read_body(req, 1024 * 1024).await?;
+    let text = String::from_utf8_lossy(&body);
+    let target = extract_tag(&text, "TargetBucket")
+        .map(|v| util::xml_unescape(v.trim()))
+        .unwrap_or_default();
+    let prefix = extract_tag(&text, "TargetPrefix")
+        .map(|v| util::xml_unescape(v.trim()))
+        .unwrap_or_default();
+    if target.is_empty() {
+        sqlx::query("UPDATE buckets SET logging=NULL WHERE name=$1")
+            .bind(bucket)
+            .execute(&state.db)
+            .await?;
+        state.audit("bucket_logging_put", bucket, "disabled");
+        return Ok(Response::builder().status(StatusCode::OK).body(Body::empty()).unwrap());
+    }
+    if !util::valid_bucket_name(&target) {
+        return Err(S3Error::invalid_argument("TargetBucket is not a valid bucket name"));
+    }
+    if prefix.contains("..") {
+        return Err(S3Error::invalid_argument("TargetPrefix must not contain .."));
+    }
+    let target_info = state
+        .get_bucket(&target)
+        .await?
+        .ok_or_else(|| S3Error::invalid_argument("TargetBucket does not exist"))?;
+    if let Some(p) = &ctx.principal {
+        if !p.is_admin() && target_info.owner_id != p.user_id {
+            return Err(S3Error::access_denied(
+                "Access Denied: logging target bucket is not owned by you",
+            ));
+        }
+    }
+    let cfg = json!({
+        "enabled": true,
+        "target_bucket": target,
+        "target_prefix": prefix.trim_start_matches('/'),
+    });
+    sqlx::query("UPDATE buckets SET logging=$1 WHERE name=$2")
+        .bind(&cfg)
+        .bind(bucket)
+        .execute(&state.db)
+        .await?;
+    state.audit("bucket_logging_put", bucket, format!("{}/{}", target, prefix).as_str());
+    Ok(Response::builder().status(StatusCode::OK).body(Body::empty()).unwrap())
 }
 
 async fn get_website(state: &AppState, bucket: &str, ctx: &Ctx) -> Result<Response, S3Error> {
@@ -2698,21 +2919,7 @@ async fn put_website(state: &AppState, bucket: &str, ctx: &Ctx, req: Request) ->
     Ok(Response::builder().status(StatusCode::OK).body(Body::empty()).unwrap())
 }
 
-async fn get_notification(state: &AppState, bucket: &str, ctx: &Ctx) -> Result<Response, S3Error> {
-    let info = authorize_management(state, ctx, bucket, "s3:GetBucketNotification", false).await?;
-    let Some(cfg) = info.notification else {
-        return Ok(xml_ok(format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><NotificationConfiguration xmlns=\"{}\"></NotificationConfiguration>",
-            XMLNS
-        )));
-    };
-    let url = cfg.get("url").and_then(|v| v.as_str()).unwrap_or("");
-    if url.is_empty() {
-        return Ok(xml_ok(format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><NotificationConfiguration xmlns=\"{}\"></NotificationConfiguration>",
-            XMLNS
-        )));
-    }
+fn notification_events_and_filter(cfg: &serde_json::Value) -> (String, String) {
     let events = cfg
         .get("events")
         .and_then(|v| v.as_array())
@@ -2721,11 +2928,11 @@ async fn get_notification(state: &AppState, bucket: &str, ctx: &Ctx) -> Result<R
     let mut event_xml = String::new();
     for ev in &events {
         let name = match *ev {
-            "put" => "s3:ObjectCreated:*",
-            "delete" => "s3:ObjectRemoved:*",
-            other => other,
+            "put" => "s3:ObjectCreated:*".to_string(),
+            "delete" => "s3:ObjectRemoved:*".to_string(),
+            other => other.to_string(),
         };
-        event_xml.push_str(&format!("<Event>{}</Event>", util::xml_escape(name)));
+        event_xml.push_str(&format!("<Event>{}</Event>", util::xml_escape(&name)));
     }
     let prefix = cfg.get("prefix").and_then(|v| v.as_str()).unwrap_or("");
     let suffix = cfg.get("suffix").and_then(|v| v.as_str()).unwrap_or("");
@@ -2747,12 +2954,58 @@ async fn get_notification(state: &AppState, bucket: &str, ctx: &Ctx) -> Result<R
     } else {
         format!("<Filter><S3Key>{}</S3Key></Filter>", rules)
     };
+    (event_xml, filter)
+}
+
+async fn get_notification(state: &AppState, bucket: &str, ctx: &Ctx) -> Result<Response, S3Error> {
+    let info = authorize_management(state, ctx, bucket, "s3:GetBucketNotification", false).await?;
+    let Some(cfg) = info.notification else {
+        return Ok(xml_ok(format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><NotificationConfiguration xmlns=\"{}\"></NotificationConfiguration>",
+            XMLNS
+        )));
+    };
+    let target_type = cfg
+        .get("type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("webhook")
+        .to_ascii_lowercase();
+    let (event_xml, filter) = notification_events_and_filter(&cfg);
+    let body = match target_type.as_str() {
+        "redis" => {
+            let channel = cfg.get("channel").and_then(|v| v.as_str()).unwrap_or("");
+            if channel.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "<RedisConfiguration><Id>vaultine-redis</Id><Channel>{}</Channel>{}{}</RedisConfiguration>",
+                    util::xml_escape(channel),
+                    event_xml,
+                    filter
+                )
+            }
+        }
+        "log" => format!(
+            "<LogConfiguration><Id>vaultine-log</Id>{}{}</LogConfiguration>",
+            event_xml, filter
+        ),
+        _ => {
+            let url = cfg.get("url").and_then(|v| v.as_str()).unwrap_or("");
+            if url.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "<WebhookConfiguration><Id>vaultine-webhook</Id><Endpoint>{}</Endpoint>{}{}</WebhookConfiguration>",
+                    util::xml_escape(url),
+                    event_xml,
+                    filter
+                )
+            }
+        }
+    };
     Ok(xml_ok(format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><NotificationConfiguration xmlns=\"{}\"><WebhookConfiguration><Id>vaultine-webhook</Id><Endpoint>{}</Endpoint>{}{}</WebhookConfiguration></NotificationConfiguration>",
-        XMLNS,
-        util::xml_escape(url),
-        event_xml,
-        filter
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><NotificationConfiguration xmlns=\"{}\">{}</NotificationConfiguration>",
+        XMLNS, body
     )))
 }
 
@@ -2762,23 +3015,9 @@ async fn put_notification(
     ctx: &Ctx,
     req: Request,
 ) -> Result<Response, S3Error> {
-    authorize_management(state, ctx, bucket, "s3:PutBucketNotification", true).await?;
+    let info = authorize_management(state, ctx, bucket, "s3:PutBucketNotification", true).await?;
     let body = read_body(req, 1024 * 1024).await?;
     let text = String::from_utf8_lossy(&body);
-    let url = extract_tag(&text, "Endpoint")
-        .or_else(|| extract_tag(&text, "Webhook"))
-        .map(|v| util::xml_unescape(v.trim()))
-        .unwrap_or_default();
-    if url.is_empty() {
-        sqlx::query("UPDATE buckets SET notification=NULL WHERE name=$1")
-            .bind(bucket)
-            .execute(&state.db)
-            .await?;
-        return Ok(Response::builder().status(StatusCode::OK).body(Body::empty()).unwrap());
-    }
-    if !(url.starts_with("http://") || url.starts_with("https://")) {
-        return Err(S3Error::invalid_argument("notification Endpoint must start with http:// or https://"));
-    }
     let mut events: Vec<String> = Vec::new();
     let mut rest = text.as_ref();
     while let Some(start) = rest.find("<Event>") {
@@ -2805,9 +3044,9 @@ async fn put_notification(
     while let Some(start) = rules.find("<FilterRule>") {
         let after = &rules[start + 12..];
         let Some(end) = after.find("</FilterRule>") else { break };
-        let block = &after[..end];
-        let name = extract_tag(block, "Name").unwrap_or_default();
-        let value = extract_tag(block, "Value")
+        let rule_block = &after[..end];
+        let name = extract_tag(rule_block, "Name").unwrap_or_default();
+        let value = extract_tag(rule_block, "Value")
             .map(|v| util::xml_unescape(v.trim()))
             .unwrap_or_default();
         match name.trim() {
@@ -2817,13 +3056,57 @@ async fn put_notification(
         }
         rules = &after[end + 13..];
     }
-    let cfg = json!({"url": url, "events": events, "prefix": prefix, "suffix": suffix});
+    let existing_secret = info
+        .notification
+        .as_ref()
+        .and_then(|n| n.get("secret_encrypted").and_then(|v| v.as_str()))
+        .unwrap_or("")
+        .to_string();
+    let is_redis = text.contains("<RedisConfiguration")
+        || (text.contains("<Channel>") && !text.contains("<WebhookConfiguration"));
+    let is_log = text.contains("<LogConfiguration");
+    let cfg = if is_redis {
+        let channel = extract_tag(&text, "Channel")
+            .map(|v| util::xml_unescape(v.trim()))
+            .unwrap_or_default();
+        if channel.is_empty() {
+            return Err(S3Error::invalid_argument("RedisConfiguration Channel is required"));
+        }
+        json!({"type": "redis", "channel": channel, "events": events, "prefix": prefix, "suffix": suffix})
+    } else if is_log {
+        json!({"type": "log", "events": events, "prefix": prefix, "suffix": suffix})
+    } else {
+        let url = extract_tag(&text, "Endpoint")
+            .or_else(|| extract_tag(&text, "Webhook"))
+            .map(|v| util::xml_unescape(v.trim()))
+            .unwrap_or_default();
+        if url.is_empty() {
+            sqlx::query("UPDATE buckets SET notification=NULL WHERE name=$1")
+                .bind(bucket)
+                .execute(&state.db)
+                .await?;
+            state.audit("bucket_notification_put", bucket, "disabled");
+            return Ok(Response::builder().status(StatusCode::OK).body(Body::empty()).unwrap());
+        }
+        if !(url.starts_with("http://") || url.starts_with("https://")) {
+            return Err(S3Error::invalid_argument("notification Endpoint must start with http:// or https://"));
+        }
+        let mut cfg = json!({"type": "webhook", "url": url, "events": events, "prefix": prefix, "suffix": suffix});
+        if !existing_secret.is_empty() {
+            cfg["secret_encrypted"] = json!(existing_secret);
+        }
+        cfg
+    };
     sqlx::query("UPDATE buckets SET notification=$1 WHERE name=$2")
         .bind(&cfg)
         .bind(bucket)
         .execute(&state.db)
         .await?;
-    state.audit("bucket_notification_put", bucket, url.as_str());
+    state.audit(
+        "bucket_notification_put",
+        bucket,
+        cfg.get("type").and_then(|v| v.as_str()).unwrap_or("webhook"),
+    );
     Ok(Response::builder().status(StatusCode::OK).body(Body::empty()).unwrap())
 }
 
@@ -3251,9 +3534,35 @@ async fn select_object(
         .map(|v| util::xml_unescape(v.trim()))
         .filter(|v| !v.is_empty())
         .ok_or_else(|| S3Error::invalid_argument("SelectObjectContentRequest Expression is required"))?;
+    let delimiter = extract_tag(&text, "FieldDelimiter")
+        .map(|v| util::xml_unescape(v.trim()))
+        .and_then(|s| match s.as_str() {
+            "\\t" => Some('\t'),
+            "\\n" => Some('\n'),
+            _ => s.chars().next(),
+        });
+    let header = match extract_tag(&text, "FileHeaderInfo")
+        .map(|v| v.trim().to_ascii_uppercase())
+        .as_deref()
+    {
+        Some("USE") => Some(true),
+        Some("IGNORE") | Some("NONE") => Some(false),
+        _ => None,
+    };
+    let opts = store::SelectOptions {
+        delimiter,
+        header,
+        format: None,
+    };
     let data = crate::api::read_object_bytes(state, &meta).await?;
-    let result = store::execute_select(&data, &meta.key, &meta.content_type, &expression)
-        .map_err(|msg| S3Error::invalid_argument(&msg))?;
+    let result = store::execute_select_with(
+        &data,
+        &meta.key,
+        &meta.content_type,
+        &expression,
+        &opts,
+    )
+    .map_err(|msg| S3Error::invalid_argument(&msg))?;
     state.audit(
         "object_select",
         &format!("{}/{}", bucket, key),

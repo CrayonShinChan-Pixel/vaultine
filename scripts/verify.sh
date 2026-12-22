@@ -1224,6 +1224,147 @@ check("openapi documents Condition + expire_date, paths unchanged",
       and "aws:SecureTransport" in dump3 and "aws:username" in dump3)
 
 
+print("== v7: new features ==")
+import time as _time
+
+# service modes
+v7_st, v7_resp = jreq("GET", "/api/admin/settings", token)
+check("v7 settings expose service modes", v7_st == 200 and v7_resp["data"].get("read_only_mode") is False and v7_resp["data"].get("maintenance_mode") is False)
+jreq("PUT", "/api/admin/settings", token, {"read_only_mode": True})
+v7a, _ = jreq("POST", f"/api/buckets/{REST_BUCKET}/folders", token, {"prefix": "ro/"})
+v7b, _ = jreq("GET", "/api/stats", token)
+check("v7 read-only blocks REST write/allows read", v7a == 503 and v7b == 200, f"{v7a} {v7b}")
+try:
+    s3.put_object(Bucket=REST_BUCKET, Key="ro-blocked.txt", Body=b"no")
+    v7_ro = False
+except ClientError as e:
+    v7_ro = e.response["Error"]["Code"] == "ServiceUnavailable"
+check("v7 read-only blocks S3 write", v7_ro)
+jreq("PUT", "/api/admin/settings", token, {"read_only_mode": False})
+jreq("PUT", "/api/admin/settings", token, {"maintenance_mode": True})
+try:
+    s3.list_objects_v2(Bucket=REST_BUCKET)
+    v7_maint = False
+except ClientError as e:
+    v7_maint = e.response["Error"]["Code"] == "ServiceUnavailable"
+check("v7 maintenance blocks S3 read", v7_maint)
+jreq("PUT", "/api/admin/settings", token, {"maintenance_mode": False})
+
+# share password + download limit + HTML password prompt
+v7_expected = s3.get_object(Bucket=REST_BUCKET, Key="dir/hello.bin")["Body"].read()
+v7_st, v7_resp = jreq("POST", f"/api/buckets/{REST_BUCKET}/presign", token,
+    {"key": "dir/hello.bin", "expires_secs": 600, "password": "pw-verify", "max_downloads": 1, "note": "verify"})
+v7_url = v7_resp["data"]["url"]
+v7_s1, v7_p1 = req("GET", v7_url.replace("&pwd=pw-verify", ""), headers={"Accept": "text/html"})
+v7_s2, _ = req("GET", v7_url.replace("pwd=pw-verify", "pwd=wrong"), headers={"Accept": "text/html"})
+v7_s3, v7_p3 = req("GET", v7_url)
+v7_s4, _ = req("GET", v7_url)
+check("v7 share password prompt/wrong/ok/limit",
+      v7_s1 == 403 and b"<form" in v7_p1 and v7_s2 == 403 and v7_s3 == 200
+      and v7_p3 == v7_expected and v7_s4 == 403, f"{v7_s1} {v7_s2} {v7_s3} {v7_s4}")
+
+# audit multi-filter + detail
+_time.sleep(0.2)
+v7_st, v7_resp = jreq("GET", "/api/admin/audit?limit=5&offset=0&actor=admin&action=settings_update&q=system", token)
+check("v7 audit multi-filter", v7_st == 200 and v7_resp["data"]["total"] >= 1, f"{v7_st} {v7_resp.get('data',{}).get('total')}")
+v7_id = v7_resp["data"]["items"][0]["id"]
+v7_st, v7_resp = jreq("GET", f"/api/admin/audit/{v7_id}", token)
+check("v7 audit detail", v7_st == 200 and v7_resp["data"]["id"] == v7_id)
+
+# batch rename + move
+s3.put_object(Bucket=REST_BUCKET, Key="v7batch/old-name.txt", Body=b"v7")
+v7_st, v7_resp = jreq("POST", "/api/batch-jobs", token, {"kind": "rename", "bucket": REST_BUCKET,
+    "keys": ["v7batch/old-name.txt"], "rename_find": "old", "rename_replace": "new"})
+v7_job = v7_resp["data"]["id"]
+v7_jr = {"data": {"status": "pending"}}
+for _ in range(40):
+    _time.sleep(0.1)
+    _, v7_jr = jreq("GET", f"/api/batch-jobs/{v7_job}", token)
+    if v7_jr["data"]["status"] in ("completed", "completed_with_errors", "failed", "cancelled"):
+        break
+check("v7 batch rename (find/replace)", v7_jr["data"]["status"] == "completed"
+      and s3.get_object(Bucket=REST_BUCKET, Key="v7batch/new-name.txt")["Body"].read() == b"v7")
+v7_st, v7_resp = jreq("POST", "/api/batch-jobs", token, {"kind": "move", "bucket": REST_BUCKET,
+    "keys": ["v7batch/new-name.txt"], "target_prefix": "v7moved/"})
+v7_job2 = v7_resp["data"]["id"]
+v7_jr2 = {"data": {"status": "pending"}}
+for _ in range(40):
+    _time.sleep(0.1)
+    _, v7_jr2 = jreq("GET", f"/api/batch-jobs/{v7_job2}", token)
+    if v7_jr2["data"]["status"] in ("completed", "completed_with_errors", "failed", "cancelled"):
+        break
+check("v7 batch move", v7_jr2["data"]["status"] == "completed"
+      and s3.get_object(Bucket=REST_BUCKET, Key="v7moved/v7batch/new-name.txt")["Body"].read() == b"v7")
+
+# version compare + batch restore
+V7_VER = f"v7-ver-{suffix}"
+s3.create_bucket(Bucket=V7_VER)
+s3.put_bucket_versioning(Bucket=V7_VER, VersioningConfiguration={"Status": "Enabled"})
+p1 = s3.put_object(Bucket=V7_VER, Key="doc.txt", Body=b"one\ntwo\n", ContentType="text/plain")
+_time.sleep(0.02)
+p2 = s3.put_object(Bucket=V7_VER, Key="doc.txt", Body=b"one\nTWO\nthree\n", ContentType="text/plain")
+v7_st, v7_resp = jreq("GET", f"/api/buckets/{V7_VER}/versions/compare?key=doc.txt&v1={p1['VersionId']}&v2={p2['VersionId']}", token)
+v7_prose = v7_resp["data"]["content"]
+check("v7 version compare text diff", v7_st == 200 and v7_prose["text"] and not v7_prose["same"] and len(v7_prose["diff"]) > 0, f"{v7_st} {v7_prose}")
+v7_st, v7_resp = jreq("POST", f"/api/buckets/{V7_VER}/versions/batch-restore", token,
+    {"items": [{"key": "doc.txt", "version_id": p1["VersionId"]}]})
+check("v7 version batch restore", v7_st == 200 and v7_resp["data"]["restored"] == 1
+      and s3.get_object(Bucket=V7_VER, Key="doc.txt")["Body"].read() == b"one\ntwo\n")
+check("v7 purge version bucket", purge_bucket(V7_VER) == 200)
+
+# S3 Select extended SQL
+v7_csv = b"name,age,dept\nAlice,30,eng\nBob,25,sales\nCarol,35,eng\nDave,,ops\nEve,28,eng\n"
+jreq("POST", f"/api/buckets/{REST_BUCKET}/upload?key=v7select/data.csv", token, raw=v7_csv, headers={"Content-Type": "text/csv"})
+v7_st, v7_resp = jreq("POST", f"/api/buckets/{REST_BUCKET}/select", token, {"key": "v7select/data.csv",
+    "sql": "SELECT dept, COUNT(*) AS n, SUM(age) AS s FROM s3object WHERE age IS NOT NULL GROUP BY dept ORDER BY n DESC LIMIT 5"})
+v7_rows = v7_resp["data"]["rows"]
+check("v7 select group/aggregate/where", v7_st == 200 and len(v7_rows) == 2 and v7_rows[0] == ["eng", 3, 93], f"{v7_st} {v7_rows}")
+v7_st, v7_resp = jreq("POST", f"/api/buckets/{REST_BUCKET}/select", token, {"key": "v7select/data.csv",
+    "sql": "SELECT name FROM s3object WHERE (age BETWEEN 26 AND 32 OR name IN ('Bob')) AND name NOT LIKE 'C%' ORDER BY name ASC"})
+check("v7 select IN/BETWEEN/NOT LIKE/ORDER", [r[0] for r in v7_resp["data"]["rows"]] == ["Alice", "Bob", "Eve"])
+
+# lifecycle multi-tier transitions
+s3.put_bucket_lifecycle_configuration(Bucket=REST_BUCKET, LifecycleConfiguration={"Rules": [{
+    "ID": "tier", "Filter": {"Prefix": "cold/"}, "Status": "Enabled",
+    "Transitions": [{"Days": 30, "StorageClass": "STANDARD_IA"}, {"Days": 90, "StorageClass": "GLACIER"}],
+}]})
+v7_lc = s3.get_bucket_lifecycle_configuration(Bucket=REST_BUCKET)["Rules"][0]["Transitions"]
+check("v7 lifecycle multi-tier roundtrip", len(v7_lc) == 2 and {t["StorageClass"] for t in v7_lc} == {"STANDARD_IA", "GLACIER"})
+s3.delete_bucket_lifecycle(Bucket=REST_BUCKET)
+
+# server access logging
+s3.put_bucket_logging(Bucket=REST_BUCKET, BucketLoggingStatus={"LoggingEnabled": {"TargetBucket": S3_BUCKET, "TargetPrefix": "verify-logs/"}})
+v7_gl = s3.get_bucket_logging(Bucket=REST_BUCKET)
+s3.list_objects_v2(Bucket=REST_BUCKET, MaxKeys=1)
+_time.sleep(0.8)
+v7_logs = s3.list_objects_v2(Bucket=S3_BUCKET, Prefix="verify-logs/").get("Contents", [])
+v7_entry = {}
+if v7_logs:
+    v7_entry = json.loads(s3.get_object(Bucket=S3_BUCKET, Key=v7_logs[0]["Key"])["Body"].read().decode().splitlines()[0])
+check("v7 access logging writes JSON log object",
+      v7_gl.get("LoggingEnabled", {}).get("TargetPrefix") == "verify-logs/" and len(v7_logs) >= 1
+      and v7_entry.get("bucket") == REST_BUCKET, f"{v7_gl} {len(v7_logs)} {v7_entry}")
+s3.put_bucket_logging(Bucket=REST_BUCKET, BucketLoggingStatus={})
+
+# backup run + verify/recovery drill + history
+v7_st, _ = jreq("PUT", "/api/admin/settings", token, {"backup_target_bucket": REST_BUCKET})
+v7_st, v7_resp = jreq("POST", "/api/admin/backup/run", token)
+v7_st2, v7_resp2 = jreq("POST", "/api/admin/backup/verify", token, {})
+check("v7 backup run + verify/drill", v7_st == 200 and v7_st2 == 200
+      and v7_resp2["data"]["ok"] is True and v7_resp2["data"]["config_ok"] is True, f"{v7_st} {v7_st2} {v7_resp2}")
+v7_st, v7_runs = jreq("GET", "/api/admin/backup/runs?limit=5&offset=0", token)
+check("v7 backup history records", v7_st == 200 and any(r["kind"] == "verify" for r in v7_runs["data"]["items"]))
+
+# config import dry-run preview
+v7_st, v7_export = req("GET", "/api/admin/export", token)
+v7_cfg = json.loads(v7_export)
+v7_st, v7_imp = jreq("POST", "/api/admin/import", token, {"config": v7_cfg, "dry_run": True})
+check("v7 config import dry-run preview", v7_st == 200 and v7_imp["data"]["dry_run"] is True and v7_imp["data"]["settings_applied"] > 0, f"{v7_st} {v7_imp}")
+
+# metrics overview
+v7_st, v7_mo = jreq("GET", "/api/admin/metrics/overview?minutes=30", token)
+check("v7 metrics overview series", v7_st == 200 and len(v7_mo["data"]["series"]) == 30 and v7_mo["data"]["requests_total"] > 0)
+
 print("== v2: cleanup users ==")
 check("purge A/B buckets", purge_bucket(BUCKET_A) == 200 and purge_bucket(BUCKET_B) == 200)
 status, _ = jreq("DELETE", f"/api/users/{user_a_id}", token)

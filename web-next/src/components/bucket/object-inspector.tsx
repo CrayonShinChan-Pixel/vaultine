@@ -4,6 +4,7 @@ import {
   CheckIcon,
   DownloadIcon,
   FileTextIcon,
+  GitCompareArrowsIcon,
   HistoryIcon,
   InfoIcon,
   LockIcon,
@@ -21,6 +22,7 @@ import {
 import { CopyButton, FileIconBadge, FormInput, FormSelect, LoadingRows, PaginationBar } from "@/components/design"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
+import { Checkbox } from "@/components/ui/checkbox"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 import { Separator } from "@/components/ui/separator"
@@ -316,7 +318,9 @@ function SelectDialog({
   open: boolean
   onOpenChange: (o: boolean) => void
 }) {
-  const [sql, setSql] = React.useState("SELECT * FROM s3object LIMIT 20")
+  const [sql, setSql] = React.useState(
+    "SELECT * FROM s3object WHERE size > 0 ORDER BY size DESC LIMIT 20",
+  )
   const [result, setResult] = React.useState<{ columns: string[]; rows: unknown[][]; row_count: number; truncated: boolean } | null>(null)
   const [error, setError] = React.useState<string | null>(null)
   const [running, setRunning] = React.useState(false)
@@ -343,7 +347,11 @@ function SelectDialog({
           onChange={(e) => setSql(e.target.value)}
           className="h-24 resize-none rounded-[10px] font-mono text-[11px]"
           spellCheck={false}
+          placeholder="SELECT * FROM s3object WHERE col = 'x' ORDER BY col LIMIT 20"
         />
+        <p className="-mt-1 text-[10.5px] leading-5 text-[var(--ink-3)]">
+          支持自动识别 CSV / TSV / JSON / NDJSON（含 .gz 压缩）；SQL 支持 WHERE/AND/OR/NOT、IN、BETWEEN、LIKE/ILIKE、IS NULL、GROUP BY、ORDER BY、LIMIT/OFFSET、DISTINCT 以及 COUNT/SUM/AVG/MIN/MAX 与 LOWER/UPPER/TRIM/LENGTH/COALESCE/CONCAT/ABS。
+        </p>
         <div className="flex items-center gap-2">
           <Button size="sm" onClick={() => void run()} disabled={running || !sql.trim()}>
             {running ? "查询中…" : "执行查询"}
@@ -542,6 +550,15 @@ function VersionsTab({ bucket, obj, onChanged }: { bucket: string; obj: ObjectDe
     [bucket, obj.key, page],
   )
   const [busy, setBusy] = React.useState<string | null>(null)
+  const [selected, setSelected] = React.useState<Set<string>>(new Set())
+  const [comparePair, setComparePair] = React.useState<{ v1: ObjectVersion; v2: ObjectVersion } | null>(null)
+
+  React.useEffect(() => {
+    setSelected(new Set())
+  }, [bucket, obj.key, page])
+
+  const list = versions.data?.items ?? []
+  const selectedVersions = list.filter((v) => v.version_id && selected.has(v.version_id) && !v.is_delete_marker)
 
   const act = async (fn: () => Promise<unknown>, okMsg: string) => {
     setBusy(okMsg)
@@ -557,16 +574,84 @@ function VersionsTab({ bucket, obj, onChanged }: { bucket: string; obj: ObjectDe
     }
   }
 
+  const toggle = (vid: string) =>
+    setSelected((prev) => {
+      const next = new Set(prev)
+      if (next.has(vid)) next.delete(vid)
+      else next.add(vid)
+      return next
+    })
+
+  const batchRestore = async () => {
+    const items = selectedVersions
+      .filter((v) => v.version_id)
+      .map((v) => ({ key: obj.key, version_id: v.version_id }))
+    if (items.length === 0) return
+    setBusy("批量恢复")
+    try {
+      const res = await bucketApi.batchRestoreVersions(bucket, items)
+      if (res.errors.length > 0) {
+        toast.warning(`已恢复 ${res.restored} 个版本，${res.errors.length} 个失败`)
+      } else {
+        toast.success(`已恢复 ${res.restored} 个版本为当前对象`)
+      }
+      setSelected(new Set())
+      versions.reload()
+      onChanged()
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "批量恢复失败")
+    } finally {
+      setBusy(null)
+    }
+  }
+
   if (versions.initialLoading) return <LoadingRows rows={3} className="border-0 shadow-none" />
   if (versions.error) return <p className="py-6 text-center text-[12px] text-[var(--rose)]">{versions.error.message}</p>
 
-  const list = versions.data?.items ?? []
   if (list.length === 0) {
     return <p className="py-8 text-center text-[12px] text-[var(--ink-3)]">该对象没有历史版本（版本控制未开启）</p>
   }
 
+  const canCompare = selectedVersions.length === 2
+
   return (
     <div className="flex flex-col gap-2">
+      {selected.size > 0 ? (
+        <div className="flex flex-wrap items-center gap-2 rounded-xl border border-[var(--line)] bg-[var(--surface-2)] px-3 py-2">
+          <span className="text-[11.5px] text-[var(--ink-2)]">已选择 {selectedVersions.length} 个版本</span>
+          <div className="ml-auto flex flex-wrap items-center gap-1.5">
+            <Button
+              size="xs"
+              variant="outline"
+              disabled={busy !== null || selectedVersions.length === 0}
+              onClick={() => void batchRestore()}
+            >
+              <RotateCcwIcon className="size-3" />
+              批量恢复
+            </Button>
+            <Button
+              size="xs"
+              variant="outline"
+              disabled={!canCompare}
+              title={canCompare ? "对比选中的两个版本" : "请选择恰好两个非删除标记版本"}
+              onClick={() => {
+                if (selectedVersions.length === 2) {
+                  setComparePair({ v1: selectedVersions[0], v2: selectedVersions[1] })
+                }
+              }}
+            >
+              <GitCompareArrowsIcon className="size-3" />
+              版本对比
+            </Button>
+            <Button size="xs" variant="ghost" onClick={() => setSelected(new Set())}>
+              取消选择
+            </Button>
+          </div>
+        </div>
+      ) : (
+        <p className="text-[10.5px] text-[var(--ink-3)]">勾选版本可批量恢复，或选择两个版本对比内容与元数据差异。</p>
+      )}
+
       {list.map((v: ObjectVersion, i) => (
         <div
           key={v.version_id ?? i}
@@ -575,6 +660,12 @@ function VersionsTab({ bucket, obj, onChanged }: { bucket: string; obj: ObjectDe
             v.is_latest && "border-[var(--brand)]/30 bg-[var(--brand-soft)]/40",
           )}
         >
+          <Checkbox
+            checked={!!v.version_id && selected.has(v.version_id)}
+            disabled={v.is_delete_marker || !v.version_id}
+            onCheckedChange={() => v.version_id && toggle(v.version_id)}
+            aria-label={`选择版本 ${v.version_id}`}
+          />
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-2">
               <span className="truncate font-mono text-[11px]">{(v.version_id ?? "—").slice(0, 12)}…</span>
@@ -624,7 +715,116 @@ function VersionsTab({ bucket, obj, onChanged }: { bucket: string; obj: ObjectDe
         onPageChange={setPage}
         className="mt-2"
       />
+
+      <VersionCompareDialog
+        bucket={bucket}
+        keyName={obj.key}
+        pair={comparePair}
+        onOpenChange={(o) => !o && setComparePair(null)}
+      />
     </div>
+  )
+}
+
+function VersionCompareDialog({
+  bucket,
+  keyName,
+  pair,
+  onOpenChange,
+}: {
+  bucket: string
+  keyName: string
+  pair: { v1: ObjectVersion; v2: ObjectVersion } | null
+  onOpenChange: (o: boolean) => void
+}) {
+  const compare = useAsync(
+    () =>
+      pair
+        ? bucketApi.compareVersions(bucket, keyName, pair.v1.version_id, pair.v2.version_id)
+        : Promise.resolve(null),
+    [bucket, keyName, pair?.v1.version_id, pair?.v2.version_id],
+    { enabled: !!pair },
+  )
+  const data = compare.data
+  return (
+    <Dialog open={!!pair} onOpenChange={onOpenChange}>
+      <DialogContent className="sm:max-w-3xl">
+        <DialogHeader>
+          <DialogTitle>版本对比</DialogTitle>
+          <DialogDescription className="break-all">
+            {keyName} · {pair?.v1.version_id.slice(0, 12)}… ↔ {pair?.v2.version_id.slice(0, 12)}…
+          </DialogDescription>
+        </DialogHeader>
+        {compare.initialLoading ? (
+          <div className="h-40 animate-pulse rounded-xl bg-[var(--surface-3)]" />
+        ) : compare.error ? (
+          <p className="text-[12px] text-[var(--rose)]">{compare.error.message}</p>
+        ) : data ? (
+          <div className="flex max-h-[62vh] flex-col gap-3 overflow-y-auto text-[12px]">
+            <div className="grid gap-2">
+              <p className="text-[11px] font-medium text-[var(--ink-2)]">元数据差异</p>
+              {data.changes.length === 0 ? (
+                <p className="text-[11.5px] text-[var(--ink-3)]">元数据完全一致</p>
+              ) : (
+                <div className="overflow-hidden rounded-xl border border-[var(--line)]">
+                  {data.changes.map((c, i) => (
+                    <div key={i} className="grid grid-cols-[110px_1fr] gap-2 border-b border-[var(--line)] px-3 py-2 last:border-0">
+                      <span className="font-mono text-[11px] text-[var(--ink-3)]">{c.field}</span>
+                      <span className="min-w-0 font-mono text-[10.5px] break-all">
+                        <span className="text-[var(--rose)]">{JSON.stringify(c.left)}</span>
+                        <span className="mx-1.5 text-[var(--ink-3)]">→</span>
+                        <span className="text-[var(--brand-strong)] dark:text-[var(--brand)]">{JSON.stringify(c.right)}</span>
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+            <div className="flex flex-col gap-2">
+              <p className="text-[11px] font-medium text-[var(--ink-2)]">内容差异</p>
+              {data.content.same ? (
+                <p className="text-[11.5px] text-[var(--ink-3)]">两个版本的内容完全一致</p>
+              ) : !data.content.comparable ? (
+                <p className="text-[11.5px] text-[var(--ink-3)]">
+                  {data.content.reason ?? "无法对比内容"}
+                </p>
+              ) : data.content.text && data.content.diff.length > 0 ? (
+                <div className="max-h-72 overflow-auto rounded-xl border border-[var(--line)] bg-[var(--surface-2)] font-mono text-[11px] leading-relaxed">
+                  {data.content.diff.map((line, i) => (
+                    <div
+                      key={i}
+                      className={cn(
+                        "flex gap-2 px-2.5 py-0.5 whitespace-pre-wrap break-all",
+                        line.op === "add" && "bg-[var(--brand-soft)]/60 text-[var(--brand-strong)] dark:text-[var(--brand)]",
+                        line.op === "del" && "bg-[var(--rose-soft)]/60 text-[var(--rose)]",
+                        line.op === "info" && "text-[var(--ink-3)]",
+                      )}
+                    >
+                      <span className="w-4 shrink-0 select-none text-center text-[var(--ink-3)]">
+                        {line.op === "add" ? "+" : line.op === "del" ? "-" : line.op === "same" ? " " : "i"}
+                      </span>
+                      <span className="min-w-0 flex-1">{line.text}</span>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <p className="text-[11.5px] text-[var(--ink-3)]">
+                  {data.content.reason ?? "二进制内容不同"}
+                </p>
+              )}
+              {data.content.diff_truncated ? (
+                <p className="text-[10.5px] text-[var(--amber)]">差异过大，结果已截断。</p>
+              ) : null}
+            </div>
+          </div>
+        ) : null}
+        <DialogFooter>
+          <Button variant="outline" onClick={() => onOpenChange(false)}>
+            关闭
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   )
 }
 

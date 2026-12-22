@@ -97,6 +97,11 @@ export interface ObjectVersion {
   is_delete_marker: boolean
 }
 
+export interface LifecycleTransition {
+  days: number
+  storage_class: string
+}
+
 export interface LifecycleRule {
   id?: string
   prefix: string
@@ -105,6 +110,7 @@ export interface LifecycleRule {
   abort_multipart_days: number
   noncurrent_expire_days: number
   transition_days?: number
+  transitions?: LifecycleTransition[]
   tag_key?: string | null
   tag_value?: string | null
 }
@@ -132,8 +138,17 @@ export interface BucketConfig {
     prefix?: string
     delete_sync?: boolean
   } | null
-  notification: { url?: string; events?: string[]; prefix?: string; suffix?: string } | null
+  notification: {
+    type?: "webhook" | "redis" | "log"
+    url?: string
+    channel?: string
+    events?: string[]
+    prefix?: string
+    suffix?: string
+    has_secret?: boolean
+  } | null
   inventory?: { enabled?: boolean; target_bucket?: string; prefix?: string } | null
+  logging?: { enabled?: boolean; target_bucket?: string; target_prefix?: string } | null
 }
 
 export interface AccessKey {
@@ -231,6 +246,11 @@ export interface PresignedLink {
   revoked: boolean
   created_at: string
   url: string
+  has_password?: boolean
+  max_downloads?: number | null
+  download_count?: number
+  note?: string
+  last_download_at?: string | null
 }
 
 export interface PresignResult {
@@ -238,6 +258,9 @@ export interface PresignResult {
   expires_at: number
   expires_secs: number
   id: number
+  has_password?: boolean
+  max_downloads?: number | null
+  note?: string
 }
 
 export interface LoginSession {
@@ -303,9 +326,101 @@ export interface BatchJob {
   done: number
   errors: unknown
   error_count: number
+  cancel_requested?: boolean
   created_by: string
   created_at: string
   finished_at: string | null
+}
+
+export interface VersionCompareResult {
+  key: string
+  v1: Record<string, unknown>
+  v2: Record<string, unknown>
+  changes: { field: string; left: unknown; right: unknown }[]
+  content: {
+    comparable: boolean
+    same: boolean
+    text: boolean
+    reason: string | null
+    diff: { op: "same" | "add" | "del" | "info"; line_a?: number; line_b?: number; text: string }[]
+    diff_truncated: boolean
+  }
+}
+
+export interface BackupRun {
+  id: number
+  kind: string
+  status: string
+  summary: unknown
+  error: string
+  created_by: string
+  created_at: string
+  finished_at: string | null
+}
+
+export interface BackupVerifyResult {
+  ok: boolean
+  source: string
+  bucket: string
+  key: string
+  size: number
+  entries: number
+  total_uncompressed_bytes: number
+  config_ok: boolean
+  backup_buckets: number
+  buckets_csv_rows: number
+  missing_buckets: string[]
+  drift: { bucket: string; field: string; backup: unknown; current: unknown }[]
+  errors: string[]
+  verified_at: string
+}
+
+export interface MetricsPoint {
+  ts: number
+  requests: number
+  errors: number
+  client_errors: number
+  avg_ms: number
+  max_ms: number
+}
+
+export interface MetricsOverview {
+  series: MetricsPoint[]
+  minutes: number
+  window_minutes: number
+  qps: number
+  error_rate: number
+  client_error_rate: number
+  avg_latency_ms: number
+  max_latency_ms: number
+  requests_5m: number
+  errors_5m: number
+  client_errors_5m: number
+  requests_total: number
+  errors_total: number
+  avg_latency_ms_all: number
+  uptime_secs: number
+  generated_at: string
+}
+
+export interface NotificationStats {
+  pending: number
+  done: number
+  failed: number
+  total: number
+  failure_rate: number
+  avg_attempts: number
+  max_attempts: number
+  recent_failures: {
+    id: number
+    event: string
+    bucket: string
+    key: string
+    url: string
+    attempts: number
+    last_error: string
+    created_at: string
+  }[]
 }
 
 export interface FolderOpResult {
@@ -347,8 +462,11 @@ export interface SystemSettings {
   backup_target_bucket: string
   backup_keep: number
   alert_webhook_url: string
+  alert_webhook_has_secret: boolean
   alert_disk_pct: number
   alert_quota_pct: number
+  read_only_mode: boolean
+  maintenance_mode: boolean
   oidc_issuer: string
   oidc_client_id: string
   oidc_has_secret: boolean
@@ -725,6 +843,13 @@ export const buckets = {
     api<UploadResult>(`${bucketPath(name)}/versions/restore`, { method: "POST", body: { key, version_id } }),
   deleteVersion: (name: string, key: string, version_id: string) =>
     api<Record<string, never>>(`${bucketPath(name)}/versions${qs({ key, version_id })}`, { method: "DELETE" }),
+  batchRestoreVersions: (name: string, items: { key: string; version_id: string }[]) =>
+    api<{ restored: number; errors: unknown[]; total: number }>(`${bucketPath(name)}/versions/batch-restore`, {
+      method: "POST",
+      body: { items },
+    }),
+  compareVersions: (name: string, key: string, v1: string, v2: string) =>
+    api<VersionCompareResult>(`${bucketPath(name)}/versions/compare${qs({ key, v1, v2 })}`),
 
   tags: (name: string, key: string) =>
     api<{ key: string; tags: Record<string, string> }>(`${bucketPath(name)}/tags${qs({ key })}`),
@@ -749,8 +874,16 @@ export const buckets = {
   replicationStatus: (name: string, key: string) =>
     api<ReplicationStatus>(`${bucketPath(name)}/replication-status${qs({ key })}`),
 
-  presign: (name: string, key: string, expires_secs: number) =>
-    api<PresignResult>(`${bucketPath(name)}/presign`, { method: "POST", body: { key, expires_secs } }),
+  presign: (
+    name: string,
+    key: string,
+    expires_secs: number,
+    opts: { password?: string; max_downloads?: number | null; note?: string } = {},
+  ) =>
+    api<PresignResult>(`${bucketPath(name)}/presign`, {
+      method: "POST",
+      body: { key, expires_secs, ...opts },
+    }),
 
   content: (name: string, key: string) =>
     api<ObjectContent>(`${bucketPath(name)}/content${qs({ key })}`),
@@ -760,8 +893,16 @@ export const buckets = {
       { method: "PUT", body: { content } },
     ),
   exif: (name: string, key: string) => api<ExifResult>(`${bucketPath(name)}/exif${qs({ key })}`),
-  select: (name: string, key: string, sql: string) =>
-    api<SelectResult>(`${bucketPath(name)}/select`, { method: "POST", body: { key, sql } }),
+  select: (
+    name: string,
+    key: string,
+    sql: string,
+    opts: { delimiter?: string; header?: boolean; format?: string } = {},
+  ) =>
+    api<SelectResult>(`${bucketPath(name)}/select`, {
+      method: "POST",
+      body: { key, sql, ...opts },
+    }),
   runInventory: (name: string) => api<unknown>(`${bucketPath(name)}/inventory/run`, { method: "POST" }),
 
   multipartUploads: (name: string, limit = 20, offset = 0) =>
@@ -887,6 +1028,21 @@ export const recycle = {
     api<unknown>("/api/recycle/restore", { method: "POST", body: { bucket, key } }),
   purge: (bucket: string, key: string) =>
     api<unknown>("/api/recycle/purge", { method: "POST", body: { bucket, key } }),
+  batchRestore: (items: { bucket: string; key: string }[]) =>
+    api<{ restored: number; errors: { bucket: string; key: string; error: string }[] }>(
+      "/api/recycle/restore",
+      { method: "POST", body: { items } },
+    ),
+  batchPurge: (items: { bucket: string; key: string }[]) =>
+    api<{ purged: number; errors: { bucket: string; key: string; error: string }[] }>(
+      "/api/recycle/purge",
+      { method: "POST", body: { items } },
+    ),
+  empty: (bucket?: string) =>
+    api<{ purged: number; total: number; errors: { bucket: string; key: string; error: string }[] }>(
+      "/api/recycle/empty",
+      { method: "POST", body: bucket ? { bucket } : {} },
+    ),
 }
 
 export const shares = {
@@ -901,19 +1057,27 @@ export const batchJobs = {
   list: (limit = 20, offset = 0) =>
     api<Paged<BatchJob>>(`/api/batch-jobs${qs({ limit, offset })}`),
   create: (body: {
-    kind: "copy" | "tag" | "restore"
+    kind: "copy" | "tag" | "restore" | "move" | "rename"
     bucket: string
     keys: string[]
     target_bucket?: string
     target_prefix?: string
     tags?: Record<string, string>
     restore_days?: number
+    rename_find?: string
+    rename_replace?: string
   }) =>
     api<{ id: number; kind: string; status: string; total: number; done: number }>("/api/batch-jobs", {
       method: "POST",
       body,
     }),
   get: (id: number) => api<BatchJob>(`/api/batch-jobs/${id}`),
+  cancel: (id: number) => api<BatchJob>(`/api/batch-jobs/${id}/cancel`, { method: "POST" }),
+  retry: (id: number) =>
+    api<{ id: number; kind: string; status: string; total: number; done: number }>(
+      `/api/batch-jobs/${id}/retry`,
+      { method: "POST" },
+    ),
 }
 
 export const migrations = {
@@ -934,8 +1098,20 @@ export const admin = {
   saveSettings: (body: Partial<SystemSettings> & Record<string, unknown>) =>
     api<SystemSettings>("/api/admin/settings", { method: "PUT", body }),
 
-  audit: (params: { limit?: number; offset?: number; action?: string } = {}) =>
-    api<Paged<AuditItem>>(`/api/admin/audit${qs(params)}`),
+  audit: (
+    params: {
+      limit?: number
+      offset?: number
+      action?: string
+      actor?: string
+      target?: string
+      q?: string
+      from?: string
+      to?: string
+    } = {},
+  ) => api<Paged<AuditItem>>(`/api/admin/audit${qs(params)}`),
+  auditDetail: (id: number) =>
+    api<AuditItem & { detail_json?: unknown }>(`/api/admin/audit/${id}`),
   auditExportCsv: async () => {
     const blob = await fetchBlob("/api/admin/audit/export.csv")
     saveBlob(blob, "audit-log.csv")
@@ -948,6 +1124,23 @@ export const admin = {
     const blob = await fetchBlob("/api/admin/export")
     saveBlob(blob, "vaultine-config.json")
   },
+  importConfig: (config: unknown, dry_run = false) =>
+    api<{
+      dry_run: boolean
+      settings_applied: number
+      buckets_created: number
+      buckets_updated: number
+      warnings: string[]
+      errors: unknown[]
+      ignored_fields: string[]
+    }>("/api/admin/import", { method: "POST", body: { config, dry_run } }),
+  metricsOverview: (minutes = 60) =>
+    api<MetricsOverview>(`/api/admin/metrics/overview${qs({ minutes })}`),
+  backupRuns: (limit = 20, offset = 0, kind?: string) =>
+    api<Paged<BackupRun>>(`/api/admin/backup/runs${qs({ limit, offset, kind })}`),
+  verifyBackup: (body: { source?: string; bucket?: string; key?: string } = {}) =>
+    api<BackupVerifyResult>("/api/admin/backup/verify", { method: "POST", body }),
+  notificationStats: () => api<NotificationStats>("/api/admin/notifications/stats"),
 
   health: () => api<HealthDetail>("/api/admin/health-detail"),
   logs: (level?: string, limit = 100, offset = 0) =>

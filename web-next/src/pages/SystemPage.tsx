@@ -1,4 +1,4 @@
-import { ActivityIcon, ArrowRightIcon, BellIcon, ClockIcon, KeyRoundIcon, ServerIcon, WorkflowIcon } from "lucide-react"
+import { ActivityIcon, ArrowRightIcon, BellIcon, ChartLineIcon, ClockIcon, KeyRoundIcon, ServerIcon, WorkflowIcon } from "lucide-react"
 
 import { PageHeader } from "@/components/design"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
@@ -8,6 +8,7 @@ import { JobsTab } from "./system/JobsTab"
 import { LogsTab } from "./system/LogsTab"
 import { MaintenanceTab } from "./system/MaintenanceTab"
 import { MigrateTab } from "./system/MigrateTab"
+import { MonitorTab } from "./system/MonitorTab"
 import { SettingsTab } from "./system/SettingsTab"
 
 export function SystemPage() {
@@ -20,6 +21,10 @@ export function SystemPage() {
           <TabsTrigger value="health">
             <ActivityIcon />
             健康
+          </TabsTrigger>
+          <TabsTrigger value="monitor">
+            <ChartLineIcon />
+            监控
           </TabsTrigger>
           <TabsTrigger value="settings">
             <ServerIcon />
@@ -49,6 +54,9 @@ export function SystemPage() {
 
         <TabsContent value="health">
           <HealthTab />
+        </TabsContent>
+        <TabsContent value="monitor">
+          <MonitorTab />
         </TabsContent>
         <TabsContent value="settings">
           <SettingsTab />

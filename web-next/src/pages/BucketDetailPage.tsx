@@ -44,7 +44,7 @@ import {
 import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/input-group"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
-import { useUploadCompleted, useUploads } from "@/context/uploads"
+import { useUploadCompleted, useUploads, type UploadInput } from "@/context/uploads"
 import { useAsync, useDebounced } from "@/hooks/use-async"
 import { useLastNonNull } from "@/hooks/use-last-non-null"
 import {
@@ -66,7 +66,44 @@ type PendingOp =
   | { type: "move"; key: string; isFolder: boolean }
   | { type: "copy"; key: string; isFolder: boolean }
 
+type BatchKind = "copy" | "tag" | "restore" | "move" | "rename"
+
 const PAGE_SIZE = 30
+
+interface DroppedTree {
+  files: UploadInput[]
+  emptyDirs: string[]
+}
+
+async function readAllDirEntries(reader: FileSystemDirectoryReader): Promise<FileSystemEntry[]> {
+  const all: FileSystemEntry[] = []
+  for (let i = 0; i < 200; i += 1) {
+    const batch = await new Promise<FileSystemEntry[]>((resolve) => reader.readEntries(resolve, () => resolve([])))
+    if (batch.length === 0) break
+    all.push(...batch)
+  }
+  return all
+}
+
+async function collectDroppedEntry(entry: FileSystemEntry, parentPath: string, out: DroppedTree): Promise<void> {
+  if (entry.isFile) {
+    const file = await new Promise<File | null>((resolve) =>
+      (entry as FileSystemFileEntry).file(resolve, () => resolve(null)),
+    )
+    if (!file) return
+    out.files.push({ file, relativePath: parentPath ? `${parentPath}/${file.name}` : file.name })
+  } else if (entry.isDirectory) {
+    const dirPath = parentPath ? `${parentPath}/${entry.name}` : entry.name
+    const children = await readAllDirEntries((entry as FileSystemDirectoryEntry).createReader())
+    if (children.length === 0) {
+      out.emptyDirs.push(dirPath)
+      return
+    }
+    for (const child of children) {
+      await collectDroppedEntry(child, dirPath, out)
+    }
+  }
+}
 
 export function BucketDetailPage() {
   const { bucket = "" } = useParams()
@@ -106,7 +143,7 @@ export function BucketDetailPage() {
   const [batchDeleteOpen, setBatchDeleteOpen] = React.useState(false)
   const [busy, setBusy] = React.useState(false)
   const [dragging, setDragging] = React.useState(false)
-  const [batchKind, setBatchKind] = React.useState<"copy" | "tag" | "restore" | null>(null)
+  const [batchKind, setBatchKind] = React.useState<BatchKind | null>(null)
   const [batchField1, setBatchField1] = React.useState("")
   const [batchField2, setBatchField2] = React.useState("")
   const inspectShown = useLastNonNull(inspectKey)
@@ -116,7 +153,13 @@ export function BucketDetailPage() {
   const pendingShown = useLastNonNull(pending)
   const deleteShown = useLastNonNull(deleteTarget)
   const fileInput = React.useRef<HTMLInputElement>(null)
+  const folderInput = React.useRef<HTMLInputElement>(null)
   const [resumable, setResumable] = React.useState<ResumeRecord[]>([])
+
+  React.useEffect(() => {
+    folderInput.current?.setAttribute("webkitdirectory", "")
+    folderInput.current?.setAttribute("directory", "")
+  }, [])
 
   useUploadCompleted(bucket, () => listing.reload())
 
@@ -152,10 +195,49 @@ export function BucketDetailPage() {
     navigate(`/buckets/${encodeURIComponent(bucket)}?prefix=${encodeURIComponent(p)}`)
   }
 
-  const upload = (files: FileList | File[] | null) => {
+  const upload = (files: FileList | File[] | UploadInput[] | null) => {
     if (!files || files.length === 0) return
     enqueue(bucket, searching ? "" : prefix, files)
     toast.success(`已加入上传队列（${files.length} 个文件）`)
+  }
+
+  const handleDrop = async (e: React.DragEvent) => {
+    e.preventDefault()
+    setDragging(false)
+    const dt = e.dataTransfer
+    const entries = Array.from(dt.items ?? [])
+      .map((item) => (typeof item.webkitGetAsEntry === "function" ? item.webkitGetAsEntry() : null))
+      .filter((entry): entry is FileSystemEntry => !!entry)
+    if (entries.length === 0) {
+      upload(dt.files)
+      return
+    }
+    const tree: DroppedTree = { files: [], emptyDirs: [] }
+    for (const entry of entries) {
+      await collectDroppedEntry(entry, "", tree)
+    }
+    const targetPrefix = searching ? "" : prefix
+    if (tree.files.length > 0) {
+      upload(tree.files)
+    }
+    if (tree.emptyDirs.length > 0) {
+      let created = 0
+      for (const dir of tree.emptyDirs) {
+        try {
+          await bucketApi.createFolder(bucket, `${targetPrefix}${dir}/`)
+          created += 1
+        } catch {
+          // 单个空目录创建失败不影响其它上传
+        }
+      }
+      if (created > 0) {
+        toast.success(`已创建 ${created} 个空文件夹`)
+        listing.reload()
+      }
+    }
+    if (tree.files.length === 0 && tree.emptyDirs.length === 0) {
+      toast.error("没有可上传的文件")
+    }
   }
 
   const handleDelete = async () => {
@@ -207,7 +289,7 @@ export function BucketDetailPage() {
     }
   }
 
-  const openBatch = (kind: "copy" | "tag" | "restore") => {
+  const openBatch = (kind: BatchKind) => {
     setBatchField1("")
     setBatchField2("")
     setBatchKind(kind)
@@ -226,6 +308,24 @@ export function BucketDetailPage() {
           keys,
           target_bucket: batchField1.trim() || bucket,
           target_prefix: batchField2.trim() || undefined,
+        })
+      } else if (batchKind === "move") {
+        const raw = batchField1.trim()
+        if (!raw) throw new Error("请输入目标前缀")
+        await batchJobs.create({
+          kind: "move",
+          bucket,
+          keys,
+          target_prefix: raw.endsWith("/") ? raw : `${raw}/`,
+        })
+      } else if (batchKind === "rename") {
+        if (!batchField1) throw new Error("请输入要查找的文本")
+        await batchJobs.create({
+          kind: "rename",
+          bucket,
+          keys,
+          rename_find: batchField1,
+          rename_replace: batchField2,
         })
       } else if (batchKind === "tag") {
         if (!batchField1.trim()) throw new Error("请输入标签键")
@@ -284,9 +384,7 @@ export function BucketDetailPage() {
         if (e.currentTarget === e.target) setDragging(false)
       }}
       onDrop={(e) => {
-        e.preventDefault()
-        setDragging(false)
-        upload(e.dataTransfer.files)
+        void handleDrop(e)
       }}
     >
       <PageHeader
@@ -308,6 +406,16 @@ export function BucketDetailPage() {
               <Settings2Icon className="size-3.5" />
               设置
             </Button>
+            <Button
+              variant="outline"
+              size="sm"
+              className="h-9 rounded-[10px]"
+              onClick={() => folderInput.current?.click()}
+              title="选择文件夹并保留目录结构上传"
+            >
+              <FolderOpenIcon className="size-3.5" />
+              上传文件夹
+            </Button>
             <Button size="sm" className="h-9 rounded-[10px]" onClick={() => fileInput.current?.click()}>
               <UploadIcon className="size-3.5" />
               上传
@@ -318,6 +426,16 @@ export function BucketDetailPage() {
 
       <input
         ref={fileInput}
+        type="file"
+        multiple
+        className="hidden"
+        onChange={(e) => {
+          upload(e.target.files)
+          e.currentTarget.value = ""
+        }}
+      />
+      <input
+        ref={folderInput}
         type="file"
         multiple
         className="hidden"
@@ -681,6 +799,14 @@ export function BucketDetailPage() {
                   <CopyIcon className="size-3.5" />
                   复制
                 </Button>
+                <Button size="sm" variant="ghost" className="rounded-lg" onClick={() => openBatch("move")}>
+                  <FileUpIcon className="size-3.5" />
+                  移动
+                </Button>
+                <Button size="sm" variant="ghost" className="rounded-lg" onClick={() => openBatch("rename")}>
+                  <PencilIcon className="size-3.5" />
+                  重命名
+                </Button>
                 <Button size="sm" variant="ghost" className="rounded-lg" onClick={() => openBatch("tag")}>
                   标签
                 </Button>
@@ -808,7 +934,15 @@ export function BucketDetailPage() {
         <DialogContent className="sm:max-w-md">
           <DialogHeader>
             <DialogTitle>
-              {batchKind === "copy" ? "批量复制" : batchKind === "tag" ? "批量打标签" : "批量解冻"}
+              {batchKind === "copy"
+                ? "批量复制"
+                : batchKind === "move"
+                  ? "批量移动"
+                  : batchKind === "rename"
+                    ? "批量重命名"
+                    : batchKind === "tag"
+                      ? "批量打标签"
+                      : "批量解冻"}
             </DialogTitle>
           </DialogHeader>
           <div className="flex flex-col gap-3">
@@ -816,6 +950,31 @@ export function BucketDetailPage() {
               <>
                 <FormInput label="目标桶" value={batchField1} onChange={setBatchField1} placeholder="留空 = 当前桶" />
                 <FormInput label="目标前缀" value={batchField2} onChange={setBatchField2} placeholder="可选" />
+              </>
+            ) : batchKind === "move" ? (
+              <FormInput
+                label="目标前缀（保留原对象路径）"
+                value={batchField1}
+                onChange={setBatchField1}
+                placeholder="archive/"
+                className="font-mono text-xs"
+              />
+            ) : batchKind === "rename" ? (
+              <>
+                <FormInput
+                  label="查找文件名中的文本"
+                  value={batchField1}
+                  onChange={setBatchField1}
+                  placeholder="old"
+                  className="font-mono text-xs"
+                />
+                <FormInput
+                  label="替换为（留空 = 删除）"
+                  value={batchField2}
+                  onChange={setBatchField2}
+                  placeholder="new"
+                  className="font-mono text-xs"
+                />
               </>
             ) : batchKind === "tag" ? (
               <>

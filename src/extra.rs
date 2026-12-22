@@ -34,6 +34,28 @@ fn admin_or_err(user: &UserInfo) -> Result<(), Response> {
     api::require_admin(user)
 }
 
+async fn decrypt_setting_secret(state: &AppState, key: &str) -> Option<String> {
+    let stored = state.get_setting(key).await.unwrap_or_default();
+    if stored.is_empty() {
+        None
+    } else {
+        auth::decrypt_secret(&state.master_key, &stored)
+    }
+}
+
+fn decrypt_row_secret(state: &AppState, row: &sqlx::postgres::PgRow) -> Option<String> {
+    let stored: String = row
+        .try_get::<Option<String>, _>("secret_encrypted")
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    if stored.is_empty() {
+        None
+    } else {
+        auth::decrypt_secret(&state.master_key, &stored)
+    }
+}
+
 async fn live_meta(
     state: &AppState,
     user: &UserInfo,
@@ -1030,13 +1052,18 @@ pub async fn run_external_backup(state: &AppState) -> Result<Value, String> {
         .await
         .unwrap_or_default();
     if endpoint.is_empty() || bucket.is_empty() || access_key.is_empty() || secret_stored.is_empty() {
-        return Err(
-            "external backup is not configured (endpoint/bucket/access_key/secret required)"
-                .to_string(),
-        );
+        let msg = "external backup is not configured (endpoint/bucket/access_key/secret required)";
+        store::record_backup_run(state, "external_backup", "failed", &json!({}), msg).await;
+        return Err(msg.to_string());
     }
-    let secret_key = auth::decrypt_secret(&state.master_key, &secret_stored)
-        .ok_or("external_backup_secret cannot be decrypted (master key changed?)")?;
+    let secret_key = match auth::decrypt_secret(&state.master_key, &secret_stored) {
+        Some(k) => k,
+        None => {
+            let msg = "external_backup_secret cannot be decrypted (master key changed?)";
+            store::record_backup_run(state, "external_backup", "failed", &json!({}), msg).await;
+            return Err(msg.to_string());
+        }
+    };
     let prefix = state
         .get_setting("external_backup_prefix")
         .await
@@ -1048,17 +1075,31 @@ pub async fn run_external_backup(state: &AppState) -> Result<Value, String> {
         .await
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| "us-east-1".to_string());
-    let rows = sqlx::query(
+    let rows = match sqlx::query(
         "SELECT bucket,key,etag,size,content_type FROM objects \
          WHERE NOT is_delete_marker ORDER BY bucket,key",
     )
     .fetch_all(&state.db)
     .await
-    .map_err(|e| format!("list objects: {}", e))?;
-    let client = reqwest::Client::builder()
+    {
+        Ok(r) => r,
+        Err(e) => {
+            let msg = format!("list objects: {}", e);
+            store::record_backup_run(state, "external_backup", "failed", &json!({}), &msg).await;
+            return Err(msg);
+        }
+    };
+    let client = match reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(600))
         .build()
-        .map_err(|e| format!("http client: {}", e))?;
+    {
+        Ok(c) => c,
+        Err(e) => {
+            let msg = format!("http client: {}", e);
+            store::record_backup_run(state, "external_backup", "failed", &json!({}), &msg).await;
+            return Err(msg);
+        }
+    };
     let (mut uploaded, mut skipped) = (0i64, 0i64);
     let mut errors: Vec<Value> = Vec::new();
     for r in &rows {
@@ -1165,15 +1206,27 @@ pub async fn run_external_backup(state: &AppState) -> Result<Value, String> {
             errors.len()
         ),
     );
+    let status = if errors.is_empty() {
+        "ok"
+    } else {
+        "completed_with_errors"
+    };
+    store::record_backup_run(state, "external_backup", status, &report, "").await;
     if let Some(webhook) = state.get_setting("alert_webhook_url").await {
         if !webhook.trim().is_empty() {
             let payload = json!({
                 "type": "external_backup",
                 "message": format!("external backup finished: uploaded {} skipped {} errors {}", uploaded, skipped, errors.len()),
-                "report": report,
+                "report": report.clone(),
                 "time": util::iso8601(Utc::now()),
             });
-            let _ = AppState::deliver_notification(webhook.trim(), &payload).await;
+            let secret = decrypt_setting_secret(state, "alert_webhook_secret").await;
+            let _ = AppState::deliver_notification_signed(
+                webhook.trim(),
+                &payload,
+                secret.as_deref(),
+            )
+            .await;
         }
     }
     Ok(report)
@@ -1526,7 +1579,8 @@ pub async fn alerts_test(
         "message": "Vaultine test alert webhook",
         "time": util::iso8601(Utc::now()),
     });
-    match AppState::deliver_notification(webhook.trim(), &payload).await {
+    let secret = decrypt_setting_secret(&state, "alert_webhook_secret").await;
+    match AppState::deliver_notification_signed(webhook.trim(), &payload, secret.as_deref()).await {
         Ok(()) => {
             state.audit("alert_webhook_test", "system", "");
             ok(json!({"sent": true}))
@@ -2187,6 +2241,15 @@ pub struct BatchJobReq {
     target_prefix: Option<String>,
     tags: Option<Value>,
     restore_days: Option<i64>,
+    rename_find: Option<String>,
+    rename_replace: Option<String>,
+}
+
+fn batch_terminal(status: &str) -> bool {
+    matches!(
+        status,
+        "completed" | "completed_with_errors" | "failed" | "error" | "cancelled"
+    )
 }
 
 fn batch_job_json(r: &sqlx::postgres::PgRow) -> Value {
@@ -2205,47 +2268,88 @@ fn batch_job_json(r: &sqlx::postgres::PgRow) -> Value {
         "done": r.get::<i64, _>("done"),
         "errors": errors,
         "error_count": errors.as_array().map(|a| a.len()).unwrap_or(0),
+        "cancel_requested": r.try_get::<bool, _>("cancel_requested").unwrap_or(false),
         "created_by": r.get::<String, _>("created_by"),
         "created_at": util::iso8601(r.get("created_at")),
         "finished_at": r.try_get::<Option<DateTime<Utc>>, _>("finished_at").ok().flatten().map(util::iso8601),
     })
 }
 
-pub async fn batch_create(
-    State(state): State<AppState>,
-    Extension(user): Extension<UserInfo>,
-    Json(req): Json<BatchJobReq>,
-) -> Response {
-    if !matches!(req.kind.as_str(), "copy" | "tag" | "restore") {
-        return err(StatusCode::BAD_REQUEST, "kind must be copy, tag or restore");
+async fn start_batch_job(
+    state: &AppState,
+    user: &UserInfo,
+    req: BatchJobReq,
+) -> Result<Value, Response> {
+    if !matches!(
+        req.kind.as_str(),
+        "copy" | "tag" | "restore" | "move" | "rename"
+    ) {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "kind must be copy, tag, restore, move or rename",
+        ));
     }
     if req.keys.is_empty() || req.keys.len() > 10000 || req.keys.iter().any(|k| k.is_empty()) {
-        return err(StatusCode::BAD_REQUEST, "keys must contain 1-10000 non-empty keys");
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "keys must contain 1-10000 non-empty keys",
+        ));
     }
     let action = match req.kind.as_str() {
-        "copy" => "s3:GetObject",
+        "copy" | "move" | "rename" => "s3:GetObject",
         _ => "s3:PutObject",
     };
-    if let Err(r) = api::authorize_bucket_action(&state, &user, &req.bucket, action, None).await {
-        return r;
+    if let Err(r) = api::authorize_bucket_action(state, user, &req.bucket, action, None).await {
+        return Err(r);
     }
     let target_bucket = req
         .target_bucket
         .clone()
         .filter(|b| !b.is_empty())
         .unwrap_or_else(|| req.bucket.clone());
-    if req.kind == "copy" {
+    if matches!(req.kind.as_str(), "copy" | "move") {
         if let Err(r) =
-            api::authorize_bucket_action(&state, &user, &target_bucket, "s3:PutObject", None).await
+            api::authorize_bucket_action(state, user, &target_bucket, "s3:PutObject", None).await
         {
-            return r;
+            return Err(r);
+        }
+    }
+    if matches!(req.kind.as_str(), "move" | "rename") {
+        if let Err(r) =
+            api::authorize_bucket_action(state, user, &req.bucket, "s3:PutObject", None).await
+        {
+            return Err(r);
         }
     }
     if req.kind == "tag" {
         match &req.tags {
             Some(Value::Object(_)) => {}
-            _ => return err(StatusCode::BAD_REQUEST, "tag jobs require a tags object"),
+            _ => return Err(err(StatusCode::BAD_REQUEST, "tag jobs require a tags object")),
         }
+    }
+    if req.kind == "move"
+        && req
+            .target_prefix
+            .as_deref()
+            .map(|p| p.trim().is_empty())
+            .unwrap_or(true)
+    {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "move jobs require a non-empty target_prefix",
+        ));
+    }
+    if req.kind == "rename"
+        && req
+            .rename_find
+            .as_deref()
+            .map(|s| s.is_empty())
+            .unwrap_or(true)
+    {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "rename jobs require a non-empty rename_find",
+        ));
     }
     let params = json!({
         "keys": req.keys,
@@ -2253,6 +2357,8 @@ pub async fn batch_create(
         "target_prefix": req.target_prefix,
         "tags": req.tags,
         "restore_days": req.restore_days,
+        "rename_find": req.rename_find,
+        "rename_replace": req.rename_replace,
     });
     let job_id: i64 = match sqlx::query_scalar(
         "INSERT INTO batch_jobs(kind,bucket,params,status,total,done,created_by) \
@@ -2267,7 +2373,7 @@ pub async fn batch_create(
     .await
     {
         Ok(id) => id,
-        Err(e) => return api::db_err(e),
+        Err(e) => return Err(api::db_err(e)),
     };
     state.audit(
         "batch_job_create",
@@ -2279,7 +2385,7 @@ pub async fn batch_create(
     tokio::spawn(async move {
         run_batch_job(job_state, job_id, req, target_bucket).await;
     });
-    ok(json!({
+    Ok(json!({
         "id": job_id,
         "kind": kind,
         "status": "running",
@@ -2288,15 +2394,64 @@ pub async fn batch_create(
     }))
 }
 
+pub async fn batch_create(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Json(req): Json<BatchJobReq>,
+) -> Response {
+    match start_batch_job(&state, &user, req).await {
+        Ok(v) => ok(v),
+        Err(r) => r,
+    }
+}
+
 async fn run_batch_job(state: AppState, job_id: i64, req: BatchJobReq, target_bucket: String) {
     let mut done: i64 = 0;
     let mut errors: Vec<Value> = Vec::new();
+    let mut cancelled = false;
     for key in &req.keys {
+        // Cooperative cancellation: checked before every key so a cancel
+        // requested from the console stops the job after the current key.
+        if let Ok(Some(row)) = sqlx::query(
+            "SELECT cancel_requested, status FROM batch_jobs WHERE id=$1",
+        )
+        .bind(job_id)
+        .fetch_optional(&state.db)
+        .await
+        {
+            let cancel: bool = row.try_get("cancel_requested").unwrap_or(false);
+            let status: String = row.try_get("status").unwrap_or_default();
+            if cancel || status == "cancelled" {
+                cancelled = true;
+                break;
+            }
+        }
         let result: Result<(), String> = async {
             match req.kind.as_str() {
-                "copy" => {
-                    let prefix = req.target_prefix.clone().unwrap_or_default();
-                    let dest_key = format!("{}{}", prefix, key);
+                "copy" | "move" | "rename" => {
+                    let dest_key = match req.kind.as_str() {
+                        "copy" => {
+                            let prefix = req.target_prefix.clone().unwrap_or_default();
+                            format!("{}{}", prefix, key)
+                        }
+                        "move" => {
+                            let prefix = req.target_prefix.clone().unwrap_or_default();
+                            format!("{}{}", prefix, key)
+                        }
+                        _ => {
+                            let (dir, base) = match key.rfind('/') {
+                                Some(i) => (&key[..=i], &key[i + 1..]),
+                                None => ("", key.as_str()),
+                            };
+                            let find = req.rename_find.clone().unwrap_or_default();
+                            let replace = req.rename_replace.clone().unwrap_or_default();
+                            let new_base = base.replace(&find, &replace);
+                            if new_base.is_empty() {
+                                return Err("rename produced an empty file name".to_string());
+                            }
+                            format!("{}{}", dir, new_base)
+                        }
+                    };
                     if target_bucket == req.bucket && dest_key == *key {
                         return Err("destination equals source (set target_bucket or target_prefix)".to_string());
                     }
@@ -2332,6 +2487,12 @@ async fn run_batch_job(state: AppState, job_id: i64, req: BatchJobReq, target_bu
                         )
                         .await
                         .map_err(|e| format!("{}", e))?;
+                    if matches!(req.kind.as_str(), "move" | "rename") {
+                        state
+                            .delete_object(&req.bucket, key)
+                            .await
+                            .map_err(|e| format!("copied but failed to delete source: {}", e))?;
+                    }
                     Ok(())
                 }
                 "tag" => {
@@ -2413,6 +2574,39 @@ async fn run_batch_job(state: AppState, job_id: i64, req: BatchJobReq, target_bu
             .bind(job_id)
             .execute(&state.db)
             .await;
+    }
+    if !cancelled {
+        // Re-check once after the final key so a cancel arriving during the
+        // last item is still honoured instead of overwritten by "completed".
+        if let Ok(Some(row)) = sqlx::query(
+            "SELECT cancel_requested, status FROM batch_jobs WHERE id=$1",
+        )
+        .bind(job_id)
+        .fetch_optional(&state.db)
+        .await
+        {
+            let cancel: bool = row.try_get("cancel_requested").unwrap_or(false);
+            let status: String = row.try_get("status").unwrap_or_default();
+            if cancel || status == "cancelled" {
+                cancelled = true;
+            }
+        }
+    }
+    if cancelled {
+        let _ = sqlx::query(
+            "UPDATE batch_jobs SET status='cancelled', done=$1, errors=$2, \
+             finished_at=coalesce(finished_at,now()) WHERE id=$3",
+        )
+        .bind(done)
+        .bind(json!(errors))
+        .bind(job_id)
+        .execute(&state.db)
+        .await;
+        store::log_line(
+            "info",
+            format!("batch job {} cancelled: done={}/{}", job_id, done, req.keys.len()),
+        );
+        return;
     }
     let status = if errors.is_empty() {
         "completed"
@@ -2497,6 +2691,121 @@ pub async fn batch_get(
         }
         Ok(None) => err(StatusCode::NOT_FOUND, "batch job not found"),
         Err(e) => api::db_err(e),
+    }
+}
+
+pub async fn batch_cancel(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Path(id): Path<i64>,
+) -> Response {
+    let row = match sqlx::query("SELECT * FROM batch_jobs WHERE id=$1")
+        .bind(id)
+        .fetch_optional(&state.db)
+        .await
+    {
+        Ok(Some(r)) => r,
+        Ok(None) => return err(StatusCode::NOT_FOUND, "batch job not found"),
+        Err(e) => return api::db_err(e),
+    };
+    let created_by: String = row.get("created_by");
+    if !user.is_admin() && created_by != user.username {
+        return err(StatusCode::NOT_FOUND, "batch job not found");
+    }
+    let status: String = row.get("status");
+    if batch_terminal(&status) {
+        return err(StatusCode::CONFLICT, "batch job already finished");
+    }
+    if let Err(e) = sqlx::query(
+        "UPDATE batch_jobs SET cancel_requested=true, status='cancelled', \
+         finished_at=coalesce(finished_at,now()) WHERE id=$1",
+    )
+    .bind(id)
+    .execute(&state.db)
+    .await
+    {
+        return api::db_err(e);
+    }
+    state.audit("batch_job_cancel", &format!("job {}", id), "");
+    match sqlx::query("SELECT * FROM batch_jobs WHERE id=$1")
+        .bind(id)
+        .fetch_optional(&state.db)
+        .await
+    {
+        Ok(Some(r)) => ok(batch_job_json(&r)),
+        _ => ok(json!({ "id": id, "status": "cancelled" })),
+    }
+}
+
+pub async fn batch_retry(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Path(id): Path<i64>,
+) -> Response {
+    let row = match sqlx::query("SELECT * FROM batch_jobs WHERE id=$1")
+        .bind(id)
+        .fetch_optional(&state.db)
+        .await
+    {
+        Ok(Some(r)) => r,
+        Ok(None) => return err(StatusCode::NOT_FOUND, "batch job not found"),
+        Err(e) => return api::db_err(e),
+    };
+    let created_by: String = row.get("created_by");
+    if !user.is_admin() && created_by != user.username {
+        return err(StatusCode::NOT_FOUND, "batch job not found");
+    }
+    let status: String = row.get("status");
+    if !batch_terminal(&status) {
+        return err(StatusCode::CONFLICT, "batch job is still running");
+    }
+    let kind: String = row.get("kind");
+    let bucket: String = row.get("bucket");
+    let params: Value = row
+        .try_get::<Option<Value>, _>("params")
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| json!({}));
+    let keys: Vec<String> = params
+        .get("keys")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let opt_str = |key: &str| -> Option<String> {
+        params
+            .get(key)
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+    };
+    let req = BatchJobReq {
+        kind,
+        bucket,
+        keys,
+        target_bucket: opt_str("target_bucket"),
+        target_prefix: opt_str("target_prefix"),
+        tags: params.get("tags").cloned().filter(|v| !v.is_null()),
+        restore_days: params.get("restore_days").and_then(|v| v.as_i64()),
+        rename_find: opt_str("rename_find"),
+        rename_replace: params
+            .get("rename_replace")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string()),
+    };
+    match start_batch_job(&state, &user, req).await {
+        Ok(v) => {
+            state.audit(
+                "batch_job_retry",
+                &format!("job {}", id),
+                &format!("new job {}", v.get("id").and_then(|x| x.as_i64()).unwrap_or(0)),
+            );
+            ok(v)
+        }
+        Err(r) => r,
     }
 }
 
@@ -2614,10 +2923,11 @@ async fn attempt_notification(
     payload: &Value,
     attempts: i32,
     reset_attempts: bool,
+    secret: Option<&str>,
 ) -> Result<(), String> {
     let base = if reset_attempts { 0 } else { attempts };
     let new_attempts = base + 1;
-    match AppState::deliver_notification(url, payload).await {
+    match AppState::deliver_notification_signed(url, payload, secret).await {
         Ok(()) => {
             let _ = sqlx::query(
                 "UPDATE notification_queue SET status='done', attempts=$1, last_error='' WHERE id=$2",
@@ -2684,7 +2994,17 @@ pub async fn notification_queue_retry(
         .unwrap_or_else(|| json!({}));
     let attempts: i32 = row.get("attempts");
     let status: String = row.get("status");
-    let _ = attempt_notification(&state, id, &url, &payload, attempts, status == "failed").await;
+    let secret = decrypt_row_secret(&state, &row);
+    let _ = attempt_notification(
+        &state,
+        id,
+        &url,
+        &payload,
+        attempts,
+        status == "failed",
+        secret.as_deref(),
+    )
+    .await;
     state.audit("notification_retry", "system", &format!("id={}", id));
     match sqlx::query("SELECT * FROM notification_queue WHERE id=$1")
         .bind(id)
@@ -2714,8 +3034,384 @@ pub async fn process_notification_queue(state: &AppState) {
             .flatten()
             .unwrap_or_else(|| json!({}));
         let attempts: i32 = r.get("attempts");
-        let _ = attempt_notification(state, id, &url, &payload, attempts, false).await;
+        let secret = decrypt_row_secret(state, &r);
+        let _ = attempt_notification(state, id, &url, &payload, attempts, false, secret.as_deref()).await;
     }
+}
+
+pub async fn notification_stats(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+) -> Response {
+    if let Err(r) = admin_or_err(&user) {
+        return r;
+    }
+    let counts = sqlx::query(
+        "SELECT coalesce(count(*) FILTER (WHERE status='pending'),0)::bigint AS pending, \
+                coalesce(count(*) FILTER (WHERE status='done'),0)::bigint AS done, \
+                coalesce(count(*) FILTER (WHERE status='failed'),0)::bigint AS failed, \
+                count(*)::bigint AS total, \
+                coalesce(avg(attempts),0)::float8 AS avg_attempts, \
+                coalesce(max(attempts),0) AS max_attempts \
+         FROM notification_queue",
+    )
+    .fetch_one(&state.db)
+    .await;
+    let (pending, done, failed, total, avg_attempts, max_attempts) = match counts {
+        Ok(r) => (
+            r.get::<i64, _>("pending"),
+            r.get::<i64, _>("done"),
+            r.get::<i64, _>("failed"),
+            r.get::<i64, _>("total"),
+            r.get::<f64, _>("avg_attempts"),
+            r.get::<i32, _>("max_attempts"),
+        ),
+        Err(e) => return api::db_err(e),
+    };
+    let recent = sqlx::query(
+        "SELECT id,event,bucket,key,url,attempts,last_error,created_at FROM notification_queue \
+         WHERE status='failed' OR attempts > 1 ORDER BY id DESC LIMIT 10",
+    )
+    .fetch_all(&state.db)
+    .await
+    .unwrap_or_default();
+    let recent_failures: Vec<Value> = recent
+        .iter()
+        .map(|r| {
+            json!({
+                "id": r.get::<i64,_>("id"),
+                "event": r.get::<String,_>("event"),
+                "bucket": r.get::<String,_>("bucket"),
+                "key": r.get::<String,_>("key"),
+                "url": r.get::<String,_>("url"),
+                "attempts": r.get::<i32,_>("attempts"),
+                "last_error": r.get::<String,_>("last_error"),
+                "created_at": util::iso8601(r.get("created_at")),
+            })
+        })
+        .collect();
+    let failure_rate = if total > 0 {
+        failed as f64 * 100.0 / total as f64
+    } else {
+        0.0
+    };
+    ok(json!({
+        "pending": pending,
+        "done": done,
+        "failed": failed,
+        "total": total,
+        "failure_rate": failure_rate,
+        "avg_attempts": avg_attempts,
+        "max_attempts": max_attempts,
+        "recent_failures": recent_failures,
+    }))
+}
+
+// ---------- 15b. request metrics overview / backup history & verify ----------
+
+#[derive(Deserialize)]
+pub struct MetricsOverviewQuery {
+    minutes: Option<i64>,
+}
+
+pub async fn metrics_overview(
+    State(_state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Query(q): Query<MetricsOverviewQuery>,
+) -> Response {
+    if let Err(r) = admin_or_err(&user) {
+        return r;
+    }
+    let minutes = q.minutes.unwrap_or(60).clamp(5, 360);
+    let series = store::request_series(minutes);
+    let window = 5usize.min(series.len());
+    let recent = &series[series.len().saturating_sub(window)..];
+    let window_requests: u64 = recent.iter().map(|p| p.requests).sum();
+    let window_errors: u64 = recent.iter().map(|p| p.errors).sum();
+    let window_client_errors: u64 = recent.iter().map(|p| p.client_errors).sum();
+    let window_max_ms = recent.iter().map(|p| p.max_ms).fold(0.0f64, f64::max);
+    let weighted_us: f64 = recent
+        .iter()
+        .map(|p| p.avg_ms * p.requests as f64)
+        .sum();
+    let avg_latency_ms = if window_requests > 0 {
+        weighted_us / window_requests as f64
+    } else {
+        0.0
+    };
+    let qps = window_requests as f64 / (window.max(1) as f64 * 60.0);
+    let error_rate = if window_requests > 0 {
+        window_errors as f64 * 100.0 / window_requests as f64
+    } else {
+        0.0
+    };
+    let client_error_rate = if window_requests > 0 {
+        window_client_errors as f64 * 100.0 / window_requests as f64
+    } else {
+        0.0
+    };
+    let (dur_us, dur_count) = store::request_duration();
+    let all_avg_ms = if dur_count > 0 {
+        (dur_us as f64 / dur_count as f64) / 1000.0
+    } else {
+        0.0
+    };
+    ok(json!({
+        "series": series,
+        "minutes": minutes,
+        "window_minutes": window.max(1),
+        "qps": qps,
+        "error_rate": error_rate,
+        "client_error_rate": client_error_rate,
+        "avg_latency_ms": avg_latency_ms,
+        "max_latency_ms": window_max_ms,
+        "requests_5m": window_requests,
+        "errors_5m": window_errors,
+        "client_errors_5m": window_client_errors,
+        "requests_total": store::request_count(),
+        "errors_total": store::request_error_count(),
+        "avg_latency_ms_all": all_avg_ms,
+        "uptime_secs": store::uptime_secs(),
+        "generated_at": util::iso8601(Utc::now()),
+    }))
+}
+
+#[derive(Deserialize)]
+pub struct BackupRunsQuery {
+    limit: Option<i64>,
+    offset: Option<i64>,
+    kind: Option<String>,
+}
+
+pub async fn backup_runs_list(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Query(q): Query<BackupRunsQuery>,
+) -> Response {
+    if let Err(r) = admin_or_err(&user) {
+        return r;
+    }
+    let limit = q.limit.unwrap_or(20).clamp(1, 200);
+    let offset = q.offset.unwrap_or(0).max(0);
+    let kind = q.kind.filter(|k| !k.is_empty());
+    let total: i64 = match sqlx::query_scalar(
+        "SELECT count(*) FROM backup_runs WHERE ($1::text IS NULL OR kind=$1)",
+    )
+    .bind(&kind)
+    .fetch_one(&state.db)
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => return api::db_err(e),
+    };
+    match sqlx::query(
+        "SELECT id,kind,status,summary,error,created_by,created_at,finished_at FROM backup_runs \
+         WHERE ($1::text IS NULL OR kind=$1) ORDER BY id DESC LIMIT $2 OFFSET $3",
+    )
+    .bind(&kind)
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(&state.db)
+    .await
+    {
+        Ok(rows) => ok(json!({
+            "items": rows.iter().map(|r| json!({
+                "id": r.get::<i64,_>("id"),
+                "kind": r.get::<String,_>("kind"),
+                "status": r.get::<String,_>("status"),
+                "summary": r.try_get::<Option<Value>,_>("summary").ok().flatten().unwrap_or(Value::Null),
+                "error": r.get::<String,_>("error"),
+                "created_by": r.get::<String,_>("created_by"),
+                "created_at": util::iso8601(r.get("created_at")),
+                "finished_at": r.try_get::<Option<DateTime<Utc>>,_>("finished_at").ok().flatten().map(util::iso8601),
+            })).collect::<Vec<_>>(),
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+        })),
+        Err(e) => api::db_err(e),
+    }
+}
+
+#[derive(Deserialize, Default)]
+pub struct BackupVerifyReq {
+    #[serde(default)]
+    source: Option<String>,
+    #[serde(default)]
+    bucket: Option<String>,
+    #[serde(default)]
+    key: Option<String>,
+}
+
+pub async fn backup_verify(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Json(req): Json<BackupVerifyReq>,
+) -> Response {
+    if let Err(r) = admin_or_err(&user) {
+        return r;
+    }
+    let source = req.source.clone().unwrap_or_else(|| "local".to_string());
+    if source != "local" {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "backup verify supports local backup archives (source=local)",
+        );
+    }
+    let (bucket, key) = if let (Some(b), Some(k)) = (
+        req.bucket.clone().filter(|s| !s.is_empty()),
+        req.key.clone().filter(|s| !s.is_empty()),
+    ) {
+        (b, k)
+    } else {
+        let target = state
+            .get_setting("backup_target_bucket")
+            .await
+            .unwrap_or_default();
+        if target.is_empty() {
+            return err(
+                StatusCode::BAD_REQUEST,
+                "backup_target_bucket is not configured and no explicit bucket/key given",
+            );
+        }
+        let latest: Option<String> = sqlx::query_scalar(
+            "SELECT key FROM objects WHERE bucket=$1 AND NOT is_delete_marker \
+             AND key LIKE 'backups/backup-%.zip' ORDER BY key DESC LIMIT 1",
+        )
+        .bind(&target)
+        .fetch_optional(&state.db)
+        .await
+        .ok()
+        .flatten();
+        match latest {
+            Some(k) => (target, k),
+            None => return err(StatusCode::NOT_FOUND, "no backup archives found in backup bucket"),
+        }
+    };
+    let meta = match state.get_object_meta(&bucket, &key).await {
+        Ok(Some(m)) => m,
+        Ok(None) => return err(StatusCode::NOT_FOUND, "backup archive not found"),
+        Err(e) => return api::db_err(e),
+    };
+    if meta.is_glacier_locked() {
+        return api::glacier_err(&meta);
+    }
+    if meta.size > ZIP_MAX_BYTES {
+        return err(StatusCode::PAYLOAD_TOO_LARGE, "backup archive too large to verify (max 512MB)");
+    }
+    let bytes = match api::read_object_bytes(&state, &meta).await {
+        Ok(b) => b,
+        Err(e) => return api::any_err(e),
+    };
+    let mut verify_errors: Vec<String> = Vec::new();
+    let mut entries_count = 0i64;
+    let mut total_uncompressed = 0i64;
+    let mut config_value: Option<Value> = None;
+    let mut bucket_csv_rows = 0i64;
+    match parse_zip(&bytes) {
+        Ok(entries) => {
+            entries_count = entries.len() as i64;
+            if entries.len() > 100000 {
+                verify_errors.push("archive has more than 100000 entries".to_string());
+            }
+            for entry in entries.iter().take(100000) {
+                match zip_entry_data(&bytes, entry) {
+                    Ok(data) => {
+                        total_uncompressed += data.len() as i64;
+                        let name = entry.name.trim_start_matches('/');
+                        if name == "config.json" {
+                            match serde_json::from_slice::<Value>(&data) {
+                                Ok(v) => config_value = Some(v),
+                                Err(e) => verify_errors.push(format!("config.json invalid: {}", e)),
+                            }
+                        } else if name.starts_with("buckets/") && name.ends_with(".csv") {
+                            bucket_csv_rows +=
+                                String::from_utf8_lossy(&data).lines().count().saturating_sub(1) as i64;
+                        }
+                    }
+                    Err(e) => {
+                        if verify_errors.len() < 50 {
+                            verify_errors.push(format!("{}: {}", entry.name, e));
+                        }
+                    }
+                }
+            }
+        }
+        Err(e) => verify_errors.push(format!("zip parse failed: {}", e)),
+    }
+    let config_ok = config_value.is_some();
+    if !config_ok && verify_errors.is_empty() {
+        verify_errors.push("config.json is missing from the archive".to_string());
+    }
+    let mut backup_buckets: i64 = 0;
+    let mut drift: Vec<Value> = Vec::new();
+    let mut missing_buckets: Vec<String> = Vec::new();
+    if let Some(cfg) = &config_value {
+        if let Some(arr) = cfg.get("buckets").and_then(|v| v.as_array()) {
+            backup_buckets = arr.len() as i64;
+            for b in arr {
+                let Some(name) = b.get("name").and_then(|v| v.as_str()) else { continue };
+                match state.get_bucket(name).await {
+                    Ok(Some(cur)) => {
+                        let pairs: Vec<(&str, Value, Value)> = vec![
+                            ("versioning", json!(cur.versioning), b.get("versioning").cloned().unwrap_or(Value::Null)),
+                            ("quota_bytes", json!(cur.quota_bytes), b.get("quota_bytes").cloned().unwrap_or(Value::Null)),
+                            ("quota_objects", json!(cur.quota_objects), b.get("quota_objects").cloned().unwrap_or(Value::Null)),
+                            ("object_lock_days", json!(cur.object_lock_days), b.get("object_lock_days").cloned().unwrap_or(Value::Null)),
+                            ("encryption", json!(cur.encryption), b.get("encryption").cloned().unwrap_or(Value::Null)),
+                        ];
+                        for (field, current, backup) in pairs {
+                            if current != backup && drift.len() < 100 {
+                                drift.push(json!({
+                                    "bucket": name,
+                                    "field": field,
+                                    "backup": backup,
+                                    "current": current,
+                                }));
+                            }
+                        }
+                    }
+                    Ok(None) => missing_buckets.push(name.to_string()),
+                    Err(e) => {
+                        if verify_errors.len() < 50 {
+                            verify_errors.push(format!("bucket {} check failed: {}", name, e));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let verify_ok = verify_errors.is_empty() && config_ok;
+    let result = json!({
+        "ok": verify_ok,
+        "source": source,
+        "bucket": bucket,
+        "key": key,
+        "size": meta.size,
+        "entries": entries_count,
+        "total_uncompressed_bytes": total_uncompressed,
+        "config_ok": config_ok,
+        "backup_buckets": backup_buckets,
+        "buckets_csv_rows": bucket_csv_rows,
+        "missing_buckets": missing_buckets,
+        "drift": drift,
+        "errors": verify_errors,
+        "verified_at": util::iso8601(Utc::now()),
+    });
+    store::record_backup_run(
+        &state,
+        "verify",
+        if verify_ok { "ok" } else { "failed" },
+        &result,
+        &verify_errors.join("; "),
+    )
+    .await;
+    state.audit(
+        "backup_verify",
+        &format!("{}/{}", result["bucket"].as_str().unwrap_or(""), result["key"].as_str().unwrap_or("")),
+        &format!("ok={} entries={}", verify_ok, entries_count),
+    );
+    ok(result)
 }
 
 // ---------- 16. health detail ----------

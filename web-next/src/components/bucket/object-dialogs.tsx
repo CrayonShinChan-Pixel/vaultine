@@ -3,6 +3,7 @@ import { toast } from "sonner"
 import { Link2Icon, Loader2Icon } from "lucide-react"
 
 import { CopyButton, FormInput, FormSelect } from "@/components/design"
+import { QrCode } from "@/components/qr-code"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
@@ -30,6 +31,9 @@ export function ShareDialog({
   onOpenChange: (o: boolean) => void
 }) {
   const [expires, setExpires] = React.useState("86400")
+  const [password, setPassword] = React.useState("")
+  const [note, setNote] = React.useState("")
+  const [maxDownloads, setMaxDownloads] = React.useState("")
   const [url, setUrl] = React.useState<string | null>(null)
   const [expiresAt, setExpiresAt] = React.useState<number | null>(null)
   const [loading, setLoading] = React.useState(false)
@@ -38,6 +42,9 @@ export function ShareDialog({
     if (open) {
       setUrl(null)
       setExpiresAt(null)
+      setPassword("")
+      setNote("")
+      setMaxDownloads("")
     }
   }, [open, objectKey])
 
@@ -45,7 +52,16 @@ export function ShareDialog({
     if (!objectKey) return
     setLoading(true)
     try {
-      const res = await bucketApi.presign(bucket, objectKey, Number(expires))
+      const max = maxDownloads.trim() ? Number(maxDownloads) : undefined
+      if (max !== undefined && (!Number.isFinite(max) || max < 1)) {
+        toast.error("下载次数限制必须为正整数")
+        return
+      }
+      const res = await bucketApi.presign(bucket, objectKey, Number(expires), {
+        password: password.trim() ? password : undefined,
+        max_downloads: max,
+        note: note.trim() || undefined,
+      })
       const absolute = new URL(res.url, window.location.origin).toString()
       setUrl(absolute)
       setExpiresAt(res.expires_at)
@@ -64,21 +80,51 @@ export function ShareDialog({
           <DialogDescription className="break-all">{objectKey}</DialogDescription>
         </DialogHeader>
 
-        <FormSelect label="有效期" value={expires} onChange={setExpires} options={EXPIRY} />
+        <div className="flex flex-col gap-3">
+          <FormSelect label="有效期" value={expires} onChange={setExpires} options={EXPIRY} />
+          <FormInput label="备注名称（可选）" value={note} onChange={setNote} placeholder="例如：给客户的合同附件" />
+          <div className="grid gap-3 sm:grid-cols-2">
+            <FormInput
+              label="访问密码（可选）"
+              value={password}
+              onChange={setPassword}
+              type="password"
+              placeholder="留空则无需密码"
+            />
+            <FormInput
+              label="下载次数限制（可选）"
+              value={maxDownloads}
+              onChange={setMaxDownloads}
+              type="number"
+              min="1"
+              placeholder="不限"
+            />
+          </div>
+        </div>
 
         {url ? (
-          <div className="animate-fade-up flex flex-col gap-2 rounded-xl border border-[var(--line)] bg-[var(--surface-2)] p-3">
-            <p className="text-[10.5px] text-[var(--ink-3)]">
-              有效期至 {expiresAt ? formatDateTime(expiresAt * 1000) : "—"}
-            </p>
-            <div className="flex items-center gap-2">
-              <Input
-                readOnly
-                value={url}
-                className="h-9 rounded-[10px] font-mono text-[11px]"
-                onFocus={(e) => e.currentTarget.select()}
-              />
-              <CopyButton value={url} variant="outline" size="sm" label="复制链接" />
+          <div className="animate-fade-up flex flex-col gap-3 rounded-xl border border-[var(--line)] bg-[var(--surface-2)] p-3">
+            <div className="flex flex-col gap-2">
+              <p className="text-[10.5px] text-[var(--ink-3)]">
+                有效期至 {expiresAt ? formatDateTime(expiresAt * 1000) : "—"}
+                {password.trim() ? " · 已设置访问密码" : ""}
+                {maxDownloads.trim() ? ` · 最多下载 ${maxDownloads} 次` : ""}
+              </p>
+              <div className="flex items-center gap-2">
+                <Input
+                  readOnly
+                  value={url}
+                  className="h-9 rounded-[10px] font-mono text-[11px]"
+                  onFocus={(e) => e.currentTarget.select()}
+                />
+                <CopyButton value={url} variant="outline" size="sm" label="复制链接" />
+              </div>
+            </div>
+            <div className="flex items-center gap-3">
+              <QrCode value={url} size={112} className="shrink-0 border border-[var(--line)]" />
+              <p className="text-[10.5px] leading-5 text-[var(--ink-3)]">
+                扫描二维码即可访问分享链接。设置了访问密码时，请将密码单独告知访问者；密码已包含在当前链接中。
+              </p>
             </div>
           </div>
         ) : null}
