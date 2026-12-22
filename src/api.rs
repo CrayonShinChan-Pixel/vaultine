@@ -3278,7 +3278,6 @@ where
 {
     Ok(Some(Option::deserialize(de)?))
 }
-use serde::Deserialize as _DeserializeTrait;
 
 #[derive(Deserialize)]
 pub struct BucketConfigReq {

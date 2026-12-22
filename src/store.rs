@@ -180,9 +180,6 @@ static REQUEST_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU6
 static REQUEST_ERRORS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static REQUEST_DURATION_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static REQUEST_DURATION_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-pub fn inc_request_count() {
-    REQUEST_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-}
 pub fn record_request(duration: std::time::Duration, status: u16) {
     use std::sync::atomic::Ordering::Relaxed;
     REQUEST_COUNT.fetch_add(1, Relaxed);
@@ -2371,29 +2368,6 @@ pub async fn assemble_parts(
     Ok((path, size, etag))
 }
 
-/// Streaming file copy to a fresh temp file; returns (path, size, md5 hex).
-pub async fn copy_to_temp(state: &AppState, src: &Path) -> anyhow::Result<(PathBuf, i64, String)> {
-    tokio::fs::create_dir_all(state.tmp_dir()).await?;
-    let path = state.tmp_dir().join(format!("copy-{}.tmp", util::random_hex(16)));
-    let mut input = tokio::fs::File::open(src).await?;
-    let mut out = tokio::fs::File::create(&path).await?;
-    let mut hasher = Md5::new();
-    let mut size: i64 = 0;
-    let mut buf = vec![0u8; 256 * 1024];
-    loop {
-        use tokio::io::AsyncReadExt;
-        let n = input.read(&mut buf).await?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-        size += n as i64;
-        out.write_all(&buf[..n]).await?;
-    }
-    out.flush().await?;
-    Ok((path, size, hex::encode(hasher.finalize())))
-}
-
 /// Like stream_to_temp, but decodes `aws-chunked` content-encoding
 /// (STREAMING-AWS4-HMAC-SHA256-PAYLOAD) used by aws-cli / some SDKs for
 /// large uploads: "<hex-size>;chunk-signature=...\r\n<data>\r\n" frames
@@ -2898,7 +2872,6 @@ impl AppState {
                     }
                     st.remaining -= pt.len() as i64;
                     if pt.is_empty() {
-                        st.done = true;
                         return None;
                     }
                     Some((Ok(Bytes::from(pt)), st))
@@ -3125,23 +3098,6 @@ pub fn parse_tagging_header(raw: &str) -> Value {
     Value::Object(map)
 }
 
-pub fn tags_to_header(tags: &Value) -> String {
-    match tags.as_object() {
-        Some(map) => map
-            .iter()
-            .map(|(k, v)| {
-                format!(
-                    "{}={}",
-                    util::aws_uri_encode(k, true),
-                    util::aws_uri_encode(v.as_str().unwrap_or(""), true)
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("&"),
-        None => String::new(),
-    }
-}
-
 /// Find the CORS rule matching an Origin (+ optional preflight method).
 /// Returns (allow_origin_value, rule) when matched.
 pub fn cors_match<'a>(cors: Option<&'a Value>, origin: &str, method: Option<&str>) -> Option<(String, &'a Value)> {
@@ -3293,7 +3249,6 @@ pub async fn throttled_download_stream(state: &AppState, stream: ByteStream) -> 
                     return Some((Err(e), st));
                 }
                 None => {
-                    st.done = true;
                     return None;
                 }
             }
