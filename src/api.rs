@@ -22840,10 +22840,12 @@ const OPENAPI_JSON: &str = r##"{
                       "description": "固定 local"
                     },
                     "bucket": {
-                      "type": "string"
+                      "type": "string",
+                      "description": "指定备份所在存储桶，缺省使用 backup_target_bucket"
                     },
                     "key": {
-                      "type": "string"
+                      "type": "string",
+                      "description": "指定备份归档对象 key，缺省使用最新 backups/backup-*.zip"
                     }
                   }
                 }
@@ -22963,7 +22965,8 @@ const OPENAPI_JSON: &str = r##"{
                   "type": "object",
                   "properties": {
                     "bucket": {
-                      "type": "string"
+                      "type": "string",
+                      "description": "仅清空指定存储桶的回收站，缺省清空全部有权限的桶"
                     }
                   }
                 }
@@ -23004,14 +23007,17 @@ const OPENAPI_JSON: &str = r##"{
                   "properties": {
                     "items": {
                       "type": "array",
+                      "description": "待恢复的版本列表（1-1000 项）",
                       "items": {
                         "type": "object",
                         "properties": {
                           "key": {
-                            "type": "string"
+                            "type": "string",
+                            "description": "对象 key"
                           },
                           "version_id": {
-                            "type": "string"
+                            "type": "string",
+                            "description": "要恢复的历史版本 ID"
                           }
                         }
                       }
