@@ -49,15 +49,15 @@ import { buckets as bucketApi, type BucketConfig, type LifecycleRule, type Lifec
 import { formatBytes, formatDateTime, formatNumber } from "@/lib/format"
 
 const BUCKET_TABS = [
-  { value: "config", label: "基础", icon: Settings2Icon },
-  { value: "versioning", label: "版本控制", icon: GitBranchIcon },
-  { value: "policy", label: "访问策略", icon: ShieldIcon },
-  { value: "lifecycle", label: "生命周期", icon: ClockIcon },
-  { value: "advanced", label: "高级", icon: GlobeIcon },
+  { value: "config", label: "基础", shortLabel: "基础", icon: Settings2Icon },
+  { value: "versioning", label: "版本控制", shortLabel: "版本", icon: GitBranchIcon },
+  { value: "policy", label: "访问策略", shortLabel: "策略", icon: ShieldIcon },
+  { value: "lifecycle", label: "生命周期", shortLabel: "周期", icon: ClockIcon },
+  { value: "advanced", label: "高级", shortLabel: "高级", icon: GlobeIcon },
 ]
 
 const BUCKET_TAB_TRIGGER =
-  "h-full flex-none gap-1.5 rounded-lg border border-transparent px-3 text-[11.5px] font-medium text-[var(--ink-3)] transition-all hover:bg-[var(--card)]/60 hover:text-[var(--ink)] data-active:border-[var(--line)] data-active:bg-[var(--card)] data-active:text-[var(--brand-strong)] data-active:shadow-[var(--shadow-soft)] dark:data-active:bg-[var(--surface-3)] dark:data-active:text-[var(--brand)]"
+  "h-full min-w-0 flex-1 gap-1 rounded-lg border border-transparent px-1.5 text-[11px] font-medium text-[var(--ink-3)] transition-all hover:bg-[var(--card)]/60 hover:text-[var(--ink)] data-active:border-[var(--line)] data-active:bg-[var(--card)] data-active:text-[var(--brand-strong)] data-active:shadow-[var(--shadow-soft)] dark:data-active:bg-[var(--surface-3)] dark:data-active:text-[var(--brand)] sm:flex-none sm:gap-1.5 sm:px-3 sm:text-[11.5px]"
 
 export function BucketSettingsPage() {
   const { bucket = "" } = useParams()
@@ -83,13 +83,14 @@ export function BucketSettingsPage() {
       />
 
       <Tabs defaultValue="config" className="gap-3.5">
-        <TabsList className="no-scrollbar h-10 max-w-full justify-start gap-1 overflow-x-auto rounded-xl border border-[var(--line)] bg-[var(--surface-2)]/70 p-1 backdrop-blur-md">
+        <TabsList className="h-10 w-full justify-start gap-0.5 rounded-xl border border-[var(--line)] bg-[var(--surface-2)]/70 p-1 backdrop-blur-md sm:w-fit sm:gap-1">
           {BUCKET_TABS.map((tab) => {
             const Icon = tab.icon
             return (
               <TabsTrigger key={tab.value} value={tab.value} className={BUCKET_TAB_TRIGGER}>
-                <Icon className="size-3.5" />
-                {tab.label}
+                <Icon className="size-3.5 shrink-0" />
+                <span className="sm:hidden">{tab.shortLabel}</span>
+                <span className="hidden sm:inline">{tab.label}</span>
               </TabsTrigger>
             )
           })}
