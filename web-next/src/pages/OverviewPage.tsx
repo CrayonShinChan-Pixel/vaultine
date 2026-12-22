@@ -4,10 +4,11 @@ import {
   ActivityIcon,
   ArrowUpRightIcon,
   BoxesIcon,
+  CheckIcon,
   DatabaseIcon,
   KeyRoundIcon,
   RefreshCwIcon,
-  ServerIcon,
+  ScrollTextIcon,
   UploadIcon,
 } from "lucide-react"
 import { useNavigate } from "react-router-dom"
@@ -21,15 +22,15 @@ import {
   YAxis,
 } from "recharts"
 
-import { EmptyState, ErrorState, LoadingRows, Panel, StatTile, StatusChip } from "@/components/design"
-import { AnimatedNumber, Reveal } from "@/components/visuals"
+import { CopyButton, EmptyState, ErrorState, LoadingRows, Panel, StatusChip } from "@/components/design"
+import { Reveal, RingGauge } from "@/components/visuals"
 import { Button } from "@/components/ui/button"
 import { Progress } from "@/components/ui/progress"
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 import { useAuth } from "@/lib/auth"
-import { useAsync } from "@/hooks/use-async"
+import { useAsync, useInterval } from "@/hooks/use-async"
 import { admin, stats as statsApi, type UsagePoint } from "@/lib/api"
-import { formatBytes, formatDateTime, formatNumber, formatRelative } from "@/lib/format"
+import { formatBytes, formatDateTime, formatDuration, formatNumber, formatRelative } from "@/lib/format"
 import { cn } from "@/lib/utils"
 
 const RANGES = [
@@ -58,6 +59,7 @@ export function OverviewPage() {
   const summary = useAsync(() => statsApi.get(), [])
   const history = useAsync(() => statsApi.history(Number(days)), [days])
   const lens = useAsync(() => statsApi.lens(), [])
+  const health = useAsync(() => admin.health(), [], { enabled: isAdmin })
   const audit = useAsync(() => admin.audit({ limit: 6 }), [], { enabled: isAdmin })
 
   const points = React.useMemo(
@@ -70,62 +72,67 @@ export function OverviewPage() {
     [history.data],
   )
 
+  useInterval(() => {
+    if (document.hidden) return
+    summary.reload()
+    lens.reload()
+    health.reload()
+  }, 15_000)
+
   const refreshAll = () => {
     summary.reload()
     history.reload()
     lens.reload()
+    health.reload()
     audit.reload()
   }
 
   const s = summary.data
+  const h = health.data
+  const origin = typeof window !== "undefined" ? window.location.origin : ""
+  const diskTotal = h?.disk_total ?? s?.disk_total ?? 0
+  const diskFree = h?.disk_free ?? s?.disk_free ?? 0
+  const diskPct = Math.min(100, Math.max(0, h?.disk_pct ?? s?.disk_pct ?? 0))
+  const refreshing = summary.loading || history.loading || lens.loading || health.loading
+  const statusChips: { label: string; tone: "ok" | "muted" | "danger" }[] =
+    isAdmin && h
+      ? [
+          {
+            label: h.pg ? "PostgreSQL 正常" : "PostgreSQL 异常",
+            tone: h.pg ? "ok" : "danger",
+          },
+          {
+            label: h.redis_configured ? (h.redis ? "Redis 已连接" : "Redis 异常") : "Redis 未配置",
+            tone: h.redis_configured ? (h.redis ? "ok" : "danger") : "muted",
+          },
+          {
+            label: `磁盘已用 ${h.disk_pct}%`,
+            tone: h.disk_pct >= 90 ? "danger" : "ok",
+          },
+        ]
+      : [
+          { label: "S3 接口正常", tone: "ok" },
+          { label: "分片上传", tone: "ok" },
+          { label: "服务端加密", tone: "ok" },
+        ]
 
   return (
     <div className="relative overflow-x-hidden">
       <div className="pointer-events-none absolute -top-40 -right-40 h-[420px] w-[420px] rounded-full bg-[var(--brand)]/[0.045] blur-[90px] dark:bg-emerald-400/[0.06]" />
 
-      <Reveal className="relative mb-4 flex flex-wrap items-end justify-between gap-3">
-        <div>
-          <div className="mb-1 flex items-center gap-1.5 text-[10.5px] font-medium tracking-[0.12em] text-[var(--ink-3)] uppercase">
-            <span className="size-1 rounded-full bg-[var(--brand)]" />
-            {todayLine()}
-          </div>
-          <h2 className="font-display text-[21px] leading-[1.15] font-semibold tracking-[-0.035em] text-[var(--ink)] sm:text-[25px]">
-            {greeting()}，<span className="text-[var(--ink-3)]">一切尽在掌握。</span>
-          </h2>
-          <p className="mt-1.5 max-w-xl text-[11.5px] leading-5 text-[var(--ink-3)]">
-            当前共有 <span className="font-medium text-[var(--ink)]">{s?.buckets ?? 0}</span> 个存储桶、
-            <span className="font-medium text-[var(--ink)]">{formatNumber(s?.objects ?? 0)}</span> 个对象，
-            共占用 <span className="font-medium text-[var(--ink)]">{formatBytes(s?.total_bytes ?? 0)}</span> 存储空间。
-          </p>
+      <Reveal className="relative mb-4">
+        <div className="mb-1 flex items-center gap-1.5 text-[10.5px] font-medium tracking-[0.12em] text-[var(--ink-3)] uppercase">
+          <span className="size-1 rounded-full bg-[var(--brand)]" />
+          {todayLine()}
         </div>
-        <div className="flex flex-wrap items-center gap-1.5">
-          <div className="hidden items-center gap-1.5 rounded-xl border border-[var(--line)] bg-[var(--surface)]/75 px-2.5 py-2 shadow-[var(--shadow-soft)] backdrop-blur sm:flex">
-            <span className="relative grid size-2 place-items-center">
-              <span className="pulse-ring absolute inset-0 rounded-full bg-[var(--brand)] text-[var(--brand)]" />
-              <span className="relative size-1.5 rounded-full bg-[var(--brand)]" />
-            </span>
-            <span className="text-[11px] font-medium text-[var(--ink-2)]">S3 服务运行中</span>
-          </div>
-          <Button variant="outline" size="sm" className="h-8 rounded-[10px]" onClick={refreshAll}>
-            <RefreshCwIcon className={cn("size-3.5", summary.loading && "animate-spin")} />
-            刷新
-          </Button>
-          <Button
-            className="h-8 gap-1.5 rounded-[10px] px-2.5 text-[11.5px]"
-            variant="outline"
-            onClick={() => navigate("/buckets")}
-          >
-            <BoxesIcon className="size-3.5" />
-            存储桶管理
-          </Button>
-          <Button
-            className="h-8 gap-1.5 rounded-[10px] px-2.5 text-[11.5px]"
-            onClick={() => navigate("/buckets")}
-          >
-            <UploadIcon className="size-3.5" />
-            上传对象
-          </Button>
-        </div>
+        <h2 className="font-display text-[21px] leading-[1.15] font-semibold tracking-[-0.035em] text-[var(--ink)] sm:text-[25px]">
+          {greeting()}，<span className="text-[var(--ink-3)]">一切尽在掌握。</span>
+        </h2>
+        <p className="mt-1.5 max-w-xl text-[11.5px] leading-5 text-[var(--ink-3)]">
+          当前共有 <span className="font-medium text-[var(--ink)]">{s?.buckets ?? 0}</span> 个存储桶、
+          <span className="font-medium text-[var(--ink)]">{formatNumber(s?.objects ?? 0)}</span> 个对象，
+          共占用 <span className="font-medium text-[var(--ink)]">{formatBytes(s?.total_bytes ?? 0)}</span> 存储空间。
+        </p>
       </Reveal>
 
       {summary.error ? (
@@ -133,33 +140,152 @@ export function OverviewPage() {
           <ErrorState error={summary.error} onRetry={summary.reload} />
         </div>
       ) : (
-        <div className="mb-3 grid grid-cols-2 gap-2.5 sm:gap-3 xl:grid-cols-4">
-          <StatTile
-            label="存储桶"
-            value={<AnimatedNumber value={s?.buckets ?? 0} format={(n) => formatNumber(Math.round(n))} />}
-            note="当前账号可见"
-            icon={<BoxesIcon className="size-4" />}
-          />
-          <StatTile
-            label="对象"
-            value={<AnimatedNumber value={s?.objects ?? 0} format={(n) => formatNumber(Math.round(n))} />}
-            note="分布于全部存储桶"
-            icon={<DatabaseIcon className="size-4" />}
-          />
-          <StatTile
-            label="存储用量"
-            value={<AnimatedNumber value={s?.total_bytes ?? 0} format={(n) => formatBytes(n)} />}
-            note="已占用的磁盘空间"
-            icon={<ServerIcon className="size-4" />}
-            highlight
-          />
-          <StatTile
-            label="访问密钥"
-            value={<AnimatedNumber value={s?.access_keys ?? 0} format={(n) => formatNumber(Math.round(n))} />}
-            note="用于 S3 客户端访问"
-            icon={<KeyRoundIcon className="size-4" />}
-          />
-        </div>
+        <Reveal className="relative mb-3 overflow-hidden rounded-[22px] border border-[var(--line)] bg-[var(--card)] shadow-[var(--shadow-soft)]">
+          <div className="grid gap-px bg-[var(--line)] sm:grid-cols-2 xl:grid-cols-[1.22fr_1fr_1fr_1.18fr]">
+            <div
+              className="relative flex flex-col justify-between gap-4 p-4 sm:p-5"
+              style={{
+                background:
+                  "linear-gradient(180deg, color-mix(in srgb, var(--brand-soft) 72%, var(--card)), var(--card))",
+              }}
+            >
+              <div>
+                <p className="text-[11px] font-medium text-[var(--ink-3)]">运行状态</p>
+                <div className="mt-2.5 flex items-center gap-2.5">
+                  <span className="size-3 shrink-0 rounded-full bg-[var(--brand)] ring-4 ring-[var(--brand)]/15" />
+                  <p className="font-display text-[22px] leading-none font-semibold tracking-[-0.03em] text-[var(--brand-strong)] dark:text-[var(--brand)]">
+                    运行中
+                  </p>
+                </div>
+                <p className="mt-2.5 text-[11.5px] leading-5 text-[var(--ink-3)]">
+                  存储用量与运行状态每 15 秒自动同步
+                </p>
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {statusChips.map((chip) => (
+                  <span
+                    key={chip.label}
+                    className={cn(
+                      "inline-flex h-6 items-center gap-1 rounded-full px-2 text-[10.5px] font-medium",
+                      chip.tone === "ok" && "bg-[var(--card)]/65 text-[var(--ink-2)] ring-1 ring-[var(--line)]",
+                      chip.tone === "danger" && "bg-[var(--rose-soft)] text-[var(--rose)]",
+                      chip.tone === "muted" && "bg-[var(--surface-2)]/80 text-[var(--ink-3)] ring-1 ring-[var(--line)]",
+                    )}
+                  >
+                    {chip.tone === "ok" ? (
+                      <CheckIcon className="size-3 text-[var(--brand)]" />
+                    ) : (
+                      <span
+                        className={cn(
+                          "size-1.5 rounded-full",
+                          chip.tone === "danger" ? "bg-[var(--rose)]" : "bg-[var(--ink-3)]/60",
+                        )}
+                      />
+                    )}
+                    {chip.label}
+                  </span>
+                ))}
+              </div>
+            </div>
+
+            <div className="flex flex-col gap-3 bg-[var(--card)] p-4 sm:p-5">
+              <p className="text-[11px] font-medium text-[var(--ink-3)]">存储空间</p>
+              <div className="flex flex-1 items-center gap-4">
+                <div className="shrink-0">
+                  <RingGauge value={diskPct} size={78} stroke={7} color="var(--brand)" track="var(--surface-3)" />
+                </div>
+                <div className="min-w-0">
+                  <p className="font-num text-[22px] leading-none font-semibold tracking-[-0.035em] text-[var(--ink)]">
+                    {summary.initialLoading ? "—" : formatBytes(s?.total_bytes ?? 0)}
+                  </p>
+                  <p className="mt-1.5 text-[11px] leading-4 text-[var(--ink-3)]">
+                    {diskTotal > 0
+                      ? `磁盘已用 ${diskPct.toFixed(1)}% · 可用 ${formatBytes(diskFree)}`
+                      : `分布于 ${formatNumber(s?.buckets ?? 0)} 个存储桶`}
+                  </p>
+                  <p className="mt-0.5 text-[10.5px] text-[var(--ink-3)]">
+                    对象存储 · {formatNumber(s?.objects ?? 0)} 个对象
+                  </p>
+                </div>
+              </div>
+            </div>
+
+            <div className="flex flex-col gap-2 bg-[var(--card)] p-4 sm:p-5">
+              <p className="text-[11px] font-medium text-[var(--ink-3)]">访问与对象</p>
+              <p className="font-num text-[26px] leading-none font-semibold tracking-[-0.04em] text-[var(--ink)]">
+                {summary.initialLoading ? "—" : formatNumber(s?.objects ?? 0)}
+              </p>
+              <p className="text-[10.5px] text-[var(--ink-3)]">存储对象</p>
+              <div className="mt-auto flex flex-wrap gap-1.5 pt-2">
+                <span className="inline-flex items-center gap-1 rounded-md bg-[var(--sky-soft)] px-2 py-1 text-[10.5px] font-semibold text-[var(--sky)]">
+                  存储桶
+                  <span className="font-num">{formatNumber(s?.buckets ?? 0)}</span>
+                </span>
+                <span className="inline-flex items-center gap-1 rounded-md bg-[var(--brand-soft)] px-2 py-1 text-[10.5px] font-semibold text-[var(--brand-strong)] dark:text-[var(--brand)]">
+                  访问密钥
+                  <span className="font-num">{formatNumber(s?.access_keys ?? 0)}</span>
+                </span>
+                <span className="inline-flex items-center rounded-md bg-[var(--amber-soft)] px-2 py-1 text-[10.5px] font-semibold text-[var(--amber)]">
+                  S3
+                </span>
+              </div>
+            </div>
+
+            <div className="flex flex-col gap-3 bg-[var(--card)] p-4 sm:p-5">
+              <p className="text-[11px] font-medium text-[var(--ink-3)]">服务地址</p>
+              <div className="flex items-center gap-2">
+                <div
+                  className="min-w-0 flex-1 truncate rounded-lg bg-[var(--surface-2)] px-2.5 py-2 font-mono text-[11px] text-[var(--ink-2)]"
+                  title={origin}
+                >
+                  {origin}
+                </div>
+                <CopyButton value={origin} variant="outline" size="icon-sm" label="复制服务地址" />
+              </div>
+              <div className="flex flex-col gap-0.5 text-[10.5px] leading-4 text-[var(--ink-3)]">
+                <span>S3 API · Path-style / Virtual-host</span>
+                <span>
+                  版本 {s?.version ?? "—"} · 运行 {formatDuration(s?.uptime_secs ?? 0)}
+                </span>
+              </div>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 border-t border-[var(--line)] bg-[var(--card)] p-3 sm:px-4">
+            <ConsolePill
+              icon={<UploadIcon className="size-4" />}
+              label="上传对象"
+              onClick={() => navigate("/buckets")}
+            />
+            <ConsolePill
+              icon={<BoxesIcon className="size-4" />}
+              label="存储桶"
+              count={s?.buckets ?? 0}
+              badgeTone="sky"
+              onClick={() => navigate("/buckets")}
+            />
+            <ConsolePill
+              icon={<KeyRoundIcon className="size-4" />}
+              label="访问密钥"
+              count={s?.access_keys ?? 0}
+              badgeTone="brand"
+              onClick={() => navigate("/keys")}
+            />
+            <ConsolePill
+              icon={<RefreshCwIcon className={cn("size-4", refreshing && "animate-spin")} />}
+              label="刷新数据"
+              active={refreshing}
+              onClick={refreshAll}
+            />
+            {isAdmin ? (
+              <ConsolePill
+                icon={<ScrollTextIcon className="size-4" />}
+                label="审计日志"
+                onClick={() => navigate("/audit")}
+              />
+            ) : null}
+          </div>
+        </Reveal>
       )}
 
       <div className="mb-3 grid grid-cols-1 gap-3 xl:grid-cols-12">
@@ -393,6 +519,57 @@ export function OverviewPage() {
         ) : null}
       </div>
     </div>
+  )
+}
+
+function ConsolePill({
+  icon,
+  label,
+  count,
+  badgeTone = "default",
+  active = false,
+  onClick,
+}: {
+  icon: React.ReactNode
+  label: string
+  count?: number
+  badgeTone?: "brand" | "sky" | "amber" | "default"
+  active?: boolean
+  onClick: () => void
+}) {
+  const badgeClass = {
+    brand: "bg-[var(--brand-soft)] text-[var(--brand-strong)] dark:text-[var(--brand)]",
+    sky: "bg-[var(--sky-soft)] text-[var(--sky)]",
+    amber: "bg-[var(--amber-soft)] text-[var(--amber)]",
+    default: "bg-[var(--surface-3)] text-[var(--ink-2)]",
+  }[badgeTone]
+
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className={cn(
+        "inline-flex h-9 items-center gap-2 rounded-full border px-3 text-[11.5px] font-medium transition-all outline-none focus-visible:ring-3 focus-visible:ring-[var(--brand-ring)] active:scale-[0.98]",
+        active
+          ? "border-[var(--brand)]/30 bg-[var(--brand-soft)]/65 text-[var(--ink)]"
+          : "border-[var(--line)] bg-[var(--surface-2)]/70 text-[var(--ink-2)] hover:border-[var(--line-strong)] hover:bg-[var(--surface-3)]",
+      )}
+    >
+      <span className={cn(active ? "text-[var(--brand-strong)] dark:text-[var(--brand)]" : "text-[var(--ink-3)]")}>
+        {icon}
+      </span>
+      {label}
+      {count != null ? (
+        <span
+          className={cn(
+            "font-num grid h-5 min-w-5 place-items-center rounded-full px-1 text-[10px] font-semibold",
+            badgeClass,
+          )}
+        >
+          {formatNumber(count)}
+        </span>
+      ) : null}
+    </button>
   )
 }
 

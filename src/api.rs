@@ -621,12 +621,25 @@ pub async fn stats(State(state): State<AppState>, Extension(user): Extension<Use
     .bind(user.id)
     .fetch_one(&state.db)
     .await;
+    let (disk_total, disk_free) = store::disk_total_free(&state.data_dir)
+        .or_else(|| store::disk_total_free(std::path::Path::new(&state.storage_prefix())))
+        .unwrap_or((0, 0));
+    let disk_pct = if disk_total > 0 {
+        ((disk_total - disk_free) as f64 * 1000.0 / disk_total as f64).round() / 10.0
+    } else {
+        0.0
+    };
     match row {
         Ok(r) => ok(json!({
             "buckets": r.get::<i64,_>("buckets"),
             "objects": r.get::<i64,_>("objects"),
             "total_bytes": r.get::<i64,_>("total_bytes"),
             "access_keys": r.get::<i64,_>("access_keys"),
+            "disk_total": disk_total,
+            "disk_free": disk_free,
+            "disk_pct": disk_pct,
+            "uptime_secs": store::uptime_secs(),
+            "version": env!("CARGO_PKG_VERSION"),
         })),
         Err(e) => db_err(e),
     }

@@ -39,6 +39,11 @@ export interface Stats {
   objects: number
   total_bytes: number
   access_keys: number
+  disk_total?: number
+  disk_free?: number
+  disk_pct?: number
+  uptime_secs?: number
+  version?: string
 }
 
 export interface Bucket {
