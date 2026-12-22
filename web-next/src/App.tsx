@@ -134,7 +134,8 @@ export default function App() {
               <Route element={<RequireAdmin />}>
                 <Route element={<Lazy><UsersPage /></Lazy>} path="/users" />
                 <Route element={<Lazy><AuditPage /></Lazy>} path="/audit" />
-                <Route element={<Lazy><SystemPage /></Lazy>} path="/system" />
+                <Route element={<Navigate replace to="/system/health" />} path="/system" />
+                <Route element={<Lazy><SystemPage /></Lazy>} path="/system/:section" />
               </Route>
               <Route element={<NotFoundPage />} path="*" />
             </Route>

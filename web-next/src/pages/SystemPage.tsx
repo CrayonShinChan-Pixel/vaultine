@@ -1,7 +1,7 @@
-import { ActivityIcon, ArrowRightIcon, BellIcon, ChartLineIcon, ClockIcon, KeyRoundIcon, ServerIcon, WorkflowIcon } from "lucide-react"
+import type * as React from "react"
+import { Navigate, useParams } from "react-router-dom"
 
 import { PageHeader } from "@/components/design"
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { EncryptionTab } from "./system/EncryptionTab"
 import { HealthTab } from "./system/HealthTab"
 import { JobsTab } from "./system/JobsTab"
@@ -11,72 +11,67 @@ import { MigrateTab } from "./system/MigrateTab"
 import { MonitorTab } from "./system/MonitorTab"
 import { SettingsTab } from "./system/SettingsTab"
 
+interface SystemSection {
+  title: string
+  subtitle: string
+  Component: React.ComponentType
+}
+
+const SECTIONS: Record<string, SystemSection> = {
+  health: {
+    title: "健康",
+    subtitle: "服务健康状态、PostgreSQL / Redis 依赖、磁盘占用与版本更新。",
+    Component: HealthTab,
+  },
+  monitor: {
+    title: "监控",
+    subtitle: "请求量、错误率与延迟趋势，以及最近窗口的 QPS 与运行统计。",
+    Component: MonitorTab,
+  },
+  settings: {
+    title: "设置",
+    subtitle: "存储、备份策略与告警规则、OIDC、LDAP 等系统运行参数。",
+    Component: SettingsTab,
+  },
+  maintenance: {
+    title: "维护",
+    subtitle: "服务只读/维护模式、巡检与备份操作、备份校验与配置导入导出。",
+    Component: MaintenanceTab,
+  },
+  encryption: {
+    title: "加密",
+    subtitle: "SSE 主密钥状态、版本与密钥轮换管理。",
+    Component: EncryptionTab,
+  },
+  migrate: {
+    title: "迁移",
+    subtitle: "创建与查看跨桶或外部对象迁移任务。",
+    Component: MigrateTab,
+  },
+  jobs: {
+    title: "任务",
+    subtitle: "批量任务进度、取消/重试与通知重试队列统计。",
+    Component: JobsTab,
+  },
+  logs: {
+    title: "日志",
+    subtitle: "服务运行日志按级别筛选与分页查看。",
+    Component: LogsTab,
+  },
+}
+
+/** 系统分类下的独立页面路由（/system/:section）。 */
 export function SystemPage() {
+  const { section = "health" } = useParams()
+  const meta = SECTIONS[section]
+  if (!meta) return <Navigate replace to="/system/health" />
+  const Component = meta.Component
   return (
     <div className="flex flex-col">
-      <PageHeader eyebrow="运维" title="系统" subtitle="服务健康状态、运行参数与维护工具。" />
-
-      <Tabs defaultValue="health" className="gap-3">
-        <TabsList className="no-scrollbar max-w-full justify-start overflow-x-auto">
-          <TabsTrigger value="health">
-            <ActivityIcon />
-            健康
-          </TabsTrigger>
-          <TabsTrigger value="monitor">
-            <ChartLineIcon />
-            监控
-          </TabsTrigger>
-          <TabsTrigger value="settings">
-            <ServerIcon />
-            设置
-          </TabsTrigger>
-          <TabsTrigger value="maintenance">
-            <WorkflowIcon />
-            维护
-          </TabsTrigger>
-          <TabsTrigger value="encryption">
-            <KeyRoundIcon />
-            加密
-          </TabsTrigger>
-          <TabsTrigger value="migrate">
-            <ArrowRightIcon />
-            迁移
-          </TabsTrigger>
-          <TabsTrigger value="jobs">
-            <ClockIcon />
-            任务
-          </TabsTrigger>
-          <TabsTrigger value="logs">
-            <BellIcon />
-            日志
-          </TabsTrigger>
-        </TabsList>
-
-        <TabsContent value="health">
-          <HealthTab />
-        </TabsContent>
-        <TabsContent value="monitor">
-          <MonitorTab />
-        </TabsContent>
-        <TabsContent value="settings">
-          <SettingsTab />
-        </TabsContent>
-        <TabsContent value="maintenance">
-          <MaintenanceTab />
-        </TabsContent>
-        <TabsContent value="encryption">
-          <EncryptionTab />
-        </TabsContent>
-        <TabsContent value="migrate">
-          <MigrateTab />
-        </TabsContent>
-        <TabsContent value="jobs">
-          <JobsTab />
-        </TabsContent>
-        <TabsContent value="logs">
-          <LogsTab />
-        </TabsContent>
-      </Tabs>
+      <PageHeader eyebrow="系统" title={meta.title} subtitle={meta.subtitle} />
+      <div key={section}>
+        <Component />
+      </div>
     </div>
   )
 }
