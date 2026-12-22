@@ -1800,28 +1800,81 @@ pub async fn delete_access_key(
 
 // ---------- user management (admin only) ----------
 
+#[derive(Deserialize)]
+pub struct UsersQuery {
+    limit: Option<i64>,
+    offset: Option<i64>,
+    search: Option<String>,
+    role: Option<String>,
+    status: Option<String>,
+}
+
 pub async fn list_users(
     State(state): State<AppState>,
     Extension(user): Extension<UserInfo>,
-    Query(q): Query<PageQuery>,
+    Query(q): Query<UsersQuery>,
 ) -> Response {
     if let Err(resp) = require_admin(&user) {
         return resp;
     }
     let limit = q.limit.map(|l| l.clamp(1, 200));
     let offset = q.offset.unwrap_or(0).max(0);
-    let total: i64 = match sqlx::query_scalar("SELECT count(*) FROM admin_users")
-        .fetch_one(&state.db)
-        .await
+    let search = q
+        .search
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("%{}%", util::like_escape(&s)));
+    let role = q
+        .role
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| s == "admin" || s == "user");
+    let status = q
+        .status
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| s == "active" || s == "disabled");
+    let filter = "($1::text IS NULL OR u.username ILIKE $1 ESCAPE '\\') \
+         AND ($2::text IS NULL OR u.role=$2) \
+         AND ($3::text IS NULL OR ($3='disabled' AND u.disabled) OR ($3='active' AND NOT u.disabled))";
+    let total: i64 = match sqlx::query_scalar(&format!(
+        "SELECT count(*) FROM admin_users u WHERE {}",
+        filter
+    ))
+    .bind(&search)
+    .bind(&role)
+    .bind(&status)
+    .fetch_one(&state.db)
+    .await
     {
         Ok(v) => v,
         Err(e) => return db_err(e),
     };
-    match sqlx::query(
+    let counts = match sqlx::query(
+        "SELECT count(*)::bigint AS total, \
+                count(*) FILTER (WHERE role='admin')::bigint AS admins, \
+                count(*) FILTER (WHERE role<>'admin')::bigint AS users, \
+                count(*) FILTER (WHERE disabled)::bigint AS disabled \
+         FROM admin_users",
+    )
+    .fetch_one(&state.db)
+    .await
+    {
+        Ok(r) => json!({
+            "total": r.get::<i64, _>("total"),
+            "admins": r.get::<i64, _>("admins"),
+            "users": r.get::<i64, _>("users"),
+            "disabled": r.get::<i64, _>("disabled"),
+        }),
+        Err(e) => return db_err(e),
+    };
+    match sqlx::query(&format!(
         "SELECT u.id,u.username,u.role,u.disabled,u.created_at,u.policy, \
                 (SELECT count(*) FROM buckets b WHERE b.owner_id=u.id) AS bucket_count \
-         FROM admin_users u ORDER BY u.id LIMIT $1 OFFSET $2",
-    )
+         FROM admin_users u WHERE {} ORDER BY u.id LIMIT $4 OFFSET $5",
+        filter
+    ))
+    .bind(&search)
+    .bind(&role)
+    .bind(&status)
     .bind(limit)
     .bind(offset)
     .fetch_all(&state.db)
@@ -1848,6 +1901,7 @@ pub async fn list_users(
                     "total": total,
                     "limit": limit,
                     "offset": offset,
+                    "counts": counts,
                 })),
                 None => ok(Value::Array(items)),
             }

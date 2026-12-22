@@ -23,6 +23,17 @@ export interface ManagedUser {
   policy?: unknown
 }
 
+export interface UserCounts {
+  total: number
+  admins: number
+  users: number
+  disabled: number
+}
+
+export interface UserPage extends Paged<ManagedUser> {
+  counts: UserCounts
+}
+
 export interface Stats {
   buckets: number
   objects: number
@@ -985,8 +996,11 @@ export const accessKeys = {
 /* ───────────────────────── 用户 ───────────────────────── */
 
 export const users = {
-  list: (limit = 20, offset = 0) =>
-    api<Paged<ManagedUser>>(`/api/users${qs({ limit, offset })}`),
+  list: (
+    limit = 20,
+    offset = 0,
+    filters: { search?: string; role?: string; status?: string } = {},
+  ) => api<UserPage>(`/api/users${qs({ limit, offset, ...filters })}`),
   create: (body: { username: string; password: string; role: Role }) =>
     api<{ id: number; username: string; role: Role }>("/api/users", { method: "POST", body }),
   patch: (id: number, body: { role?: Role; disabled?: boolean }) =>
