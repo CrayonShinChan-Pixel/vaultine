@@ -28,6 +28,7 @@ import {
   Panel,
   SectionTitle,
 } from "@/components/design"
+import { DatePicker } from "@/components/date-picker"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -507,11 +508,11 @@ function LifecycleTab({ bucket }: { bucket: string }) {
                 type="number"
                 placeholder="不启用"
               />
-              <FormInput
+              <DatePicker
                 label="过期日期（UTC）"
                 value={rule.expire_date ?? ""}
                 onChange={(v) => update(i, { expire_date: v || null })}
-                type="date"
+                placeholder="不启用"
               />
               <FormInput
                 label="未完成分片清理（天）"

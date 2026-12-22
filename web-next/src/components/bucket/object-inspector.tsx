@@ -19,6 +19,7 @@ import {
   XIcon,
 } from "lucide-react"
 
+import { DatePicker } from "@/components/date-picker"
 import { CopyButton, FileIconBadge, FormInput, FormSelect, LoadingRows, PaginationBar } from "@/components/design"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -900,7 +901,12 @@ function AccessTab({ bucket, obj, onChanged }: { bucket: string; obj: ObjectDeta
           <span className="text-[12px] text-[var(--ink-2)]">法律保全</span>
           <Switch checked={legalHold} onCheckedChange={setLegalHold} />
         </div>
-        <FormInput label="保留到期日（UTC）" value={retainUntil} onChange={setRetainUntil} type="date" />
+        <DatePicker
+          label="保留到期日（UTC）"
+          value={retainUntil}
+          onChange={setRetainUntil}
+          placeholder="不设置"
+        />
         <Button size="sm" onClick={() => void saveLock()} disabled={saving} className="self-start">
           {saving ? "保存中…" : "保存对象锁"}
         </Button>

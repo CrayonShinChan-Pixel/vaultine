@@ -2,6 +2,7 @@ import * as React from "react"
 import { DownloadIcon, EyeIcon, RefreshCwIcon, ScrollTextIcon, XIcon } from "lucide-react"
 import { toast } from "sonner"
 
+import { DatePicker } from "@/components/date-picker"
 import { EmptyState, ErrorState, FormSelect, LoadingRows, PageHeader, PaginationBar, StatusChip, Toolbar } from "@/components/design"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
@@ -148,20 +149,22 @@ export function AuditPage() {
             className="h-9 w-full rounded-[10px] text-[12px] sm:min-w-44 sm:flex-1"
           />
           <div className="flex items-center gap-1.5">
-            <Input
-              type="date"
+            <DatePicker
               value={from}
-              onChange={(e) => setFrom(e.target.value)}
-              aria-label="开始日期"
-              className="h-9 w-[132px] rounded-[10px] text-[11.5px]"
+              onChange={setFrom}
+              ariaLabel="开始日期"
+              placeholder="开始日期"
+              wrapperClassName="w-[136px]"
+              triggerClassName="h-9 text-[11.5px]"
             />
             <span className="text-[11px] text-[var(--ink-3)]">至</span>
-            <Input
-              type="date"
+            <DatePicker
               value={to}
-              onChange={(e) => setTo(e.target.value)}
-              aria-label="结束日期"
-              className="h-9 w-[132px] rounded-[10px] text-[11.5px]"
+              onChange={setTo}
+              ariaLabel="结束日期"
+              placeholder="结束日期"
+              wrapperClassName="w-[136px]"
+              triggerClassName="h-9 text-[11.5px]"
             />
           </div>
           {hasFilters ? (

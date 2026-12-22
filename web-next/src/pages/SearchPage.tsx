@@ -10,6 +10,7 @@ import {
 } from "lucide-react"
 import { useNavigate } from "react-router-dom"
 
+import { DatePicker } from "@/components/date-picker"
 import {
   EmptyState,
   ErrorState,
@@ -463,17 +464,17 @@ function FilterFields({
         />
       </div>
       <div className="grid grid-cols-2 gap-2">
-        <FormInput
+        <DatePicker
           label="起始日期"
           value={filters.from}
           onChange={(v) => onChange({ from: v })}
-          type="date"
+          placeholder="不限"
         />
-        <FormInput
+        <DatePicker
           label="结束日期"
           value={filters.to}
           onChange={(v) => onChange({ to: v })}
-          type="date"
+          placeholder="不限"
         />
       </div>
     </div>

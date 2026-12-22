@@ -14,6 +14,7 @@ import {
   PaginationBar,
   StatusChip,
 } from "@/components/design"
+import { DateTimePicker } from "@/components/date-picker"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
@@ -321,7 +322,12 @@ function CreateKeyDialog({
               options={PERMISSIONS.map((p) => ({ label: p.label, value: p.value }))}
             />
             {desc ? <p className="-mt-2 text-[10.5px] text-[var(--ink-3)]">{desc}</p> : null}
-            <FormInput label="过期时间（可选）" value={expiresAt} onChange={setExpiresAt} type="datetime-local" />
+            <DateTimePicker
+              label="过期时间（可选）"
+              value={expiresAt}
+              onChange={setExpiresAt}
+              placeholder="不设置过期时间"
+            />
             <FormInput
               label="IP 白名单（可选，逗号分隔 IP/CIDR）"
               value={ipAllowlist}
