@@ -245,20 +245,34 @@ function policyToDraft(value: unknown): PolicyDraft | null {
     // Condition / Principal / extra fields stay in JSON mode so nothing is lost.
     if (Object.keys(stmt).some((key) => !["Effect", "Action", "Resource"].includes(key))) return null
     if (stmt.Effect !== "Allow" && stmt.Effect !== "Deny") return null
-    const actions = parseActionList(stmt.Action)
-    if (actions.length === 0) return null
-    const resources = Array.isArray(stmt.Resource)
-      ? stmt.Resource
-      : typeof stmt.Resource === "string"
-        ? [stmt.Resource]
-        : []
-    if (resources.length === 0 || resources.some((r) => typeof r !== "string" || !r.trim())) return null
+    const actionSource = stmt.Action
+    if (
+      typeof actionSource !== "string" &&
+      (!Array.isArray(actionSource) || actionSource.some((item) => typeof item !== "string"))
+    ) {
+      return null
+    }
+    const resourceSource = stmt.Resource
+    if (
+      typeof resourceSource !== "string" &&
+      (!Array.isArray(resourceSource) || resourceSource.some((item) => typeof item !== "string"))
+    ) {
+      return null
+    }
+    // Drafts may be incomplete (empty actions/resources) while switching modes.
+    const actions = parseActionList(actionSource)
+    const resourceStrings = (typeof resourceSource === "string" ? [resourceSource] : resourceSource)
+      .map((item) => (item as string).trim())
+      .filter(Boolean)
     statements.push({
       id: nextDraftId(),
       effect: stmt.Effect,
       actions: Array.from(new Set(actions.filter((a) => KNOWN_POLICY_ACTIONS.has(a)))),
       customActions: actions.filter((a) => !KNOWN_POLICY_ACTIONS.has(a)).join(", "),
-      resources: (resources as string[]).map(resourceDraftFromString),
+      resources:
+        resourceStrings.length > 0
+          ? resourceStrings.map(resourceDraftFromString)
+          : [newResourceDraft("", "*")],
     })
   }
   return { statements }
@@ -1597,7 +1611,9 @@ function PolicyDialog({
     }
     const converted = policyToDraft(parsed)
     if (!converted) {
-      setError("当前 JSON 包含可视化模式暂不支持的字段（如 Condition、Principal），请继续使用 JSON 模式编辑。")
+      setError(
+        "当前 JSON 包含可视化模式暂不支持的字段（如 Condition、Principal），或缺少 Effect / Action / Resource 字段，请修正后重试。",
+      )
       return
     }
     setDraft(converted)
