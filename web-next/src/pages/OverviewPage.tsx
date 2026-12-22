@@ -81,7 +81,7 @@ export function OverviewPage() {
 
   return (
     <div className="relative overflow-x-hidden">
-      <div className="pointer-events-none absolute -top-40 -right-40 h-[420px] w-[420px] rounded-full bg-emerald-400/[0.07] blur-[90px] dark:bg-emerald-400/[0.06]" />
+      <div className="pointer-events-none absolute -top-40 -right-40 h-[420px] w-[420px] rounded-full bg-[var(--brand)]/[0.045] blur-[90px] dark:bg-emerald-400/[0.06]" />
 
       <Reveal className="relative mb-4 flex flex-wrap items-end justify-between gap-3">
         <div>
