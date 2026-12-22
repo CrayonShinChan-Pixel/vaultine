@@ -225,11 +225,16 @@ async fn handle_inner(state: &AppState, req: Request) -> Result<Response, S3Erro
     let method = parts.method.clone();
     let uri = parts.uri.clone();
     let headers = parts.headers.clone();
+    let (ctx_ip, _) = request_context(&parts);
 
     // Signed requests (SigV4/SigV2/presigned) authenticate to a key owner;
     // unsigned requests are anonymous and go through bucket-policy checks.
     let principal = if auth::has_s3_auth(&headers, &uri) {
-        Some(auth::verify_sigv4(state, &method, &uri, &headers).await?)
+        let p = auth::verify_sigv4(state, &method, &uri, &headers).await?;
+        if !p.ip_allowed(ctx_ip) {
+            return Err(S3Error::access_denied("Access Denied: source IP not allowed for this access key"));
+        }
+        Some(p)
     } else {
         None
     };
@@ -332,6 +337,8 @@ async fn handle_inner(state: &AppState, req: Request) -> Result<Response, S3Erro
                     put_object_lock_config(state, bucket, &ctx, req).await
                 } else if ctx.has_q("encryption") {
                     put_encryption(state, bucket, &ctx, req).await
+                } else if ctx.has_q("notification") {
+                    put_notification(state, bucket, &ctx, req).await
                 } else {
                     create_bucket(state, bucket, &ctx).await
                 }
@@ -378,6 +385,8 @@ async fn handle_inner(state: &AppState, req: Request) -> Result<Response, S3Erro
                     get_object_lock_config(state, bucket, &ctx).await
                 } else if ctx.has_q("encryption") {
                     get_encryption(state, bucket, &ctx).await
+                } else if ctx.has_q("notification") {
+                    get_notification(state, bucket, &ctx).await
                 } else {
                     list_objects(state, bucket, &ctx).await
                 }
@@ -1704,7 +1713,7 @@ async fn copy_object(
             "The operation is not valid for the source object's storage class (GLACIER, not restored)",
         ));
     }
-    let (tmp, size, _md5) = state.copy_object_to_temp(&src).await?;
+    let (tmp, size, md5) = state.copy_object_to_temp(&src).await?;
     let replace_tags = headers
         .get("x-amz-tagging-directive")
         .and_then(|v| v.to_str().ok())
@@ -1732,7 +1741,7 @@ async fn copy_object(
         return Err(e);
     }
     let meta = state
-        .finalize_object_ex(bucket, key, &tmp, size, &src.etag, &content_type, &metadata, &opts)
+        .finalize_object_ex(bucket, key, &tmp, size, &md5, &content_type, &metadata, &opts)
         .await?;
     let mut resp = xml_ok(format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?><CopyObjectResult xmlns=\"{}\"><LastModified>{}</LastModified><ETag>\"{}\"</ETag></CopyObjectResult>",
@@ -2686,6 +2695,135 @@ async fn put_website(state: &AppState, bucket: &str, ctx: &Ctx, req: Request) ->
     sqlx::query("UPDATE buckets SET website=$1 WHERE name=$2")
         .bind(&site).bind(bucket).execute(&state.db).await?;
     state.audit("bucket_website_put", bucket, "s3");
+    Ok(Response::builder().status(StatusCode::OK).body(Body::empty()).unwrap())
+}
+
+async fn get_notification(state: &AppState, bucket: &str, ctx: &Ctx) -> Result<Response, S3Error> {
+    let info = authorize_management(state, ctx, bucket, "s3:GetBucketNotification", false).await?;
+    let Some(cfg) = info.notification else {
+        return Ok(xml_ok(format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><NotificationConfiguration xmlns=\"{}\"></NotificationConfiguration>",
+            XMLNS
+        )));
+    };
+    let url = cfg.get("url").and_then(|v| v.as_str()).unwrap_or("");
+    if url.is_empty() {
+        return Ok(xml_ok(format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><NotificationConfiguration xmlns=\"{}\"></NotificationConfiguration>",
+            XMLNS
+        )));
+    }
+    let events = cfg
+        .get("events")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>())
+        .unwrap_or_default();
+    let mut event_xml = String::new();
+    for ev in &events {
+        let name = match *ev {
+            "put" => "s3:ObjectCreated:*",
+            "delete" => "s3:ObjectRemoved:*",
+            other => other,
+        };
+        event_xml.push_str(&format!("<Event>{}</Event>", util::xml_escape(name)));
+    }
+    let prefix = cfg.get("prefix").and_then(|v| v.as_str()).unwrap_or("");
+    let suffix = cfg.get("suffix").and_then(|v| v.as_str()).unwrap_or("");
+    let mut rules = String::new();
+    if !prefix.is_empty() {
+        rules.push_str(&format!(
+            "<FilterRule><Name>prefix</Name><Value>{}</Value></FilterRule>",
+            util::xml_escape(prefix)
+        ));
+    }
+    if !suffix.is_empty() {
+        rules.push_str(&format!(
+            "<FilterRule><Name>suffix</Name><Value>{}</Value></FilterRule>",
+            util::xml_escape(suffix)
+        ));
+    }
+    let filter = if rules.is_empty() {
+        String::new()
+    } else {
+        format!("<Filter><S3Key>{}</S3Key></Filter>", rules)
+    };
+    Ok(xml_ok(format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><NotificationConfiguration xmlns=\"{}\"><WebhookConfiguration><Id>vaultine-webhook</Id><Endpoint>{}</Endpoint>{}{}</WebhookConfiguration></NotificationConfiguration>",
+        XMLNS,
+        util::xml_escape(url),
+        event_xml,
+        filter
+    )))
+}
+
+async fn put_notification(
+    state: &AppState,
+    bucket: &str,
+    ctx: &Ctx,
+    req: Request,
+) -> Result<Response, S3Error> {
+    authorize_management(state, ctx, bucket, "s3:PutBucketNotification", true).await?;
+    let body = read_body(req, 1024 * 1024).await?;
+    let text = String::from_utf8_lossy(&body);
+    let url = extract_tag(&text, "Endpoint")
+        .or_else(|| extract_tag(&text, "Webhook"))
+        .map(|v| util::xml_unescape(v.trim()))
+        .unwrap_or_default();
+    if url.is_empty() {
+        sqlx::query("UPDATE buckets SET notification=NULL WHERE name=$1")
+            .bind(bucket)
+            .execute(&state.db)
+            .await?;
+        return Ok(Response::builder().status(StatusCode::OK).body(Body::empty()).unwrap());
+    }
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err(S3Error::invalid_argument("notification Endpoint must start with http:// or https://"));
+    }
+    let mut events: Vec<String> = Vec::new();
+    let mut rest = text.as_ref();
+    while let Some(start) = rest.find("<Event>") {
+        let after = &rest[start + 7..];
+        let Some(end) = after.find("</Event>") else { break };
+        let ev = after[..end].trim();
+        if ev.contains("ObjectCreated") || ev == "put" {
+            if !events.iter().any(|e| e == "put") {
+                events.push("put".to_string());
+            }
+        } else if ev.contains("ObjectRemoved") || ev == "delete" {
+            if !events.iter().any(|e| e == "delete") {
+                events.push("delete".to_string());
+            }
+        }
+        rest = &after[end + 8..];
+    }
+    if events.is_empty() {
+        events = vec!["put".to_string(), "delete".to_string()];
+    }
+    let mut prefix = String::new();
+    let mut suffix = String::new();
+    let mut rules = text.as_ref();
+    while let Some(start) = rules.find("<FilterRule>") {
+        let after = &rules[start + 12..];
+        let Some(end) = after.find("</FilterRule>") else { break };
+        let block = &after[..end];
+        let name = extract_tag(block, "Name").unwrap_or_default();
+        let value = extract_tag(block, "Value")
+            .map(|v| util::xml_unescape(v.trim()))
+            .unwrap_or_default();
+        match name.trim() {
+            "prefix" => prefix = value,
+            "suffix" => suffix = value,
+            _ => {}
+        }
+        rules = &after[end + 13..];
+    }
+    let cfg = json!({"url": url, "events": events, "prefix": prefix, "suffix": suffix});
+    sqlx::query("UPDATE buckets SET notification=$1 WHERE name=$2")
+        .bind(&cfg)
+        .bind(bucket)
+        .execute(&state.db)
+        .await?;
+    state.audit("bucket_notification_put", bucket, url.as_str());
     Ok(Response::builder().status(StatusCode::OK).body(Body::empty()).unwrap())
 }
 

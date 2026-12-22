@@ -1,7 +1,4 @@
 /target
-web/node_modules
-web/dist
-web/tsconfig.tsbuildinfo
 /shots
 /shots-v2
 /shots-v3

@@ -1,12 +1,11 @@
 import * as React from "react"
 import { toast } from "sonner"
 import { Link2Icon, Loader2Icon } from "lucide-react"
-import { CopyButton } from "@/components/common/copy-button"
+
+import { CopyButton, FormInput, FormSelect } from "@/components/design"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
-import { Field, FieldLabel } from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { buckets as bucketApi } from "@/lib/api"
 import { formatDateTime } from "@/lib/format"
 
@@ -65,31 +64,20 @@ export function ShareDialog({
           <DialogDescription className="break-all">{objectKey}</DialogDescription>
         </DialogHeader>
 
-        <Field>
-          <FieldLabel>有效期</FieldLabel>
-          <Select
-            items={EXPIRY.map((e) => ({ label: e.label, value: e.value }))}
-            value={expires}
-            onValueChange={(v) => setExpires(v as string)}
-          >
-            <SelectTrigger className="w-full">
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              {EXPIRY.map((e) => (
-                <SelectItem key={e.value} value={e.value}>
-                  {e.label}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-        </Field>
+        <FormSelect label="有效期" value={expires} onChange={setExpires} options={EXPIRY} />
 
         {url ? (
-          <div className="animate-fade-up flex flex-col gap-2 rounded-xl border border-border/70 bg-muted/40 p-3">
-            <p className="text-xs text-muted-foreground">有效期至 {expiresAt ? formatDateTime(expiresAt * 1000) : "—"}</p>
+          <div className="animate-fade-up flex flex-col gap-2 rounded-xl border border-[var(--line)] bg-[var(--surface-2)] p-3">
+            <p className="text-[10.5px] text-[var(--ink-3)]">
+              有效期至 {expiresAt ? formatDateTime(expiresAt * 1000) : "—"}
+            </p>
             <div className="flex items-center gap-2">
-              <Input readOnly value={url} className="font-mono text-xs" onFocus={(e) => e.currentTarget.select()} />
+              <Input
+                readOnly
+                value={url}
+                className="h-9 rounded-[10px] font-mono text-[11px]"
+                onFocus={(e) => e.currentTarget.select()}
+              />
               <CopyButton value={url} variant="outline" size="sm" label="复制链接" />
             </div>
           </div>
@@ -165,17 +153,14 @@ export function KeyDialog({
             {description ? <DialogDescription className="break-all">{description}</DialogDescription> : null}
           </DialogHeader>
 
-          <Field>
-            <FieldLabel htmlFor="target-key">{label}</FieldLabel>
-            <Input
-              id="target-key"
-              value={value}
-              onChange={(e) => setValue(e.target.value)}
-              placeholder={placeholder}
-              autoFocus
-              className="font-mono text-xs"
-            />
-          </Field>
+          <FormInput
+            label={label}
+            value={value}
+            onChange={setValue}
+            placeholder={placeholder}
+            required
+            className="font-mono text-xs"
+          />
 
           <DialogFooter>
             <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>

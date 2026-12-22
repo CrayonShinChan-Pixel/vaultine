@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Install/update ObjectStore on a Debian 13 server. Run as root from the
-# directory containing the `object-store` binary and `web/dist`.
+# directory containing the `object-store` binary and `web-next/dist`.
 #
 # - Installs postgresql + redis-server via apt when missing.
 # - Creates the PG role/database `objectstore` with a random password
@@ -17,7 +17,7 @@ PORT=9000
 
 [ "$(id -u)" = "0" ] || { echo "must run as root"; exit 1; }
 [ -x ./object-store ] || { echo "missing ./object-store binary"; exit 1; }
-[ -f ./web/dist/index.html ] || { echo "missing ./web/dist/index.html"; exit 1; }
+[ -f ./web-next/dist/index.html ] || { echo "missing ./web-next/dist/index.html"; exit 1; }
 
 # --- packages (skip what is already installed) ---
 need_pkgs=()
@@ -85,7 +85,7 @@ echo "keeping existing data in $APP_DIR/data (not overwritten)"
 systemctl stop object-store 2>/dev/null || true
 install -m 755 ./object-store "$APP_DIR/object-store"
 rm -rf "$APP_DIR/web/dist"
-cp -r ./web/dist "$APP_DIR/web/dist"
+cp -r ./web-next/dist "$APP_DIR/web/dist"
 
 cat > "$UNIT" <<'EOF'
 [Unit]

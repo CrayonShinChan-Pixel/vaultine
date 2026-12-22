@@ -43,12 +43,24 @@ pub fn decrypt_secret(master_key: &[u8; 32], stored: &str) -> Option<String> {
 // ---------- Admin session tokens (PG sessions table + Redis cache) ----------
 
 pub async fn create_session(state: &AppState, user_id: i32) -> anyhow::Result<String> {
+    create_session_ctx(state, user_id, "", "").await
+}
+
+pub async fn create_session_ctx(
+    state: &AppState,
+    user_id: i32,
+    ip: &str,
+    user_agent: &str,
+) -> anyhow::Result<String> {
     let token = util::random_hex(32);
     sqlx::query(
-        "INSERT INTO sessions(token,user_id,expires_at) VALUES($1,$2,now()+interval '7 days')",
+        "INSERT INTO sessions(token,user_id,expires_at,ip,user_agent) \
+         VALUES($1,$2,now()+interval '7 days',$3,$4)",
     )
     .bind(&token)
     .bind(user_id)
+    .bind(ip)
+    .bind(user_agent.chars().take(300).collect::<String>())
     .execute(&state.db)
     .await?;
     Ok(token)
@@ -207,7 +219,11 @@ fn parse_amz_date(s: &str) -> Option<DateTime<Utc>> {
 
 async fn lookup_secret(state: &AppState, access_key: &str) -> Result<(KeyInfo, String), S3Error> {
     let row = sqlx::query(
-        "SELECT k.id,k.access_key,k.secret_encrypted,k.user_id,k.permission,k.buckets,                 coalesce(u.username,'') AS username, coalesce(u.role,'user') AS role,                 coalesce(u.disabled,false) AS disabled, u.policy AS policy          FROM access_keys k LEFT JOIN admin_users u ON u.id=k.user_id          WHERE k.access_key=$1",
+        "SELECT k.id,k.access_key,k.secret_encrypted,k.user_id,k.permission,k.buckets, \
+                k.expires_at,k.ip_allowlist, \
+                coalesce(u.username,'') AS username, coalesce(u.role,'user') AS role, \
+                coalesce(u.disabled,false) AS disabled, u.policy AS policy \
+         FROM access_keys k LEFT JOIN admin_users u ON u.id=k.user_id WHERE k.access_key=$1",
     )
     .bind(access_key)
     .fetch_optional(&state.db)
@@ -243,6 +259,8 @@ async fn lookup_secret(state: &AppState, access_key: &str) -> Result<(KeyInfo, S
         permission: row.get("permission"),
         buckets,
         policy: row.try_get("policy").ok().flatten(),
+        expires_at: row.try_get("expires_at").ok().flatten(),
+        ip_allowlist: row.try_get("ip_allowlist").ok().flatten(),
     };
     Ok((info, secret))
 }
@@ -251,16 +269,27 @@ fn check_key_usable(info: &KeyInfo) -> Result<(), S3Error> {
     if info.disabled {
         return Err(S3Error::access_denied("The account owning this access key is disabled"));
     }
+    if let Some(exp) = info.expires_at {
+        if exp <= Utc::now() {
+            return Err(S3Error::new(
+                403,
+                "InvalidAccessKeyId",
+                "The access key has expired",
+            ));
+        }
+    }
     Ok(())
 }
 
 fn touch_access_key(state: &AppState, key_id: i32) {
     let db = state.db.clone();
     tokio::spawn(async move {
-        let _ = sqlx::query("UPDATE access_keys SET last_used_at=now() WHERE id=$1")
-            .bind(key_id)
-            .execute(&db)
-            .await;
+        let _ = sqlx::query(
+            "UPDATE access_keys SET last_used_at=now(), request_count=request_count+1 WHERE id=$1",
+        )
+        .bind(key_id)
+        .execute(&db)
+        .await;
     });
 }
 
@@ -599,16 +628,32 @@ pub fn totp_code(secret_b32: &str, unix_secs: i64) -> Option<String> {
 }
 
 pub fn totp_verify(secret_b32: &str, code: &str) -> bool {
+    totp_verify_step(secret_b32, code, None).is_some()
+}
+
+/// Verify a TOTP code and return its 30s time step; rejects replay of a
+/// step already consumed (`last_step`).
+pub fn totp_verify_step(secret_b32: &str, code: &str, last_step: Option<i64>) -> Option<i64> {
     let code = code.trim();
     if code.len() != 6 || !code.chars().all(|c| c.is_ascii_digit()) {
-        return false;
+        return None;
     }
     let now = Utc::now().timestamp();
-    [-30i64, 0, 30].iter().any(|delta| {
-        totp_code(secret_b32, now + delta)
+    let now_step = now.div_euclid(30);
+    for delta in [0i64, -1, 1] {
+        let step = now_step + delta;
+        if last_step.map(|last| step <= last).unwrap_or(false) {
+            continue;
+        }
+        let ts = step * 30;
+        if totp_code(secret_b32, ts)
             .map(|expected| util::constant_time_eq(expected.as_bytes(), code.as_bytes()))
             .unwrap_or(false)
-    })
+        {
+            return Some(step);
+        }
+    }
+    None
 }
 
 pub fn new_totp_secret() -> String {

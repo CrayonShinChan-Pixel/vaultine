@@ -17,7 +17,9 @@ services:
       HOST: "0.0.0.0"
       PORT: "9000"
       DATA_DIR: /data
-      DIST_DIR: /app/web/dist
+      DIST_DIR: /app/web-next/dist
+      LOG_FILE: /data/logs/app.log
+      LOG_LEVEL: info
       DATABASE_URL: postgres://vaultine:${POSTGRES_PASSWORD:-vaultine}@postgres:5432/vaultine
       REDIS_URL: redis://redis:6379
       # MASTER_KEY: set a stable secret to encrypt stored credentials;

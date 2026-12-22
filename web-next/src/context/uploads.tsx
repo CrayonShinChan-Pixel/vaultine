@@ -29,7 +29,6 @@ interface UploadsValue {
   retry: (id: string) => void
   remove: (id: string) => void
   clearFinished: () => void
-  /** 订阅「某个桶有上传完成」，用于刷新对象列表。 */
   onCompleted: (cb: (task: UploadTask) => void) => () => void
 }
 
@@ -45,8 +44,6 @@ export function UploadsProvider({ children }: { children: React.ReactNode }) {
   const controllers = React.useRef(new Map<string, AbortController>())
   const listeners = React.useRef(new Set<(t: UploadTask) => void>())
   const running = React.useRef(new Set<string>())
-  const tasksRef = React.useRef<UploadTask[]>([])
-  tasksRef.current = tasks
 
   const patch = React.useCallback((id: string, next: Partial<UploadTask>) => {
     setTasks((prev) => prev.map((t) => (t.id === id ? { ...t, ...next } : t)))
@@ -85,7 +82,6 @@ export function UploadsProvider({ children }: { children: React.ReactNode }) {
     [patch],
   )
 
-  // 调度：保持最多 CONCURRENCY 个任务在传
   React.useEffect(() => {
     if (running.current.size >= CONCURRENCY) return
     const next = tasks.find((t) => t.status === "queued" && !running.current.has(t.id))
@@ -121,7 +117,9 @@ export function UploadsProvider({ children }: { children: React.ReactNode }) {
   }, [])
 
   const retry = React.useCallback((id: string) => {
-    setTasks((prev) => prev.map((t) => (t.id === id ? { ...t, status: "queued", progress: 0, error: undefined } : t)))
+    setTasks((prev) =>
+      prev.map((t) => (t.id === id ? { ...t, status: "queued", progress: 0, error: undefined } : t)),
+    )
   }, [])
 
   const remove = React.useCallback((id: string) => {

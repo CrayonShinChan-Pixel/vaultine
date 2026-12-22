@@ -73,7 +73,7 @@ export function useDebounced<T>(value: T, delay = 300): T {
   return v
 }
 
-/** 定时轮询（返回是否暂停）。 */
+/** 定时轮询（ms 为 null 时暂停）。 */
 export function useInterval(cb: () => void, ms: number | null) {
   const ref = React.useRef(cb)
   ref.current = cb

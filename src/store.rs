@@ -62,37 +62,147 @@ fn log_buffer() -> &'static std::sync::Mutex<std::collections::VecDeque<LogLine>
     > = std::sync::OnceLock::new();
     BUF.get_or_init(|| std::sync::Mutex::new(std::collections::VecDeque::new()))
 }
-pub fn log_line(level: &str, message: impl Into<String>) {
-    let mut buf = log_buffer().lock().unwrap();
-    if buf.len() >= 2000 {
-        buf.pop_front();
-    }
-    buf.push_back(LogLine {
-        time: Utc::now(),
-        level: level.to_ascii_lowercase(),
-        message: message.into(),
-    });
+fn log_file() -> &'static std::sync::Mutex<Option<(PathBuf, std::fs::File)>> {
+    static FILE: std::sync::OnceLock<std::sync::Mutex<Option<(PathBuf, std::fs::File)>>> =
+        std::sync::OnceLock::new();
+    FILE.get_or_init(|| std::sync::Mutex::new(None))
 }
-pub fn log_snapshot(level: Option<&str>, limit: usize) -> (Vec<(DateTime<Utc>, String, String)>, usize) {
+
+pub fn init_log_file(path: &Path) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        *log_file().lock().unwrap() = Some((path.to_path_buf(), file));
+    }
+}
+
+pub fn log_file_path() -> Option<String> {
+    log_file().lock().unwrap().as_ref().map(|(p, _)| p.display().to_string())
+}
+
+fn log_level_rank(level: &str) -> u8 {
+    match level {
+        "debug" => 10,
+        "info" => 20,
+        "warn" => 30,
+        "error" => 40,
+        _ => 20,
+    }
+}
+
+pub fn log_level_enabled(level: &str) -> bool {
+    static MIN: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    let min = *MIN.get_or_init(|| {
+        let raw = std::env::var("LOG_LEVEL").unwrap_or_else(|_| "debug".to_string());
+        log_level_rank(raw.trim().to_ascii_lowercase().as_str())
+    });
+    log_level_rank(level) >= min
+}
+
+fn log_json_enabled() -> bool {
+    static JSON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *JSON.get_or_init(|| {
+        std::env::var("LOG_FORMAT")
+            .map(|v| v.trim().eq_ignore_ascii_case("json"))
+            .unwrap_or(false)
+    })
+}
+
+pub fn log_line(level: &str, message: impl Into<String>) {
+    let level = level.to_ascii_lowercase();
+    if !log_level_enabled(&level) {
+        return;
+    }
+    let now = Utc::now();
+    let message = message.into();
+    {
+        let mut buf = log_buffer().lock().unwrap();
+        if buf.len() >= 2000 {
+            buf.pop_front();
+        }
+        buf.push_back(LogLine {
+            time: now,
+            level: level.clone(),
+            message: message.clone(),
+        });
+    }
+    let line = if log_json_enabled() {
+        serde_json::json!({
+            "time": util::iso8601(now),
+            "level": level,
+            "message": message,
+        })
+        .to_string()
+    } else {
+        format!("{} {:<5} {}", util::iso8601(now), level.to_uppercase(), message)
+    };
+    use std::io::Write as _;
+    let mut guard = log_file().lock().unwrap();
+    if let Some((path, file)) = guard.as_mut() {
+        let _ = writeln!(file, "{}", line);
+        let _ = file.flush();
+        if file.metadata().map(|m| m.len() > 10 * 1024 * 1024).unwrap_or(false) {
+            let path = path.clone();
+            *guard = None;
+            let rotated = PathBuf::from(format!("{}.1", path.display()));
+            let _ = std::fs::rename(&path, &rotated);
+            if let Ok(f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+                *guard = Some((path, f));
+            }
+        }
+    }
+}
+/// Snapshot of the in-memory log buffer, newest page first for pagination:
+/// `offset` counts matching lines back from the newest line; `limit` caps
+/// the page size. Returns (items oldest->newest within the page, matching
+/// total, total lines in buffer).
+pub fn log_snapshot_page(
+    level: Option<&str>,
+    limit: usize,
+    offset: usize,
+) -> (Vec<(DateTime<Utc>, String, String)>, usize, usize) {
     let buf = log_buffer().lock().unwrap();
-    let total = buf.len();
-    let mut items: Vec<_> = buf
+    let total_buffered = buf.len();
+    let matching: Vec<_> = buf
         .iter()
         .filter(|l| level.map(|lv| l.level == lv).unwrap_or(true))
         .map(|l| (l.time, l.level.clone(), l.message.clone()))
         .collect();
-    if items.len() > limit {
-        items = items.split_off(items.len() - limit);
-    }
-    (items, total)
+    let total = matching.len();
+    let end = total.saturating_sub(offset);
+    let start = end.saturating_sub(limit);
+    let items = matching[start..end].to_vec();
+    (items, total, total_buffered)
 }
 
 static REQUEST_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static REQUEST_ERRORS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static REQUEST_DURATION_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static REQUEST_DURATION_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub fn inc_request_count() {
     REQUEST_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
+pub fn record_request(duration: std::time::Duration, status: u16) {
+    use std::sync::atomic::Ordering::Relaxed;
+    REQUEST_COUNT.fetch_add(1, Relaxed);
+    REQUEST_DURATION_COUNT.fetch_add(1, Relaxed);
+    REQUEST_DURATION_US.fetch_add(duration.as_micros() as u64, Relaxed);
+    if status >= 500 {
+        REQUEST_ERRORS.fetch_add(1, Relaxed);
+    }
+}
 pub fn request_count() -> u64 {
     REQUEST_COUNT.load(std::sync::atomic::Ordering::Relaxed)
+}
+pub fn request_error_count() -> u64 {
+    REQUEST_ERRORS.load(std::sync::atomic::Ordering::Relaxed)
+}
+pub fn request_duration() -> (u64, u64) {
+    (
+        REQUEST_DURATION_US.load(std::sync::atomic::Ordering::Relaxed),
+        REQUEST_DURATION_COUNT.load(std::sync::atomic::Ordering::Relaxed),
+    )
 }
 
 fn start_instant() -> &'static std::time::Instant {
@@ -182,6 +292,8 @@ pub struct KeyInfo {
     pub buckets: Option<Vec<String>>,
     /// IAM-style policy of the owning user (admin_users.policy).
     pub policy: Option<Value>,
+    pub expires_at: Option<DateTime<Utc>>,
+    pub ip_allowlist: Option<String>,
 }
 
 impl KeyInfo {
@@ -190,6 +302,19 @@ impl KeyInfo {
     }
     pub fn is_readonly(&self) -> bool {
         self.permission == "readonly"
+    }
+    /// Optional source-IP allowlist (comma-separated IPs/CIDRs).
+    pub fn ip_allowed(&self, ip: Option<std::net::IpAddr>) -> bool {
+        let Some(list) = self.ip_allowlist.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+            return true;
+        };
+        let Some(ip) = ip else {
+            return false;
+        };
+        list.split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .any(|cidr| ip_in_cidr(ip, cidr))
     }
     /// Bucket-scope restriction from the key itself (full keys ignore it).
     pub fn bucket_allowed(&self, bucket: &str) -> bool {
@@ -1156,7 +1281,7 @@ impl AppState {
         if ver.is_delete_marker {
             anyhow::bail!("cannot restore a delete marker");
         }
-        let (tmp, size, _md5) = self.copy_object_to_temp(&ver).await?;
+        let (tmp, size, md5) = self.copy_object_to_temp(&ver).await?;
         let opts = FinalizeOpts {
             tags: Some(ver.tags.clone()),
             storage_class: Some(ver.storage_class.clone()),
@@ -1165,7 +1290,7 @@ impl AppState {
             ..Default::default()
         };
         let meta = self
-            .finalize_object_ex(bucket, key, &tmp, size, &ver.etag, &ver.content_type, &ver.metadata, &opts)
+            .finalize_object_ex(bucket, key, &tmp, size, &md5, &ver.content_type, &ver.metadata, &opts)
             .await?;
         Ok(Some(meta))
     }
@@ -1528,7 +1653,11 @@ fn parse_ip_or_cidr(s: &str) -> Result<(u128, u32, u32), String> {
     Ok((bits, prefix, width))
 }
 
-fn ip_in_cidr(ip: std::net::IpAddr, cidr: &str) -> bool {
+pub(crate) fn valid_ip_or_cidr(s: &str) -> bool {
+    parse_ip_or_cidr(s).is_ok()
+}
+
+pub(crate) fn ip_in_cidr(ip: std::net::IpAddr, cidr: &str) -> bool {
     let Ok((net, prefix, width)) = parse_ip_or_cidr(cidr) else {
         return false;
     };
@@ -2920,7 +3049,7 @@ impl AppState {
                     "replication target bucket {} does not exist",
                     target
                 );
-                let (tmp, size, _md5) = state.copy_object_to_temp(&meta).await?;
+                let (tmp, size, md5) = state.copy_object_to_temp(&meta).await?;
                 let opts = FinalizeOpts {
                     tags: Some(meta.tags.clone()),
                     from_replication: true,
@@ -2932,7 +3061,7 @@ impl AppState {
                 // Boxed: breaks the finalize -> replication -> finalize
                 // recursive async type.
                 Box::pin(state.finalize_object_ex(
-                    &target, &meta.key, &tmp, size, &meta.etag, &meta.content_type, &meta.metadata, &opts,
+                    &target, &meta.key, &tmp, size, &md5, &meta.content_type, &meta.metadata, &opts,
                 ))
                 .await?;
                 // Mark the source version replicated (etag guard so a

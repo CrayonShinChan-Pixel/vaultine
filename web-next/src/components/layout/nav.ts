@@ -18,8 +18,6 @@ export interface NavItem {
   to: string
   icon: LucideIcon
   admin?: boolean
-  /** 额外判定：命中时视为激活 */
-  match?: (segments: string[]) => boolean
 }
 
 export interface NavGroup {
@@ -61,7 +59,6 @@ export const NAV_GROUPS: NavGroup[] = [
   },
 ]
 
-/** 移动端底部导航的前四项 + 「更多」。 */
 export const BOTTOM_NAV: NavItem[] = [
   { title: "概览", to: "/", icon: LayoutDashboardIcon },
   { title: "存储桶", to: "/buckets", icon: BoxesIcon },
@@ -84,29 +81,25 @@ export function flatNav(isAdmin: boolean): NavItem[] {
   return visibleGroups(isAdmin).flatMap((g) => g.items)
 }
 
-/** 由路径推导面包屑。 */
-export function breadcrumbs(path: string, segments: string[]): { label: string; to: string }[] {
-  if (path === "/" || segments.length === 0) return [{ label: "概览", to: "/" }]
-  const trail: { label: string; to: string }[] = [{ label: "概览", to: "/" }]
-  let acc = ""
-  const labels: Record<string, string> = {
-    buckets: "存储桶",
-    search: "搜索",
-    recycle: "回收站",
-    shares: "分享链接",
-    keys: "访问密钥",
-    users: "用户",
-    audit: "审计日志",
-    system: "系统",
-    docs: "接口文档",
-    account: "账户",
-  }
-  segments.forEach((seg, i) => {
-    acc += `/${encodeURIComponent(seg)}`
-    trail.push({ label: labels[seg] ?? seg, to: acc })
-    if (i === 0 && seg === "buckets" && segments[1]) {
-      // 桶名直接展示
+export function pageMeta(pathname: string): { title: string; eyebrow: string } {
+  if (pathname === "/") return { title: "概览", eyebrow: "存储用量、访问趋势与最近动态一览" }
+  if (pathname === "/buckets") return { title: "存储桶", eyebrow: "对象存储桶与容量管理" }
+  if (pathname === "/search") return { title: "搜索", eyebrow: "按名称、类型与存储桶检索对象" }
+  if (pathname === "/recycle") return { title: "回收站", eyebrow: "已删除但尚未彻底清除的对象" }
+  if (pathname === "/shares") return { title: "分享链接", eyebrow: "预签名分享链接与有效期管理" }
+  if (pathname === "/keys") return { title: "访问密钥", eyebrow: "S3 客户端凭据与权限治理" }
+  if (pathname === "/users") return { title: "用户", eyebrow: "控制台账号与 IAM 策略" }
+  if (pathname === "/audit") return { title: "审计日志", eyebrow: "登录、对象操作与管理变更" }
+  if (pathname === "/system") return { title: "系统", eyebrow: "服务健康状态、运行参数与维护工具" }
+  if (pathname === "/docs") return { title: "接口文档", eyebrow: "REST API 与 S3 兼容接口参考" }
+  if (pathname === "/account") return { title: "账户", eyebrow: "账号信息、密码与两步验证" }
+  if (pathname.startsWith("/buckets/")) {
+    const segs = pathname.split("/").filter(Boolean)
+    const bucketName = decodeURIComponent(segs[1] ?? "")
+    if (segs[2] === "settings") {
+      return { title: `${bucketName} · 设置`, eyebrow: "访问策略、生命周期、配额与高级配置" }
     }
-  })
-  return trail
+    return { title: bucketName || "存储桶", eyebrow: "对象浏览、上传与批量操作" }
+  }
+  return { title: "控制台", eyebrow: "Vaultine 对象存储" }
 }

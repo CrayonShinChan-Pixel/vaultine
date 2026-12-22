@@ -1,8 +1,7 @@
 .git
 target
-web/node_modules
-web/dist
-web/tsconfig.tsbuildinfo
+web-next/node_modules
+web-next/dist
 shots
 shots-v2
 shots-v3

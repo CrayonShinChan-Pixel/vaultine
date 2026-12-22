@@ -1,6 +1,6 @@
 # Local (non-Docker) launcher for Windows.
 # Build:  cargo build --release   (Rust GNU toolchain + MinGW binutils on PATH)
-#         cd web; npm install; npm run build
+#         cd web-next; npm install; npm run build
 # Run:    powershell -ExecutionPolicy Bypass -File .\run-local.ps1
 
 $ErrorActionPreference = 'Stop'

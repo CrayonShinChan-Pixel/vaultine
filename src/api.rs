@@ -127,6 +127,7 @@ pub struct LoginReq {
 pub async fn login(
     State(state): State<AppState>,
     axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>,
+    headers: HeaderMap,
     Json(req): Json<LoginReq>,
 ) -> Response {
     let ip = store::normalize_ip(peer.ip()).to_string();
@@ -157,13 +158,18 @@ pub async fn login(
         .execute(&state.db)
         .await;
     }
-    let row = sqlx::query("SELECT id, username, password_hash, role, disabled, totp_secret, totp_enabled FROM admin_users WHERE username=$1")
+    let row = sqlx::query("SELECT id, username, password_hash, role, disabled, totp_secret, totp_enabled, totp_last_step, totp_recovery_codes FROM admin_users WHERE username=$1")
         .bind(&req.username)
         .fetch_optional(&state.db)
         .await;
     let row = match row {
         Ok(Some(r)) => r,
         Ok(None) => {
+            if let Some(resp) =
+                ldap_login_flow(&state, &ip, &headers, &req.username, &req.password).await
+            {
+                return resp;
+            }
             record_failure(&state, &attempt_key).await;
             let (u, i) = (req.username.clone(), ip.clone());
             store::with_audit_ctx(u.clone(), i, async { state.audit("login_failed", &u, "unknown user"); }).await;
@@ -173,6 +179,11 @@ pub async fn login(
     };
     let hash: String = row.get("password_hash");
     if !util::verify_password(&req.password, &hash) {
+        if let Some(resp) =
+            ldap_login_flow(&state, &ip, &headers, &req.username, &req.password).await
+        {
+            return resp;
+        }
         record_failure(&state, &attempt_key).await;
         let (u, i) = (req.username.clone(), ip.clone());
         store::with_audit_ctx(u.clone(), i, async { state.audit("login_failed", &u, "bad password"); }).await;
@@ -183,10 +194,49 @@ pub async fn login(
     }
     if row.get::<bool, _>("totp_enabled") {
         let secret: Option<String> = row.get("totp_secret");
-        let code_ok = match (&secret, &req.totp_code) {
-            (Some(secret), Some(code)) => auth::totp_verify(secret, code),
-            _ => false,
-        };
+        let last_step: Option<i64> = row.try_get("totp_last_step").ok().flatten();
+        let mut code_ok = false;
+        if let (Some(secret), Some(code)) = (&secret, &req.totp_code) {
+            if let Some(step) = auth::totp_verify_step(secret, code, last_step) {
+                code_ok = true;
+                let uid: i32 = row.get("id");
+                let _ = sqlx::query("UPDATE admin_users SET totp_last_step=$1 WHERE id=$2")
+                    .bind(step)
+                    .bind(uid)
+                    .execute(&state.db)
+                    .await;
+            }
+        }
+        if !code_ok {
+            if let Some(code) = req.totp_code.as_deref() {
+                let uid: i32 = row.get("id");
+                let list: Vec<String> = row
+                    .try_get::<Option<Value>, _>("totp_recovery_codes")
+                    .ok()
+                    .flatten()
+                    .and_then(|v| {
+                        v.as_array().map(|arr| {
+                            arr.iter()
+                                .filter_map(|x| x.as_str().map(str::to_string))
+                                .collect()
+                        })
+                    })
+                    .unwrap_or_default();
+                let digest = recovery_code_hash(code);
+                if let Some(idx) = list.iter().position(|h| h == &digest) {
+                    let mut remaining = list.clone();
+                    remaining.remove(idx);
+                    let _ = sqlx::query(
+                        "UPDATE admin_users SET totp_recovery_codes=$1 WHERE id=$2",
+                    )
+                    .bind(json!(remaining))
+                    .bind(uid)
+                    .execute(&state.db)
+                    .await;
+                    code_ok = true;
+                }
+            }
+        }
         if !code_ok {
             if req.totp_code.is_some() {
                 record_failure(&state, &attempt_key).await;
@@ -201,7 +251,11 @@ pub async fn login(
     let user_id: i32 = row.get("id");
     let username: String = row.get("username");
     let role: String = row.get("role");
-    match auth::create_session(&state, user_id).await {
+    let user_agent = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    match auth::create_session_ctx(&state, user_id, &ip, user_agent).await {
         Ok(token) => {
             let (u, i) = (username.clone(), ip);
             store::with_audit_ctx(u.clone(), i, async { state.audit("login", &u, ""); }).await;
@@ -211,11 +265,286 @@ pub async fn login(
     }
 }
 
+fn ldap_escape_filter(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for c in input.chars() {
+        match c {
+            '\\' => out.push_str("\\5c"),
+            '*' => out.push_str("\\2a"),
+            '(' => out.push_str("\\28"),
+            ')' => out.push_str("\\29"),
+            '\0' => out.push_str("\\00"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+async fn ldap_login_flow(
+    state: &AppState,
+    ip: &str,
+    headers: &HeaderMap,
+    username: &str,
+    password: &str,
+) -> Option<Response> {
+    if username.is_empty() || password.is_empty() {
+        return None;
+    }
+    let url = state.get_setting("ldap_url").await.unwrap_or_default();
+    if url.trim().is_empty() {
+        return None;
+    }
+    let base_dn = state.get_setting("ldap_base_dn").await.unwrap_or_default();
+    let bind_dn = state.get_setting("ldap_bind_dn").await.unwrap_or_default();
+    let stored_pw = state.get_setting("ldap_bind_password").await.unwrap_or_default();
+    let bind_pw = if stored_pw.is_empty() {
+        String::new()
+    } else {
+        auth::decrypt_secret(&state.master_key, &stored_pw).unwrap_or(stored_pw)
+    };
+    let attr = state
+        .get_setting("ldap_user_attr")
+        .await
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| "uid".to_string());
+    let filter = format!("({}={})", attr.trim(), ldap_escape_filter(username));
+    let url = url.trim().to_string();
+    let lookup = tokio::time::timeout(std::time::Duration::from_secs(6), async {
+        use ldap3::{LdapConnAsync, Scope, SearchEntry};
+        let (conn, mut ldap) = LdapConnAsync::new(&url).await.map_err(|e| format!("{}", e))?;
+        ldap3::drive!(conn);
+        let _ = ldap.simple_bind(&bind_dn, &bind_pw).await.map_err(|e| format!("{}", e))?.success();
+        let (rs, _res) = ldap
+            .search(&base_dn, Scope::Subtree, &filter, vec!["dn", "mail", "cn"])
+            .await
+            .map_err(|e| format!("{}", e))?
+            .success()
+            .map_err(|e| format!("{}", e))?;
+        let entries: Vec<SearchEntry> = rs.into_iter().map(SearchEntry::construct).collect();
+        let Some(entry) = entries.into_iter().next() else {
+            let _ = ldap.unbind().await;
+            return Ok::<Option<(String, Option<String>)>, String>(None);
+        };
+        let mail = entry.attrs.get("mail").and_then(|v| v.first()).cloned();
+        let dn = entry.dn.clone();
+        let bind_res = ldap.simple_bind(&dn, password).await.map_err(|e| format!("{}", e))?;
+        let ok = bind_res.success().is_ok();
+        let _ = ldap.unbind().await;
+        if ok {
+            Ok(Some((dn, mail)))
+        } else {
+            Ok(None)
+        }
+    })
+    .await;
+    let Ok(Ok(Some((dn, mail)))) = lookup else {
+        return None;
+    };
+    // Link by LDAP DN, or create a local user on first login.
+    let existing = sqlx::query("SELECT id,username,role,disabled FROM admin_users WHERE ldap_dn=$1")
+        .bind(&dn)
+        .fetch_optional(&state.db)
+        .await
+        .ok()
+        .flatten();
+    let (user_id, local_name, role) = if let Some(r) = existing {
+        if r.get::<bool, _>("disabled") {
+            return None;
+        }
+        if let Some(mail) = &mail {
+            let _ = sqlx::query("UPDATE admin_users SET ldap_mail=$1 WHERE id=$2")
+                .bind(mail)
+                .bind(r.get::<i32, _>("id"))
+                .execute(&state.db)
+                .await;
+        }
+        (
+            r.get::<i32, _>("id"),
+            r.get::<String, _>("username"),
+            r.get::<String, _>("role"),
+        )
+    } else {
+        let mut base: String = username
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        base = base.trim_matches(|c| c == '.' || c == '_').to_string();
+        if base.is_empty() {
+            base = format!("ldap_{}", &util::random_hex(4));
+        }
+        base.truncate(56);
+        let hash = util::hash_password(&util::random_password());
+        let mut created: Option<(i32, String, String)> = None;
+        for attempt in 0..100 {
+            let candidate = if attempt == 0 {
+                base.clone()
+            } else {
+                format!("{}_{}", base, attempt + 1)
+            };
+            match sqlx::query(
+                "INSERT INTO admin_users(username,password_hash,role,ldap_dn,ldap_mail) \
+                 VALUES($1,$2,'user',$3,$4) RETURNING id",
+            )
+            .bind(&candidate)
+            .bind(&hash)
+            .bind(&dn)
+            .bind(&mail)
+            .fetch_one(&state.db)
+            .await
+            {
+                Ok(r) => {
+                    created = Some((r.get::<i32, _>("id"), candidate, "user".to_string()));
+                    break;
+                }
+                Err(sqlx::Error::Database(db)) if db.code().as_deref() == Some("23505") => {
+                    continue;
+                }
+                Err(_) => return None,
+            }
+        }
+        let Some(v) = created else { return None };
+        v
+    };
+    let ua = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    match auth::create_session_ctx(state, user_id, ip, ua).await {
+        Ok(token) => {
+            let (u, i) = (local_name.clone(), ip.to_string());
+            store::with_audit_ctx(u.clone(), i, async { state.audit("login_ldap", &u, ""); }).await;
+            Some(ok(json!({
+                "token": token,
+                "user": {"id": user_id, "username": local_name, "role": role}
+            })))
+        }
+        Err(e) => Some(any_err(e)),
+    }
+}
+
 pub async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if let Some(token) = bearer(&headers) {
         auth::delete_session(&state, &token).await;
     }
     ok(json!({}))
+}
+
+pub async fn list_sessions(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Query(q): Query<PageQuery>,
+    headers: HeaderMap,
+) -> Response {
+    let current = bearer(&headers).unwrap_or_default();
+    let limit = q.limit.map(|l| l.clamp(1, 200));
+    let offset = q.offset.unwrap_or(0).max(0);
+    let total: i64 = match sqlx::query_scalar(
+        "SELECT count(*) FROM sessions WHERE user_id=$1 AND expires_at > now()",
+    )
+    .bind(user.id)
+    .fetch_one(&state.db)
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => return db_err(e),
+    };
+    match sqlx::query(
+        "SELECT md5(token) AS id, created_at, expires_at, ip, user_agent, (token=$2) AS current \
+         FROM sessions WHERE user_id=$1 AND expires_at > now() ORDER BY created_at DESC \
+         LIMIT $3 OFFSET $4",
+    )
+    .bind(user.id)
+    .bind(&current)
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(&state.db)
+    .await
+    {
+        Ok(rows) => {
+            let items: Vec<Value> = rows
+                .iter()
+                .map(|r| {
+                    json!({
+                        "id": r.get::<String,_>("id"),
+                        "created_at": util::iso8601(r.get("created_at")),
+                        "expires_at": util::iso8601(r.get("expires_at")),
+                        "ip": r.get::<String,_>("ip"),
+                        "user_agent": r.get::<String,_>("user_agent"),
+                        "current": r.get::<bool,_>("current"),
+                    })
+                })
+                .collect();
+            match limit {
+                Some(limit) => ok(json!({
+                    "items": items,
+                    "total": total,
+                    "limit": limit,
+                    "offset": offset,
+                })),
+                None => ok(Value::Array(items)),
+            }
+        }
+        Err(e) => db_err(e),
+    }
+}
+
+pub async fn revoke_session(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Path(id): Path<String>,
+) -> Response {
+    match sqlx::query("DELETE FROM sessions WHERE md5(token)=$1 AND user_id=$2")
+        .bind(&id)
+        .bind(user.id)
+        .execute(&state.db)
+        .await
+    {
+        Ok(r) if r.rows_affected() > 0 => {
+            state.audit("session_revoke", &id, "");
+            ok(json!({}))
+        }
+        Ok(_) => err(StatusCode::NOT_FOUND, "session not found"),
+        Err(e) => db_err(e),
+    }
+}
+
+fn recovery_code_hash(code: &str) -> String {
+    use sha2::{Digest as _, Sha256};
+    let normalized: String = code
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect::<String>()
+        .to_ascii_uppercase();
+    hex::encode(Sha256::digest(normalized.as_bytes()))
+}
+
+fn generate_recovery_codes() -> (Vec<String>, Vec<String>) {
+    use rand::RngCore;
+    const CHARS: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    let mut codes = Vec::new();
+    let mut hashes = Vec::new();
+    for _ in 0..8 {
+        let mut raw = [0u8; 10];
+        rand::thread_rng().fill_bytes(&mut raw);
+        let chars: Vec<char> = raw
+            .iter()
+            .map(|b| CHARS[(*b as usize) % CHARS.len()] as char)
+            .collect();
+        let code = format!(
+            "{}-{}",
+            chars[..5].iter().collect::<String>(),
+            chars[5..].iter().collect::<String>()
+        );
+        hashes.push(recovery_code_hash(&code));
+        codes.push(code);
+    }
+    (codes, hashes)
 }
 
 pub async fn me(State(state): State<AppState>, Extension(user): Extension<UserInfo>) -> Response {
@@ -303,7 +632,18 @@ pub async fn stats(State(state): State<AppState>, Extension(user): Extension<Use
     }
 }
 
-pub async fn list_buckets(State(state): State<AppState>, Extension(user): Extension<UserInfo>) -> Response {
+#[derive(Deserialize)]
+pub struct ListBucketsQuery {
+    limit: Option<i64>,
+    offset: Option<i64>,
+    search: Option<String>,
+}
+
+pub async fn list_buckets(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Query(q): Query<ListBucketsQuery>,
+) -> Response {
     let rows = sqlx::query(
         "SELECT b.name, b.created_at, b.versioning, coalesce(u.username,'') AS owner, \
                 b.quota_bytes, b.quota_objects, b.encryption, \
@@ -319,9 +659,19 @@ pub async fn list_buckets(State(state): State<AppState>, Extension(user): Extens
     .fetch_all(&state.db)
     .await;
     match rows {
-        Ok(rows) => ok(Value::Array(
-            rows.iter()
+        Ok(rows) => {
+            let needle = q.search.unwrap_or_default().trim().to_lowercase();
+            let items: Vec<Value> = rows
+                .iter()
                 .filter(|r| policy_allows(&user, "s3:ListBucket", &r.get::<String, _>("name"), None))
+                .filter(|r| {
+                    if needle.is_empty() {
+                        return true;
+                    }
+                    let name = r.get::<String, _>("name").to_lowercase();
+                    let owner = r.get::<String, _>("owner").to_lowercase();
+                    name.contains(&needle) || owner.contains(&needle)
+                })
                 .map(|r| {
                     json!({
                         "name": r.get::<String,_>("name"),
@@ -335,8 +685,23 @@ pub async fn list_buckets(State(state): State<AppState>, Extension(user): Extens
                         "encryption": r.try_get::<bool,_>("encryption").unwrap_or(false),
                     })
                 })
-                .collect(),
-        )),
+                .collect();
+            let total = items.len() as i64;
+            match q.limit {
+                Some(limit) => {
+                    let limit = limit.clamp(1, 200) as usize;
+                    let offset = q.offset.unwrap_or(0).max(0) as usize;
+                    let page: Vec<Value> = items.into_iter().skip(offset).take(limit).collect();
+                    ok(json!({
+                        "items": page,
+                        "total": total,
+                        "limit": limit,
+                        "offset": offset,
+                    }))
+                }
+                None => ok(Value::Array(items)),
+            }
+        }
         Err(e) => db_err(e),
     }
 }
@@ -429,6 +794,8 @@ pub async fn delete_bucket(State(state): State<AppState>, Extension(user): Exten
 pub struct ListObjectsQuery {
     prefix: Option<String>,
     search: Option<String>,
+    limit: Option<i64>,
+    offset: Option<i64>,
 }
 
 pub async fn list_objects(
@@ -445,7 +812,7 @@ pub async fn list_objects(
     let rows = if !search.is_empty() {
         sqlx::query(
             "SELECT key,size,etag,content_type,updated_at,storage_class,restore_until,acl FROM objects \
-             WHERE bucket=$1 AND NOT is_delete_marker AND key ILIKE $2 ESCAPE '\\' ORDER BY key LIMIT 1000",
+             WHERE bucket=$1 AND NOT is_delete_marker AND key ILIKE $2 ESCAPE '\\' ORDER BY key",
         )
         .bind(&name)
         .bind(format!("%{}%", util::like_escape(&search)))
@@ -496,11 +863,43 @@ pub async fn list_objects(
             "acl": r.try_get::<Option<String>,_>("acl").ok().flatten().unwrap_or_else(|| "private".to_string()),
         }));
     }
-    ok(json!({
-        "prefix": prefix,
-        "folders": folders.into_values().collect::<Vec<_>>(),
-        "objects": objects,
-    }))
+    let folder_values = folders.into_values().collect::<Vec<_>>();
+    let folder_count = folder_values.len();
+    let object_count = objects.len();
+    let total = (folder_count + object_count) as i64;
+    match q.limit {
+        Some(limit) => {
+            let limit = limit.clamp(1, 200) as usize;
+            let offset = q.offset.unwrap_or(0).max(0) as usize;
+            let page_folders = if offset < folder_count {
+                folder_values[offset..folder_count.min(offset + limit)].to_vec()
+            } else {
+                Vec::new()
+            };
+            let remaining = limit.saturating_sub(page_folders.len());
+            let obj_skip = offset.saturating_sub(folder_count);
+            let page_objects = if remaining > 0 && obj_skip < object_count {
+                objects[obj_skip..object_count.min(obj_skip + remaining)].to_vec()
+            } else {
+                Vec::new()
+            };
+            ok(json!({
+                "prefix": prefix,
+                "folders": page_folders,
+                "objects": page_objects,
+                "total": total,
+                "folder_count": folder_count,
+                "object_count": object_count,
+                "limit": limit,
+                "offset": offset,
+            }))
+        }
+        None => ok(json!({
+            "prefix": prefix,
+            "folders": folder_values,
+            "objects": objects,
+        })),
+    }
 }
 
 #[derive(Deserialize)]
@@ -871,7 +1270,7 @@ pub async fn copy_object(
     if meta.is_glacier_locked() {
         return glacier_err(&meta);
     }
-    let (tmp, size, _md5) = match state.copy_object_to_temp(&meta).await {
+    let (tmp, size, md5) = match state.copy_object_to_temp(&meta).await {
         Ok(v) => v,
         Err(e) => return any_err(e),
     };
@@ -883,7 +1282,7 @@ pub async fn copy_object(
         ..Default::default()
     };
     match state
-        .finalize_object_ex(&name, &req.to, &tmp, size, &meta.etag, &meta.content_type, &meta.metadata, &opts)
+        .finalize_object_ex(&name, &req.to, &tmp, size, &md5, &meta.content_type, &meta.metadata, &opts)
         .await
     {
         Ok(_) => {
@@ -1150,22 +1549,43 @@ pub async fn multipart_abort(
 
 // ---------- access keys ----------
 
-pub async fn list_access_keys(State(state): State<AppState>, Extension(user): Extension<UserInfo>) -> Response {
-    match sqlx::query(
-        "SELECT k.id,k.access_key,k.description,k.created_at,k.last_used_at,k.permission,k.buckets, \
-                coalesce(u.username,'') AS owner \
-         FROM access_keys k LEFT JOIN admin_users u ON u.id=k.user_id \
-         WHERE $1 OR k.user_id=$2 ORDER BY k.id",
+pub async fn list_access_keys(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Query(q): Query<PageQuery>,
+) -> Response {
+    let limit = q.limit.map(|l| l.clamp(1, 200));
+    let offset = q.offset.unwrap_or(0).max(0);
+    let total: i64 = match sqlx::query_scalar(
+        "SELECT count(*) FROM access_keys WHERE $1 OR user_id=$2",
     )
     .bind(user.is_admin())
     .bind(user.id)
+    .fetch_one(&state.db)
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => return db_err(e),
+    };
+    match sqlx::query(
+        "SELECT k.id,k.access_key,k.description,k.created_at,k.last_used_at,k.permission,k.buckets, \
+                k.expires_at,k.ip_allowlist,k.request_count, coalesce(u.username,'') AS owner \
+         FROM access_keys k LEFT JOIN admin_users u ON u.id=k.user_id \
+         WHERE $1 OR k.user_id=$2 ORDER BY k.id LIMIT $3 OFFSET $4",
+    )
+    .bind(user.is_admin())
+    .bind(user.id)
+    .bind(limit)
+    .bind(offset)
     .fetch_all(&state.db)
     .await
     {
-        Ok(rows) => ok(Value::Array(
-            rows.iter()
+        Ok(rows) => {
+            let items: Vec<Value> = rows
+                .iter()
                 .map(|r| {
                     let last: Option<chrono::DateTime<chrono::Utc>> = r.get("last_used_at");
+                    let expires: Option<chrono::DateTime<chrono::Utc>> = r.get("expires_at");
                     let buckets: Option<Value> = r.get("buckets");
                     json!({
                         "id": r.get::<i32,_>("id"),
@@ -1173,13 +1593,25 @@ pub async fn list_access_keys(State(state): State<AppState>, Extension(user): Ex
                         "description": r.get::<String,_>("description"),
                         "created_at": util::iso8601(r.get("created_at")),
                         "last_used_at": last.map(util::iso8601),
+                        "expires_at": expires.map(util::iso8601),
+                        "ip_allowlist": r.try_get::<Option<String>,_>("ip_allowlist").ok().flatten(),
+                        "request_count": r.get::<i64,_>("request_count"),
                         "permission": r.get::<String,_>("permission"),
                         "buckets": buckets,
                         "owner": r.get::<String,_>("owner"),
                     })
                 })
-                .collect(),
-        )),
+                .collect();
+            match limit {
+                Some(limit) => ok(json!({
+                    "items": items,
+                    "total": total,
+                    "limit": limit,
+                    "offset": offset,
+                })),
+                None => ok(Value::Array(items)),
+            }
+        }
         Err(e) => db_err(e),
     }
 }
@@ -1189,6 +1621,17 @@ pub struct CreateAccessKeyReq {
     description: Option<String>,
     permission: Option<String>,
     buckets: Option<Value>,
+    expires_at: Option<String>,
+    ip_allowlist: Option<String>,
+}
+
+fn generate_key_secret() -> String {
+    const SECRET_CHARS: &[u8] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789/+";
+    use rand::RngCore;
+    let mut buf = [0u8; 40];
+    rand::thread_rng().fill_bytes(&mut buf);
+    buf.iter().map(|b| SECRET_CHARS[(*b as usize) % SECRET_CHARS.len()] as char).collect()
 }
 
 pub async fn create_access_key(
@@ -1235,21 +1678,55 @@ pub async fn create_access_key(
         }
     };
     const AK_CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
-    const SECRET_CHARS: &[u8] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789/+";
     let gen = |len: usize, chars: &[u8]| -> String {
         use rand::RngCore;
         let mut buf = vec![0u8; len];
         rand::thread_rng().fill_bytes(&mut buf);
         buf.iter().map(|b| chars[(*b as usize) % chars.len()] as char).collect()
     };
+    let expires_at = match req.expires_at.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        None => None,
+        Some(raw) => match chrono::DateTime::parse_from_rfc3339(raw) {
+            Ok(dt) => {
+                let dt = dt.with_timezone(&chrono::Utc);
+                if dt <= chrono::Utc::now() {
+                    return err(StatusCode::BAD_REQUEST, "expires_at must be in the future");
+                }
+                Some(dt)
+            }
+            Err(_) => return err(StatusCode::BAD_REQUEST, "expires_at must be RFC3339 or empty"),
+        },
+    };
+    let ip_allowlist = req
+        .ip_allowlist
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            s.split(',')
+                .map(str::trim)
+                .filter(|x| !x.is_empty())
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+        .filter(|s| !s.is_empty());
+    if let Some(list) = &ip_allowlist {
+        for item in list.split(',') {
+            if !store::valid_ip_or_cidr(item) {
+                return err(
+                    StatusCode::BAD_REQUEST,
+                    &format!("invalid ip_allowlist entry: {}", item),
+                );
+            }
+        }
+    }
     let access_key = gen(20, AK_CHARS);
-    let secret_key = gen(40, SECRET_CHARS);
+    let secret_key = generate_key_secret();
     let encrypted = auth::encrypt_secret(&state.master_key, &secret_key);
     let description = req.description.unwrap_or_default();
     match sqlx::query(
-        "INSERT INTO access_keys(access_key,secret_encrypted,description,user_id,permission,buckets) \
-         VALUES($1,$2,$3,$4,$5,$6) RETURNING id",
+        "INSERT INTO access_keys(access_key,secret_encrypted,description,user_id,permission,buckets,expires_at,ip_allowlist) \
+         VALUES($1,$2,$3,$4,$5,$6,$7,$8) RETURNING id",
     )
     .bind(&access_key)
     .bind(&encrypted)
@@ -1257,6 +1734,8 @@ pub async fn create_access_key(
     .bind(user.id)
     .bind(&permission)
     .bind(&buckets_json)
+    .bind(expires_at)
+    .bind(&ip_allowlist)
     .fetch_one(&state.db)
     .await
     {
@@ -1269,6 +1748,30 @@ pub async fn create_access_key(
                 "secret_key": secret_key,
             }))
         }
+        Err(e) => db_err(e),
+    }
+}
+
+pub async fn rotate_access_key(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Path(id): Path<i32>,
+) -> Response {
+    let secret_key = generate_key_secret();
+    let encrypted = auth::encrypt_secret(&state.master_key, &secret_key);
+    match sqlx::query("UPDATE access_keys SET secret_encrypted=$1 WHERE id=$2 AND ($3 OR user_id=$4)")
+        .bind(&encrypted)
+        .bind(id)
+        .bind(user.is_admin())
+        .bind(user.id)
+        .execute(&state.db)
+        .await
+    {
+        Ok(r) if r.rows_affected() > 0 => {
+            state.audit("access_key_rotate", &id.to_string(), "");
+            ok(json!({ "id": id, "secret_key": secret_key }))
+        }
+        Ok(_) => err(StatusCode::NOT_FOUND, "access key not found"),
         Err(e) => db_err(e),
     }
 }
@@ -1297,20 +1800,36 @@ pub async fn delete_access_key(
 
 // ---------- user management (admin only) ----------
 
-pub async fn list_users(State(state): State<AppState>, Extension(user): Extension<UserInfo>) -> Response {
+pub async fn list_users(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Query(q): Query<PageQuery>,
+) -> Response {
     if let Err(resp) = require_admin(&user) {
         return resp;
     }
+    let limit = q.limit.map(|l| l.clamp(1, 200));
+    let offset = q.offset.unwrap_or(0).max(0);
+    let total: i64 = match sqlx::query_scalar("SELECT count(*) FROM admin_users")
+        .fetch_one(&state.db)
+        .await
+    {
+        Ok(v) => v,
+        Err(e) => return db_err(e),
+    };
     match sqlx::query(
         "SELECT u.id,u.username,u.role,u.disabled,u.created_at,u.policy, \
                 (SELECT count(*) FROM buckets b WHERE b.owner_id=u.id) AS bucket_count \
-         FROM admin_users u ORDER BY u.id",
+         FROM admin_users u ORDER BY u.id LIMIT $1 OFFSET $2",
     )
+    .bind(limit)
+    .bind(offset)
     .fetch_all(&state.db)
     .await
     {
-        Ok(rows) => ok(Value::Array(
-            rows.iter()
+        Ok(rows) => {
+            let items: Vec<Value> = rows
+                .iter()
                 .map(|r| {
                     json!({
                         "id": r.get::<i32,_>("id"),
@@ -1322,8 +1841,17 @@ pub async fn list_users(State(state): State<AppState>, Extension(user): Extensio
                         "created_at": util::iso8601(r.get("created_at")),
                     })
                 })
-                .collect(),
-        )),
+                .collect();
+            match limit {
+                Some(limit) => ok(json!({
+                    "items": items,
+                    "total": total,
+                    "limit": limit,
+                    "offset": offset,
+                })),
+                None => ok(Value::Array(items)),
+            }
+        }
         Err(e) => db_err(e),
     }
 }
@@ -1976,6 +2504,7 @@ async fn multipart_part_size_mb(state: &AppState) -> i64 {
 
 pub async fn settings_json(state: &AppState) -> Value {
     let oidc_secret = state.get_setting("oidc_client_secret").await.unwrap_or_default();
+    let ldap_password = state.get_setting("ldap_bind_password").await.unwrap_or_default();
     json!({
         "storage_prefix": state.storage_prefix(),
         "multipart_part_size_mb": multipart_part_size_mb(state).await,
@@ -1990,6 +2519,13 @@ pub async fn settings_json(state: &AppState) -> Value {
         "oidc_client_id": state.get_setting("oidc_client_id").await.unwrap_or_default(),
         "oidc_has_secret": !oidc_secret.is_empty(),
         "oidc_redirect_uri": state.get_setting("oidc_redirect_uri").await.unwrap_or_default(),
+        "oidc_admin_group": state.get_setting("oidc_admin_group").await.unwrap_or_default(),
+        "ldap_url": state.get_setting("ldap_url").await.unwrap_or_default(),
+        "ldap_base_dn": state.get_setting("ldap_base_dn").await.unwrap_or_default(),
+        "ldap_bind_dn": state.get_setting("ldap_bind_dn").await.unwrap_or_default(),
+        "ldap_has_password": !ldap_password.is_empty(),
+        "ldap_user_attr": state.get_setting("ldap_user_attr").await.filter(|v| !v.is_empty()).unwrap_or_else(|| "uid".to_string()),
+        "audit_retention_days": state.setting_i64("audit_retention_days", 0).await,
         "upload_rate_mbps": state.setting_f64("upload_rate_mbps", 0.0).await,
         "download_rate_mbps": state.setting_f64("download_rate_mbps", 0.0).await,
         "recycle_retention_days": state.setting_i64("recycle_retention_days", 0).await,
@@ -2023,6 +2559,13 @@ pub struct SettingsReq {
     oidc_client_id: Option<String>,
     oidc_client_secret: Option<String>,
     oidc_redirect_uri: Option<String>,
+    oidc_admin_group: Option<String>,
+    ldap_url: Option<String>,
+    ldap_base_dn: Option<String>,
+    ldap_bind_dn: Option<String>,
+    ldap_bind_password: Option<String>,
+    ldap_user_attr: Option<String>,
+    audit_retention_days: Option<i64>,
     upload_rate_mbps: Option<f64>,
     download_rate_mbps: Option<f64>,
     recycle_retention_days: Option<i64>,
@@ -2109,6 +2652,43 @@ pub async fn put_settings(
     set_num!(req.recycle_retention_days, "recycle_retention_days", 0, 3650);
     set_num!(req.integrity_interval_hours, "integrity_interval_hours", 0, 8760);
     set_num!(req.external_backup_interval_hours, "external_backup_interval_hours", 0, 8760);
+    set_num!(req.audit_retention_days, "audit_retention_days", 0, 3650);
+    if let Some(group) = &req.oidc_admin_group {
+        if let Err(e) = state.set_setting("oidc_admin_group", group.trim()).await {
+            return db_err(e);
+        }
+    }
+    if let Some(url) = &req.ldap_url {
+        let url = url.trim().to_string();
+        if !url.is_empty() && !(url.starts_with("ldap://") || url.starts_with("ldaps://")) {
+            return err(StatusCode::BAD_REQUEST, "ldap_url must start with ldap:// or ldaps:// or be empty");
+        }
+        if let Err(e) = state.set_setting("ldap_url", &url).await {
+            return db_err(e);
+        }
+    }
+    for (value, key) in [
+        (&req.ldap_base_dn, "ldap_base_dn"),
+        (&req.ldap_bind_dn, "ldap_bind_dn"),
+        (&req.ldap_user_attr, "ldap_user_attr"),
+    ] {
+        if let Some(v) = value {
+            let v = v.trim().to_string();
+            if let Err(e) = state.set_setting(key, &v).await {
+                return db_err(e);
+            }
+        }
+    }
+    if let Some(secret) = &req.ldap_bind_password {
+        let stored = if secret.is_empty() {
+            String::new()
+        } else {
+            auth::encrypt_secret(&state.master_key, secret)
+        };
+        if let Err(e) = state.set_setting("ldap_bind_password", &stored).await {
+            return db_err(e);
+        }
+    }
     if let Some(endpoint) = &req.external_backup_endpoint {
         let endpoint = endpoint.trim().trim_end_matches('/').to_string();
         if !endpoint.is_empty() && !(endpoint.starts_with("http://") || endpoint.starts_with("https://")) {
@@ -3225,13 +3805,73 @@ pub async fn totp_enable(
     if !auth::totp_verify(&secret, &req.code) {
         return err(StatusCode::BAD_REQUEST, "invalid totp code");
     }
-    if let Err(e) = sqlx::query("UPDATE admin_users SET totp_enabled=true WHERE id=$1")
-        .bind(user.id).execute(&state.db).await
+    let (codes, hashes) = generate_recovery_codes();
+    let now_step = chrono::Utc::now().timestamp().div_euclid(30);
+    if let Err(e) = sqlx::query(
+        "UPDATE admin_users SET totp_enabled=true, totp_recovery_codes=$1, totp_last_step=$2 WHERE id=$3",
+    )
+    .bind(json!(hashes))
+    .bind(now_step)
+    .bind(user.id)
+    .execute(&state.db)
+    .await
     {
         return db_err(e);
     }
     state.audit("totp_enable", &user.username, "");
-    ok(json!({"enabled": true}))
+    ok(json!({"enabled": true, "recovery_codes": codes}))
+}
+
+#[derive(Deserialize)]
+pub struct TotpRecoveryReq {
+    password: String,
+    code: String,
+}
+
+pub async fn totp_regenerate_recovery_codes(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Json(req): Json<TotpRecoveryReq>,
+) -> Response {
+    let row = sqlx::query(
+        "SELECT password_hash, totp_secret, totp_enabled, totp_last_step FROM admin_users WHERE id=$1",
+    )
+    .bind(user.id)
+    .fetch_optional(&state.db)
+    .await;
+    let row = match row {
+        Ok(Some(r)) => r,
+        Ok(None) => return err(StatusCode::NOT_FOUND, "user not found"),
+        Err(e) => return db_err(e),
+    };
+    if !util::verify_password(&req.password, &row.get::<String, _>("password_hash")) {
+        return err(StatusCode::BAD_REQUEST, "password is incorrect");
+    }
+    if !row.get::<bool, _>("totp_enabled") {
+        return err(StatusCode::BAD_REQUEST, "totp is not enabled");
+    }
+    let secret: Option<String> = row.get("totp_secret");
+    let last_step: Option<i64> = row.try_get("totp_last_step").ok().flatten();
+    let Some(secret) = secret else {
+        return err(StatusCode::BAD_REQUEST, "totp secret is missing");
+    };
+    let Some(step) = auth::totp_verify_step(&secret, &req.code, last_step) else {
+        return err(StatusCode::BAD_REQUEST, "invalid totp code");
+    };
+    let (codes, hashes) = generate_recovery_codes();
+    if let Err(e) = sqlx::query(
+        "UPDATE admin_users SET totp_recovery_codes=$1, totp_last_step=$2 WHERE id=$3",
+    )
+    .bind(json!(hashes))
+    .bind(step)
+    .bind(user.id)
+    .execute(&state.db)
+    .await
+    {
+        return db_err(e);
+    }
+    state.audit("totp_recovery_regenerate", &user.username, "");
+    ok(json!({ "recovery_codes": codes }))
 }
 
 #[derive(Deserialize)]
@@ -3245,7 +3885,7 @@ pub async fn totp_disable(
     Extension(user): Extension<UserInfo>,
     Json(req): Json<TotpDisableReq>,
 ) -> Response {
-    let row = sqlx::query("SELECT password_hash, totp_secret, totp_enabled FROM admin_users WHERE id=$1")
+    let row = sqlx::query("SELECT password_hash, totp_secret, totp_enabled, totp_last_step FROM admin_users WHERE id=$1")
         .bind(user.id).fetch_optional(&state.db).await;
     let row = match row {
         Ok(Some(r)) => r,
@@ -3257,16 +3897,19 @@ pub async fn totp_disable(
     }
     if row.get::<bool, _>("totp_enabled") {
         let secret: Option<String> = row.get("totp_secret");
+        let last_step: Option<i64> = row.try_get("totp_last_step").ok().flatten();
         let ok_code = match (&secret, &req.code) {
-            (Some(s), Some(c)) => auth::totp_verify(s, c),
+            (Some(s), Some(c)) => auth::totp_verify_step(s, c, last_step).is_some(),
             _ => false,
         };
         if !ok_code {
             return err(StatusCode::BAD_REQUEST, "valid totp code is required to disable");
         }
     }
-    if let Err(e) = sqlx::query("UPDATE admin_users SET totp_enabled=false, totp_secret=NULL WHERE id=$1")
-        .bind(user.id).execute(&state.db).await
+    if let Err(e) = sqlx::query(
+        "UPDATE admin_users SET totp_enabled=false, totp_secret=NULL, totp_recovery_codes=NULL, totp_last_step=NULL WHERE id=$1",
+    )
+    .bind(user.id).execute(&state.db).await
     {
         return db_err(e);
     }
@@ -3863,7 +4506,7 @@ async fn folder_move_copy(
                         key
                     );
                 }
-                let (tmp, size, _md5) = state.copy_object_to_temp(&meta).await?;
+                let (tmp, size, md5) = state.copy_object_to_temp(&meta).await?;
                 let opts = store::FinalizeOpts {
                     tags: Some(meta.tags.clone()),
                     storage_class: Some(meta.storage_class.clone()),
@@ -3877,7 +4520,7 @@ async fn folder_move_copy(
                         &dest,
                         &tmp,
                         size,
-                        &meta.etag,
+                        &md5,
                         &meta.content_type,
                         &meta.metadata,
                         &opts,
@@ -3924,21 +4567,38 @@ pub async fn list_multipart_uploads(
     State(state): State<AppState>,
     Extension(user): Extension<UserInfo>,
     Path(name): Path<String>,
+    Query(q): Query<PageQuery>,
 ) -> Response {
     if let Err(resp) =
         authorize_bucket_action(&state, &user, &name, "s3:ListBucket", None).await
     {
         return resp;
     }
-    match sqlx::query(
-        "SELECT upload_id,key,created_at FROM multipart_uploads WHERE bucket=$1 ORDER BY created_at DESC",
+    let limit = q.limit.map(|l| l.clamp(1, 200));
+    let offset = q.offset.unwrap_or(0).max(0);
+    let total: i64 = match sqlx::query_scalar(
+        "SELECT count(*) FROM multipart_uploads WHERE bucket=$1",
     )
     .bind(&name)
+    .fetch_one(&state.db)
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => return db_err(e),
+    };
+    match sqlx::query(
+        "SELECT upload_id,key,created_at FROM multipart_uploads WHERE bucket=$1 \
+         ORDER BY created_at DESC LIMIT $2 OFFSET $3",
+    )
+    .bind(&name)
+    .bind(limit)
+    .bind(offset)
     .fetch_all(&state.db)
     .await
     {
-        Ok(rows) => ok(Value::Array(
-            rows.iter()
+        Ok(rows) => {
+            let items: Vec<Value> = rows
+                .iter()
                 .map(|r| {
                     json!({
                         "upload_id": r.get::<String,_>("upload_id"),
@@ -3946,8 +4606,17 @@ pub async fn list_multipart_uploads(
                         "created_at": util::iso8601(r.get("created_at")),
                     })
                 })
-                .collect(),
-        )),
+                .collect();
+            match limit {
+                Some(limit) => ok(json!({
+                    "items": items,
+                    "total": total,
+                    "limit": limit,
+                    "offset": offset,
+                })),
+                None => ok(Value::Array(items)),
+            }
+        }
         Err(e) => db_err(e),
     }
 }
@@ -4072,17 +4741,36 @@ pub async fn get_migration(
 pub async fn list_migrations(
     State(state): State<AppState>,
     Extension(user): Extension<UserInfo>,
+    Query(q): Query<PageQuery>,
 ) -> Response {
-    match sqlx::query(
-        "SELECT * FROM migration_jobs WHERE $1 OR created_by=$2 ORDER BY id DESC LIMIT 20",
+    let limit = q.limit.unwrap_or(20).clamp(1, 200);
+    let offset = q.offset.unwrap_or(0).max(0);
+    let total: i64 = match sqlx::query_scalar(
+        "SELECT count(*) FROM migration_jobs WHERE $1 OR created_by=$2",
     )
     .bind(user.is_admin())
     .bind(&user.username)
+    .fetch_one(&state.db)
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => return db_err(e),
+    };
+    match sqlx::query(
+        "SELECT * FROM migration_jobs WHERE $1 OR created_by=$2 ORDER BY id DESC LIMIT $3 OFFSET $4",
+    )
+    .bind(user.is_admin())
+    .bind(&user.username)
+    .bind(limit)
+    .bind(offset)
     .fetch_all(&state.db)
     .await
     {
         Ok(rows) => ok(json!({
-            "items": rows.iter().map(migration_job_json).collect::<Vec<_>>()
+            "items": rows.iter().map(migration_job_json).collect::<Vec<_>>(),
+            "total": total,
+            "limit": limit,
+            "offset": offset,
         })),
         Err(e) => db_err(e),
     }
@@ -4149,7 +4837,7 @@ async fn run_migration(
                         .get_object_meta(&source, &key)
                         .await?
                         .ok_or_else(|| anyhow::anyhow!("source object vanished"))?;
-                    let (tmp, size, _md5) = state.copy_object_to_temp(&meta).await?;
+                    let (tmp, size, md5) = state.copy_object_to_temp(&meta).await?;
                     let opts = store::FinalizeOpts {
                         tags: Some(meta.tags.clone()),
                         storage_class: Some(meta.storage_class.clone()),
@@ -4160,7 +4848,7 @@ async fn run_migration(
                     };
                     state
                         .finalize_object_ex(
-                            &target, &key, &tmp, size, &meta.etag, &meta.content_type,
+                            &target, &key, &tmp, size, &md5, &meta.content_type,
                             &meta.metadata, &opts,
                         )
                         .await?;
@@ -5179,10 +5867,63 @@ pub async fn check_alerts(state: &AppState) -> Value {
             }
         }
     }
+    for alert in &alerts {
+        let kind = alert.get("type").and_then(|v| v.as_str()).unwrap_or("alert");
+        let bucket = alert.get("bucket").and_then(|v| v.as_str()).unwrap_or("");
+        let message = alert.get("message").and_then(|v| v.as_str()).unwrap_or("");
+        let _ = sqlx::query(
+            "INSERT INTO alert_events(kind,bucket,message,payload) VALUES($1,$2,$3,$4)",
+        )
+        .bind(kind)
+        .bind(bucket)
+        .bind(message)
+        .bind(alert)
+        .execute(&state.db)
+        .await;
+    }
     json!({
         "disk_pct": disk_pct,
         "alerts": alerts,
     })
+}
+
+pub async fn export_audit_json(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+) -> Response {
+    if let Err(resp) = require_admin(&user) {
+        return resp;
+    }
+    let rows = match sqlx::query(
+        "SELECT id,actor,action,target,ip,detail,created_at FROM audit_log ORDER BY id DESC LIMIT 10000",
+    )
+    .fetch_all(&state.db)
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => return db_err(e),
+    };
+    let items: Vec<Value> = rows
+        .iter()
+        .map(|r| {
+            json!({
+                "id": r.get::<i64,_>("id"),
+                "actor": r.get::<String,_>("actor"),
+                "action": r.get::<String,_>("action"),
+                "target": r.get::<String,_>("target"),
+                "ip": r.get::<String,_>("ip"),
+                "detail": r.get::<String,_>("detail"),
+                "created_at": util::iso8601(r.get("created_at")),
+            })
+        })
+        .collect();
+    state.audit("audit_export_json", "system", "");
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::CONTENT_DISPOSITION, "attachment; filename=\"audit-log.json\"")
+        .body(Body::from(json!({"exported_at": util::iso8601(chrono::Utc::now()), "items": items}).to_string()))
+        .unwrap()
 }
 
 pub async fn check_alerts_handler(
@@ -5198,9 +5939,11 @@ pub async fn check_alerts_handler(
 }
 
 // ----- 16. OIDC login -----
-// Identity is taken from the provider's userinfo endpoint (bearer access
-// token obtained via the authorization-code flow); the id_token signature
-// is not verified against JWKS. LDAP is not implemented.
+// Authorization-code flow with state + nonce. The id_token is verified
+// against the provider's JWKS (RS256/RS384/RS512, ES256/ES384), including
+// iss/aud/exp/nonce/sub checks; identity is then read from the provider's
+// userinfo endpoint (whose sub must match the id_token). LDAP is not
+// implemented.
 
 fn oidc_discovery_cache(
 ) -> &'static std::sync::Mutex<std::collections::HashMap<String, (Value, i64)>> {
@@ -5244,6 +5987,251 @@ async fn oidc_discovery(issuer: &str) -> Result<Value, String> {
     Ok(doc)
 }
 
+fn oidc_jwks_cache(
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, (Value, i64)>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, (Value, i64)>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+async fn oidc_jwks(jwks_uri: &str, force_refresh: bool) -> Result<Value, String> {
+    let now = chrono::Utc::now().timestamp();
+    if !force_refresh {
+        if let Some((doc, fetched)) = oidc_jwks_cache().lock().unwrap().get(jwks_uri).cloned() {
+            if now - fetched < 3600 {
+                return Ok(doc);
+            }
+        }
+    }
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .map_err(|e| format!("{}", e))?;
+    let doc: Value = client
+        .get(jwks_uri)
+        .send()
+        .await
+        .map_err(|e| format!("OIDC JWKS fetch failed: {}", e))?
+        .error_for_status()
+        .map_err(|e| format!("OIDC JWKS fetch failed: {}", e))?
+        .json()
+        .await
+        .map_err(|e| format!("OIDC JWKS is not JSON: {}", e))?;
+    if !doc.get("keys").and_then(|v| v.as_array()).is_some() {
+        return Err("OIDC JWKS document has no keys array".to_string());
+    }
+    oidc_jwks_cache()
+        .lock()
+        .unwrap()
+        .insert(jwks_uri.to_string(), (doc.clone(), now));
+    Ok(doc)
+}
+
+fn b64url_decode(input: &str) -> Result<Vec<u8>, String> {
+    use base64::Engine as _;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(input.trim_end_matches('='))
+        .map_err(|e| format!("invalid base64url in JWT: {}", e))
+}
+
+fn ecdsa_raw_to_der(raw: &[u8], half: usize) -> Option<Vec<u8>> {
+    if raw.len() != half * 2 {
+        return None;
+    }
+    fn der_int(bytes: &[u8]) -> Vec<u8> {
+        let mut start = 0;
+        while start + 1 < bytes.len() && bytes[start] == 0 {
+            start += 1;
+        }
+        let trimmed = &bytes[start..];
+        let mut out = Vec::with_capacity(trimmed.len() + 3);
+        out.push(0x02);
+        if trimmed.first().map(|b| b & 0x80 != 0).unwrap_or(false) {
+            out.push((trimmed.len() + 1) as u8);
+            out.push(0x00);
+        } else {
+            out.push(trimmed.len() as u8);
+        }
+        out.extend_from_slice(trimmed);
+        out
+    }
+    let r = der_int(&raw[..half]);
+    let s = der_int(&raw[half..]);
+    let mut out = Vec::with_capacity(r.len() + s.len() + 2);
+    out.push(0x30);
+    out.push((r.len() + s.len()) as u8);
+    out.extend_from_slice(&r);
+    out.extend_from_slice(&s);
+    Some(out)
+}
+
+fn oidc_verify_jwk(
+    key: &Value,
+    alg: &str,
+    signing_input: &[u8],
+    signature: &[u8],
+) -> Result<bool, String> {
+    let kty = key.get("kty").and_then(|v| v.as_str()).unwrap_or("");
+    match alg {
+        "RS256" | "RS384" | "RS512" => {
+            if kty != "RSA" {
+                return Ok(false);
+            }
+            let Some(n) = key.get("n").and_then(|v| v.as_str()) else {
+                return Ok(false);
+            };
+            let Some(e) = key.get("e").and_then(|v| v.as_str()) else {
+                return Ok(false);
+            };
+            let n = b64url_decode(n)?;
+            let e = b64url_decode(e)?;
+            let components = ring::signature::RsaPublicKeyComponents {
+                n: n.as_slice(),
+                e: e.as_slice(),
+            };
+            let params: &'static ring::signature::RsaParameters = match alg {
+                "RS256" => &ring::signature::RSA_PKCS1_2048_8192_SHA256,
+                "RS384" => &ring::signature::RSA_PKCS1_2048_8192_SHA384,
+                _ => &ring::signature::RSA_PKCS1_2048_8192_SHA512,
+            };
+            Ok(components.verify(params, signing_input, signature).is_ok())
+        }
+        "ES256" | "ES384" => {
+            if kty != "EC" {
+                return Ok(false);
+            }
+            let crv = key.get("crv").and_then(|v| v.as_str()).unwrap_or("");
+            let (expected_crv, half, algorithm): (
+                &str,
+                usize,
+                &'static ring::signature::EcdsaVerificationAlgorithm,
+            ) = match alg {
+                "ES256" => ("P-256", 32, &ring::signature::ECDSA_P256_SHA256_ASN1),
+                _ => ("P-384", 48, &ring::signature::ECDSA_P384_SHA384_ASN1),
+            };
+            if crv != expected_crv {
+                return Ok(false);
+            }
+            let Some(x) = key.get("x").and_then(|v| v.as_str()) else {
+                return Ok(false);
+            };
+            let Some(y) = key.get("y").and_then(|v| v.as_str()) else {
+                return Ok(false);
+            };
+            let (x, y) = (b64url_decode(x)?, b64url_decode(y)?);
+            if x.len() != half || y.len() != half {
+                return Ok(false);
+            }
+            let mut point = Vec::with_capacity(1 + half * 2);
+            point.push(0x04);
+            point.extend_from_slice(&x);
+            point.extend_from_slice(&y);
+            let Some(der) = ecdsa_raw_to_der(signature, half) else {
+                return Ok(false);
+            };
+            let public_key = ring::signature::UnparsedPublicKey::new(algorithm, point);
+            Ok(public_key.verify(signing_input, &der).is_ok())
+        }
+        _ => Err(format!("unsupported OIDC id_token alg: {}", alg)),
+    }
+}
+
+fn oidc_verify_id_token(
+    id_token: &str,
+    jwks: &Value,
+    issuer: &str,
+    client_id: &str,
+    nonce: Option<&str>,
+) -> Result<Value, String> {
+    let parts: Vec<&str> = id_token.split('.').collect();
+    if parts.len() != 3 {
+        return Err("id_token is not a three-part JWT".to_string());
+    }
+    let header: Value = serde_json::from_slice(&b64url_decode(parts[0])?)
+        .map_err(|e| format!("id_token header is not JSON: {}", e))?;
+    let payload: Value = serde_json::from_slice(&b64url_decode(parts[1])?)
+        .map_err(|e| format!("id_token payload is not JSON: {}", e))?;
+    let alg = header
+        .get("alg")
+        .and_then(|v| v.as_str())
+        .ok_or("id_token header has no alg")?;
+    if alg.eq_ignore_ascii_case("none") {
+        return Err("id_token alg=none is not allowed".to_string());
+    }
+    let kid = header.get("kid").and_then(|v| v.as_str());
+    let keys = jwks
+        .get("keys")
+        .and_then(|v| v.as_array())
+        .ok_or("OIDC JWKS has no keys array")?;
+    let signature = b64url_decode(parts[2])?;
+    let signing_input = format!("{}.{}", parts[0], parts[1]);
+    let candidates: Vec<&Value> = keys
+        .iter()
+        .filter(|k| match kid {
+            Some(kid) => k.get("kid").and_then(|v| v.as_str()) == Some(kid),
+            None => true,
+        })
+        .filter(|k| k.get("use").and_then(|v| v.as_str()) != Some("enc"))
+        .collect();
+    if candidates.is_empty() {
+        return Err("no matching JWK for id_token kid".to_string());
+    }
+    let mut verified = false;
+    for key in candidates {
+        if oidc_verify_jwk(key, alg, signing_input.as_bytes(), &signature)? {
+            verified = true;
+            break;
+        }
+    }
+    if !verified {
+        return Err("id_token signature verification failed".to_string());
+    }
+    let now = chrono::Utc::now().timestamp();
+    let exp = payload
+        .get("exp")
+        .and_then(|v| v.as_i64())
+        .ok_or("id_token missing exp")?;
+    if now > exp + 60 {
+        return Err("id_token is expired".to_string());
+    }
+    if let Some(nbf) = payload.get("nbf").and_then(|v| v.as_i64()) {
+        if now + 60 < nbf {
+            return Err("id_token is not valid yet".to_string());
+        }
+    }
+    let token_issuer = payload
+        .get("iss")
+        .and_then(|v| v.as_str())
+        .ok_or("id_token missing iss")?;
+    if token_issuer.trim_end_matches('/') != issuer.trim().trim_end_matches('/') {
+        return Err("id_token issuer mismatch".to_string());
+    }
+    let aud_ok = match payload.get("aud") {
+        Some(Value::String(aud)) => aud == client_id,
+        Some(Value::Array(items)) => items.iter().any(|a| a.as_str() == Some(client_id)),
+        _ => false,
+    };
+    if !aud_ok {
+        return Err("id_token audience mismatch".to_string());
+    }
+    if let Some(expected_nonce) = nonce {
+        let got_nonce = payload.get("nonce").and_then(|v| v.as_str()).unwrap_or("");
+        if got_nonce != expected_nonce {
+            return Err("id_token nonce mismatch".to_string());
+        }
+    }
+    if payload
+        .get("sub")
+        .and_then(|v| v.as_str())
+        .map(|s| s.is_empty())
+        .unwrap_or(true)
+    {
+        return Err("id_token missing sub".to_string());
+    }
+    Ok(payload)
+}
+
 async fn oidc_settings(state: &AppState) -> (String, String, String, String) {
     let issuer = state.get_setting("oidc_issuer").await.unwrap_or_default();
     let client_id = state.get_setting("oidc_client_id").await.unwrap_or_default();
@@ -5275,6 +6263,28 @@ pub async fn oidc_config(State(state): State<AppState>) -> Response {
     ok(json!({"enabled": oidc_enabled(&issuer, &client_id, &redirect_uri)}))
 }
 
+pub async fn oidc_logout(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Some(token) = bearer(&headers) {
+        auth::delete_session(&state, &token).await;
+    }
+    let (issuer, client_id, _secret, redirect_uri) = oidc_settings(&state).await;
+    if oidc_enabled(&issuer, &client_id, &redirect_uri) {
+        if let Ok(doc) = oidc_discovery(&issuer).await {
+            if let Some(end) = doc.get("end_session_endpoint").and_then(|v| v.as_str()) {
+                let sep = if end.contains('?') { "&" } else { "?" };
+                return redirect_to(&format!(
+                    "{}{}client_id={}&post_logout_redirect_uri={}",
+                    end,
+                    sep,
+                    util::aws_uri_encode(&client_id, true),
+                    util::aws_uri_encode("/", true)
+                ));
+            }
+        }
+    }
+    redirect_to("/")
+}
+
 pub async fn oidc_login(State(state): State<AppState>) -> Response {
     let (issuer, client_id, _secret, redirect_uri) = oidc_settings(&state).await;
     if !oidc_enabled(&issuer, &client_id, &redirect_uri) {
@@ -5299,13 +6309,25 @@ pub async fn oidc_login(State(state): State<AppState>) -> Response {
         ));
     };
     let oidc_state = util::random_hex(32);
+    let oidc_nonce = util::random_hex(32);
+    let code_verifier = util::random_hex(48);
+    let code_challenge = {
+        use base64::Engine as _;
+        use sha2::{Digest as _, Sha256};
+        base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(Sha256::digest(code_verifier.as_bytes()))
+    };
     let _ = sqlx::query("DELETE FROM oidc_states WHERE created_at < now() - interval '1 hour'")
         .execute(&state.db)
         .await;
-    if let Err(e) = sqlx::query("INSERT INTO oidc_states(state) VALUES($1)")
-        .bind(&oidc_state)
-        .execute(&state.db)
-        .await
+    if let Err(e) = sqlx::query(
+        "INSERT INTO oidc_states(state,nonce,code_verifier) VALUES($1,$2,$3)",
+    )
+    .bind(&oidc_state)
+    .bind(&oidc_nonce)
+    .bind(&code_verifier)
+    .execute(&state.db)
+    .await
     {
         return redirect_to(&format!(
             "/#oidc_error={}",
@@ -5314,13 +6336,15 @@ pub async fn oidc_login(State(state): State<AppState>) -> Response {
     }
     let sep = if auth_endpoint.contains('?') { "&" } else { "?" };
     let location = format!(
-        "{}{}response_type=code&client_id={}&redirect_uri={}&scope={}&state={}",
+        "{}{}response_type=code&client_id={}&redirect_uri={}&scope={}&state={}&nonce={}&code_challenge={}&code_challenge_method=S256",
         auth_endpoint,
         sep,
         util::aws_uri_encode(&client_id, true),
         util::aws_uri_encode(&redirect_uri, true),
         util::aws_uri_encode("openid profile email", true),
         oidc_state,
+        oidc_nonce,
+        util::aws_uri_encode(&code_challenge, true),
     );
     redirect_to(&location)
 }
@@ -5354,7 +6378,7 @@ async fn oidc_callback_inner(
     }
     let code = q.code.clone().filter(|c| !c.is_empty()).ok_or("missing code")?;
     let oidc_state = q.state.clone().filter(|s| !s.is_empty()).ok_or("missing state")?;
-    let row = sqlx::query("SELECT created_at FROM oidc_states WHERE state=$1")
+    let row = sqlx::query("SELECT created_at, nonce, code_verifier FROM oidc_states WHERE state=$1")
         .bind(&oidc_state)
         .fetch_optional(&state.db)
         .await
@@ -5370,6 +6394,8 @@ async fn oidc_callback_inner(
     if chrono::Utc::now() - created_at > chrono::Duration::minutes(10) {
         return Err("OIDC state expired".to_string());
     }
+    let stored_nonce: Option<String> = row.try_get("nonce").ok().flatten();
+    let code_verifier: Option<String> = row.try_get("code_verifier").ok().flatten();
     let (issuer, client_id, secret, redirect_uri) = oidc_settings(state).await;
     if !oidc_enabled(&issuer, &client_id, &redirect_uri) {
         return Err("OIDC is not configured".to_string());
@@ -5396,6 +6422,9 @@ async fn oidc_callback_inner(
     if !secret.is_empty() {
         form.push_str(&format!("&client_secret={}", util::aws_uri_encode(&secret, true)));
     }
+    if let Some(verifier) = &code_verifier {
+        form.push_str(&format!("&code_verifier={}", util::aws_uri_encode(verifier, true)));
+    }
     let token_doc: Value = client
         .post(token_endpoint)
         .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
@@ -5413,6 +6442,32 @@ async fn oidc_callback_inner(
         .get("access_token")
         .and_then(|v| v.as_str())
         .ok_or("OIDC token response has no access_token")?;
+    let id_token = token_doc
+        .get("id_token")
+        .and_then(|v| v.as_str())
+        .filter(|t| !t.is_empty())
+        .ok_or("OIDC token response has no id_token")?;
+    let jwks_uri = doc
+        .get("jwks_uri")
+        .and_then(|v| v.as_str())
+        .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+        .ok_or("OIDC discovery has no usable jwks_uri")?;
+    let jwks = oidc_jwks(jwks_uri, false).await?;
+    let claims = match oidc_verify_id_token(
+        id_token,
+        &jwks,
+        &issuer,
+        &client_id,
+        stored_nonce.as_deref(),
+    ) {
+        Ok(claims) => claims,
+        Err(_) => {
+            // Signing keys may have rotated since the JWKS was cached.
+            let fresh = oidc_jwks(jwks_uri, true).await?;
+            oidc_verify_id_token(id_token, &fresh, &issuer, &client_id, stored_nonce.as_deref())
+                .map_err(|e| format!("OIDC id_token rejected: {}", e))?
+        }
+    };
     let userinfo: Value = client
         .get(userinfo_endpoint)
         .header(header::AUTHORIZATION, format!("Bearer {}", access_token))
@@ -5430,10 +6485,33 @@ async fn oidc_callback_inner(
         .filter(|s| !s.is_empty())
         .ok_or("OIDC userinfo has no sub")?
         .to_string();
+    if claims.get("sub").and_then(|v| v.as_str()) != Some(sub.as_str()) {
+        return Err("OIDC userinfo sub does not match id_token sub".to_string());
+    }
+    let admin_group = state
+        .get_setting("oidc_admin_group")
+        .await
+        .unwrap_or_default();
+    let in_admin_group = if admin_group.trim().is_empty() {
+        false
+    } else {
+        let mut values: Vec<&str> = Vec::new();
+        for key in ["groups", "roles"] {
+            match claims.get(key) {
+                Some(Value::String(s)) => values.push(s.as_str()),
+                Some(Value::Array(items)) => {
+                    values.extend(items.iter().filter_map(|v| v.as_str()));
+                }
+                _ => {}
+            }
+        }
+        values.iter().any(|v| *v == admin_group.trim())
+    };
+    let mapped_role = if in_admin_group { "admin" } else { "user" };
 
     // Returning OIDC user?
     let existing = sqlx::query(
-        "SELECT id,username,disabled FROM admin_users WHERE oidc_sub=$1",
+        "SELECT id,username,disabled,role FROM admin_users WHERE oidc_sub=$1",
     )
     .bind(&sub)
     .fetch_optional(&state.db)
@@ -5443,7 +6521,30 @@ async fn oidc_callback_inner(
         if r.get::<bool, _>("disabled") {
             return Err("account is disabled".to_string());
         }
-        (r.get::<i32, _>("id"), r.get::<String, _>("username"))
+        let uid: i32 = r.get("id");
+        let current_role: String = r.get("role");
+        if !admin_group.trim().is_empty() && current_role != mapped_role {
+            let can_demote = if mapped_role == "user" {
+                sqlx::query_scalar::<_, i64>(
+                    "SELECT count(*) FROM admin_users WHERE role='admin' AND NOT disabled AND id<>$1",
+                )
+                .bind(uid)
+                .fetch_one(&state.db)
+                .await
+                .unwrap_or(0)
+                    > 0
+            } else {
+                true
+            };
+            if can_demote {
+                let _ = sqlx::query("UPDATE admin_users SET role=$1 WHERE id=$2")
+                    .bind(mapped_role)
+                    .bind(uid)
+                    .execute(&state.db)
+                    .await;
+            }
+        }
+        (uid, r.get::<String, _>("username"))
     } else {
         // First login: auto-create a plain user with a random password.
         let preferred = userinfo
@@ -5484,10 +6585,11 @@ async fn oidc_callback_inner(
                 format!("{}_{}", base, attempt + 1)
             };
             match sqlx::query(
-                "INSERT INTO admin_users(username,password_hash,role,oidc_sub) VALUES($1,$2,'user',$3) RETURNING id",
+                "INSERT INTO admin_users(username,password_hash,role,oidc_sub) VALUES($1,$2,$3,$4) RETURNING id",
             )
             .bind(&candidate)
             .bind(&hash)
+            .bind(mapped_role)
             .bind(&sub)
             .fetch_one(&state.db)
             .await
@@ -14006,6 +15108,7 @@ const OPENAPI_JSON: &str = r##"{
                       "description": "提示信息，成功为 ok，失败为错误说明"
                     },
                     "data": {
+                      "description": "统一信封中的 data 字段，具体字段随接口而定",
                       "type": "object",
                       "properties": {
                         "storage_prefix": {
@@ -14090,6 +15193,7 @@ const OPENAPI_JSON: &str = r##"{
                       "description": "提示信息，成功为 ok，失败为错误说明"
                     },
                     "data": {
+                      "description": "统一信封中的 data 字段，具体字段随接口而定",
                       "type": "object",
                       "properties": {
                         "storage_prefix": {
@@ -14334,6 +15438,7 @@ const OPENAPI_JSON: &str = r##"{
                       "description": "提示信息，成功为 ok，失败为错误说明"
                     },
                     "data": {
+                      "description": "统一信封中的 data 字段，具体字段随接口而定",
                       "type": "object",
                       "properties": {
                         "deleted": {
@@ -14848,6 +15953,7 @@ const OPENAPI_JSON: &str = r##"{
                       "description": "提示信息，成功为 ok，失败为错误说明"
                     },
                     "data": {
+                      "description": "统一信封中的 data 字段，具体字段随接口而定",
                       "type": "object",
                       "properties": {
                         "url": {
@@ -15044,6 +16150,7 @@ const OPENAPI_JSON: &str = r##"{
                       "description": "提示信息，成功为 ok，失败为错误说明"
                     },
                     "data": {
+                      "description": "统一信封中的 data 字段，具体字段随接口而定",
                       "type": "object",
                       "properties": {
                         "key": {
@@ -15051,6 +16158,7 @@ const OPENAPI_JSON: &str = r##"{
                           "description": "对象 key"
                         },
                         "tags": {
+                          "description": "对象标签键值对",
                           "type": "object",
                           "properties": {},
                           "required": "标签键值对，最多 10 个"
@@ -15212,6 +16320,7 @@ const OPENAPI_JSON: &str = r##"{
                     "description": "对象 key"
                   },
                   "tags": {
+                    "description": "对象标签键值对",
                     "type": "object",
                     "properties": {},
                     "required": "标签键值对，最多 10 个，键 ≤128 字符、值 ≤256 字符"
@@ -15243,6 +16352,7 @@ const OPENAPI_JSON: &str = r##"{
                       "description": "提示信息，成功为 ok，失败为错误说明"
                     },
                     "data": {
+                      "description": "统一信封中的 data 字段，具体字段随接口而定",
                       "type": "object",
                       "properties": {
                         "key": {
@@ -15250,6 +16360,7 @@ const OPENAPI_JSON: &str = r##"{
                           "description": "对象 key"
                         },
                         "tags": {
+                          "description": "对象标签键值对",
                           "type": "object",
                           "properties": {},
                           "required": "标签键值对，最多 10 个"
@@ -15583,6 +16694,7 @@ const OPENAPI_JSON: &str = r##"{
                       "description": "提示信息，成功为 ok，失败为错误说明"
                     },
                     "data": {
+                      "description": "统一信封中的 data 字段，具体字段随接口而定",
                       "type": "object",
                       "properties": {
                         "quota_bytes": {
@@ -15602,11 +16714,13 @@ const OPENAPI_JSON: &str = r##"{
                           "description": "当前对象数"
                         },
                         "cors": {
+                          "description": "CORS 规则数组（可为 null）",
                           "type": "object",
                           "properties": {},
                           "required": "CORS 规则数组或 null"
                         },
                         "website": {
+                          "description": "静态网站配置（enabled/index/error）",
                           "type": "object",
                           "properties": {},
                           "required": "静态网站配置或 null"
@@ -15620,11 +16734,13 @@ const OPENAPI_JSON: &str = r##"{
                           "description": "桶加密 SSE 是否开启"
                         },
                         "replication": {
+                          "description": "跨桶复制配置（enabled/target_bucket/prefix/delete_sync）",
                           "type": "object",
                           "properties": {},
                           "required": "复制规则或 null"
                         },
                         "notification": {
+                          "description": "Webhook 通知配置（url/events/prefix/suffix）",
                           "type": "object",
                           "properties": {},
                           "required": "Webhook 配置或 null"
@@ -15789,6 +16905,7 @@ const OPENAPI_JSON: &str = r##"{
                     "description": "CORS 规则数组，null 清空"
                   },
                   "website": {
+                    "description": "静态网站配置（enabled/index/error）",
                     "type": "object",
                     "properties": {},
                     "required": "静态网站配置，null 清空"
@@ -15802,11 +16919,13 @@ const OPENAPI_JSON: &str = r##"{
                     "description": "桶加密开关"
                   },
                   "replication": {
+                    "description": "跨桶复制配置（enabled/target_bucket/prefix/delete_sync）",
                     "type": "object",
                     "properties": {},
                     "required": "复制规则，null 清空"
                   },
                   "notification": {
+                    "description": "Webhook 通知配置（url/events/prefix/suffix）",
                     "type": "object",
                     "properties": {},
                     "required": "Webhook 配置，null 清空"
@@ -15834,6 +16953,7 @@ const OPENAPI_JSON: &str = r##"{
                       "description": "提示信息，成功为 ok，失败为错误说明"
                     },
                     "data": {
+                      "description": "统一信封中的 data 字段，具体字段随接口而定",
                       "type": "object",
                       "properties": {
                         "quota_bytes": {
@@ -15853,11 +16973,13 @@ const OPENAPI_JSON: &str = r##"{
                           "description": "当前对象数"
                         },
                         "cors": {
+                          "description": "CORS 规则数组（可为 null）",
                           "type": "object",
                           "properties": {},
                           "required": "CORS 规则数组或 null"
                         },
                         "website": {
+                          "description": "静态网站配置（enabled/index/error）",
                           "type": "object",
                           "properties": {},
                           "required": "静态网站配置或 null"
@@ -15871,11 +16993,13 @@ const OPENAPI_JSON: &str = r##"{
                           "description": "桶加密 SSE 是否开启"
                         },
                         "replication": {
+                          "description": "跨桶复制配置（enabled/target_bucket/prefix/delete_sync）",
                           "type": "object",
                           "properties": {},
                           "required": "复制规则或 null"
                         },
                         "notification": {
+                          "description": "Webhook 通知配置（url/events/prefix/suffix）",
                           "type": "object",
                           "properties": {},
                           "required": "Webhook 配置或 null"
@@ -16237,6 +17361,7 @@ const OPENAPI_JSON: &str = r##"{
                       "description": "提示信息，成功为 ok，失败为错误说明"
                     },
                     "data": {
+                      "description": "统一信封中的 data 字段，具体字段随接口而定",
                       "type": "object",
                       "properties": {
                         "total": {
@@ -16736,6 +17861,7 @@ const OPENAPI_JSON: &str = r##"{
                       "description": "提示信息，成功为 ok，失败为错误说明"
                     },
                     "data": {
+                      "description": "统一信封中的 data 字段，具体字段随接口而定",
                       "type": "object",
                       "properties": {
                         "enabled": {
@@ -16894,6 +18020,7 @@ const OPENAPI_JSON: &str = r##"{
                       "description": "提示信息，成功为 ok，失败为错误说明"
                     },
                     "data": {
+                      "description": "统一信封中的 data 字段，具体字段随接口而定",
                       "type": "object",
                       "properties": {
                         "secret": {
@@ -17067,6 +18194,7 @@ const OPENAPI_JSON: &str = r##"{
                       "description": "提示信息，成功为 ok，失败为错误说明"
                     },
                     "data": {
+                      "description": "统一信封中的 data 字段，具体字段随接口而定",
                       "type": "object",
                       "properties": {
                         "enabled": {
@@ -17247,6 +18375,7 @@ const OPENAPI_JSON: &str = r##"{
                       "description": "提示信息，成功为 ok，失败为错误说明"
                     },
                     "data": {
+                      "description": "统一信封中的 data 字段，具体字段随接口而定",
                       "type": "object",
                       "properties": {
                         "enabled": {

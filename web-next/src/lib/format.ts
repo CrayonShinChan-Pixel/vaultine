@@ -61,6 +61,8 @@ export function formatRelative(v: string | number | null | undefined): string {
   return formatDate(v)
 }
 
+export const relativeTime = formatRelative
+
 export function formatDuration(secs: number | null | undefined): string {
   if (secs == null || !Number.isFinite(secs)) return "—"
   const d = Math.floor(secs / 86400)
@@ -102,9 +104,12 @@ export function parentPrefix(prefix: string): string {
   return parts.length ? `${parts.join("/")}/` : ""
 }
 
-export function copyToClipboard(text: string): Promise<void> {
-  if (navigator.clipboard?.writeText) return navigator.clipboard.writeText(text)
-  return new Promise((resolve, reject) => {
+export async function copyToClipboard(text: string): Promise<void> {
+  if (navigator.clipboard?.writeText) {
+    await navigator.clipboard.writeText(text)
+    return
+  }
+  await new Promise<void>((resolve, reject) => {
     const ta = document.createElement("textarea")
     ta.value = text
     ta.style.position = "fixed"

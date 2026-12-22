@@ -1,24 +1,42 @@
 import * as React from "react"
 import { toast } from "sonner"
-import { CheckIcon, DownloadIcon, FileTextIcon, HistoryIcon, InfoIcon, LockIcon, PencilIcon, PlusIcon, RotateCcwIcon, Share2Icon, ShieldIcon, SnowflakeIcon, TagIcon, Trash2Icon, XIcon } from "lucide-react"
-import { CopyButton } from "@/components/common/copy-button"
-import { FileIconBadge } from "@/components/common/file-icon"
-import { LoadingRows } from "@/components/common/states"
-import { motion } from "@/components/motion"
+import {
+  CheckIcon,
+  DownloadIcon,
+  FileTextIcon,
+  HistoryIcon,
+  InfoIcon,
+  LockIcon,
+  PencilIcon,
+  PlusIcon,
+  RotateCcwIcon,
+  Share2Icon,
+  ShieldIcon,
+  SnowflakeIcon,
+  TagIcon,
+  Trash2Icon,
+  XIcon,
+} from "lucide-react"
+
+import { CopyButton, FileIconBadge, FormInput, FormSelect, LoadingRows, PaginationBar } from "@/components/design"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
-import { ButtonGroup } from "@/components/ui/button-group"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
-import { Field, FieldLabel } from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Separator } from "@/components/ui/separator"
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet"
 import { Switch } from "@/components/ui/switch"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { Textarea } from "@/components/ui/textarea"
 import { useAsync } from "@/hooks/use-async"
-import { buckets as bucketApi, isArchivedClass, isRestored, storageClassLabel, type ObjectDetail, type ObjectVersion } from "@/lib/api"
+import {
+  buckets as bucketApi,
+  isArchivedClass,
+  isRestored,
+  storageClassLabel,
+  type ObjectDetail,
+  type ObjectVersion,
+} from "@/lib/api"
 import { formatBytes, formatDateTime, formatEtag, formatNumber, formatRelative } from "@/lib/format"
 import { cn } from "@/lib/utils"
 
@@ -53,47 +71,53 @@ export function ObjectInspector({
     [bucket, objectKey],
     { enabled: !!objectKey && open },
   )
-  // 切换对象时 useAsync 会保留上一个对象的数据直到新请求返回，这里按 key 过滤，避免短暂显示旧对象
   const obj = detail.data && detail.data.key === objectKey ? (detail.data as ObjectDetail) : null
 
   const isTextLike = obj ? /^(text\/|application\/(json|xml|javascript|x-yaml))/.test(obj.content_type) : false
+  const isImage = obj ? obj.content_type.startsWith("image/") : false
+  const isQueryable = obj
+    ? /^(text\/csv|application\/json|text\/tab-separated-values)/.test(obj.content_type) ||
+      /\.(csv|json|tsv)$/i.test(obj.key)
+    : false
   const archived = obj ? isArchivedClass(obj.storage_class) : false
   const restored = obj ? isRestored(obj) : false
+  const [transformOpen, setTransformOpen] = React.useState(false)
+  const [selectOpen, setSelectOpen] = React.useState(false)
 
   return (
-    <Sheet open={open} onOpenChange={onOpenChange}>
-      <SheetContent
-        side="right"
-        className="w-full gap-0 p-0 data-[side=right]:w-full data-[side=right]:sm:max-w-xl"
-      >
-        <SheetHeader className="border-b border-border/70 pb-3">
-          <div className="flex items-start gap-3 pr-8">
-            {obj ? <FileIconBadge name={obj.key} contentType={obj.content_type} size="lg" /> : null}
-            <div className="min-w-0 flex-1">
-              <SheetTitle className="break-all">{obj?.key ?? objectKey ?? "对象"}</SheetTitle>
-              <SheetDescription className="mt-1 flex flex-wrap items-center gap-2">
-                {obj ? (
-                  <>
-                    <span>{formatBytes(obj.size)}</span>
-                    <span>·</span>
-                    <span>{obj.content_type || "application/octet-stream"}</span>
-                    {archived ? (
-                      <Badge variant={restored ? "secondary" : "outline"} className="gap-1">
-                        <SnowflakeIcon className="size-3" />
-                        {restored ? "已解冻" : "归档未解冻"}
-                      </Badge>
-                    ) : null}
-                  </>
-                ) : (
-                  "加载中…"
-                )}
-              </SheetDescription>
+    <>
+      <Sheet open={open} onOpenChange={onOpenChange}>
+        <SheetContent
+          side="right"
+          className="w-full gap-0 p-0 data-[side=right]:w-full data-[side=right]:sm:max-w-xl"
+        >
+          <SheetHeader className="border-b border-[var(--line)] p-3.5 pb-2.5">
+            <div className="flex items-start gap-3 pr-8">
+              {obj ? <FileIconBadge name={obj.key} contentType={obj.content_type} size="lg" /> : null}
+              <div className="min-w-0 flex-1">
+                <SheetTitle className="text-[14px] break-all">{obj?.key ?? objectKey ?? "对象"}</SheetTitle>
+                <SheetDescription className="mt-1 flex flex-wrap items-center gap-2 text-[11px]">
+                  {obj ? (
+                    <>
+                      <span>{formatBytes(obj.size)}</span>
+                      <span>·</span>
+                      <span>{obj.content_type || "application/octet-stream"}</span>
+                      {archived ? (
+                        <Badge variant={restored ? "secondary" : "outline"} className="gap-1 text-[10px]">
+                          <SnowflakeIcon className="size-3" />
+                          {restored ? "已解冻" : "归档未解冻"}
+                        </Badge>
+                      ) : null}
+                    </>
+                  ) : (
+                    "加载中…"
+                  )}
+                </SheetDescription>
+              </div>
             </div>
-          </div>
 
-          {obj ? (
-            <div className="flex flex-wrap items-center gap-2 pt-2">
-              <ButtonGroup>
+            {obj ? (
+              <div className="flex flex-wrap items-center gap-1.5 pt-2">
                 <Button size="sm" variant="outline" onClick={() => onPreview(obj.key)}>
                   <FileTextIcon className="size-3.5" />
                   预览
@@ -111,79 +135,265 @@ export function ObjectInspector({
                   <Share2Icon className="size-3.5" />
                   分享
                 </Button>
-              </ButtonGroup>
-              {isTextLike ? (
-                <Button size="sm" variant="ghost" onClick={() => onEdit(obj.key)}>
-                  <PencilIcon className="size-3.5" />
-                  在线编辑
-                </Button>
-              ) : null}
-            </div>
+                {isTextLike ? (
+                  <Button size="sm" variant="ghost" onClick={() => onEdit(obj.key)}>
+                    <PencilIcon className="size-3.5" />
+                    在线编辑
+                  </Button>
+                ) : null}
+                {isImage ? (
+                  <Button size="sm" variant="ghost" onClick={() => setTransformOpen(true)}>
+                    <PencilIcon className="size-3.5" />
+                    图片处理
+                  </Button>
+                ) : null}
+                {isQueryable ? (
+                  <Button size="sm" variant="ghost" onClick={() => setSelectOpen(true)}>
+                    <FileTextIcon className="size-3.5" />
+                    SQL 查询
+                  </Button>
+                ) : null}
+              </div>
+            ) : null}
+          </SheetHeader>
+
+          <div className="min-h-0 flex-1 overflow-y-auto px-3.5 pb-5">
+            {detail.error ? (
+              <p className="py-10 text-center text-[12px] text-[var(--rose)]">{detail.error.message}</p>
+            ) : detail.initialLoading || !obj ? (
+              <LoadingRows rows={5} className="mt-4 border-0 shadow-none" />
+            ) : (
+              <Tabs defaultValue="overview" className="gap-4 pt-3">
+                <TabsList className="no-scrollbar max-w-full justify-start overflow-x-auto">
+                  <TabsTrigger value="overview">
+                    <InfoIcon />
+                    概览
+                  </TabsTrigger>
+                  <TabsTrigger value="tags">
+                    <TagIcon />
+                    标签
+                  </TabsTrigger>
+                  <TabsTrigger value="versions">
+                    <HistoryIcon />
+                    版本
+                  </TabsTrigger>
+                  <TabsTrigger value="access">
+                    <ShieldIcon />
+                    权限
+                  </TabsTrigger>
+                  <TabsTrigger value="storage">
+                    <SnowflakeIcon />
+                    存储
+                  </TabsTrigger>
+                </TabsList>
+
+                <TabsContent value="overview">
+                  <OverviewTab bucket={bucket} obj={obj} />
+                </TabsContent>
+                <TabsContent value="tags">
+                  <TagsTab bucket={bucket} obj={obj} onChanged={() => detail.reload()} />
+                </TabsContent>
+                <TabsContent value="versions">
+                  <VersionsTab bucket={bucket} obj={obj} onChanged={onChanged} />
+                </TabsContent>
+                <TabsContent value="access">
+                  <AccessTab bucket={bucket} obj={obj} onChanged={() => detail.reload()} />
+                </TabsContent>
+                <TabsContent value="storage">
+                  <StorageTab bucket={bucket} obj={obj} onChanged={() => detail.reload()} />
+                </TabsContent>
+              </Tabs>
+            )}
+          </div>
+        </SheetContent>
+      </Sheet>
+      {objectKey ? (
+        <ImageTransformDialog
+          bucket={bucket}
+          objectKey={objectKey}
+          open={transformOpen}
+          onOpenChange={setTransformOpen}
+          onDone={() => {
+            detail.reload()
+            onChanged()
+          }}
+        />
+      ) : null}
+      {objectKey ? (
+        <SelectDialog bucket={bucket} objectKey={objectKey} open={selectOpen} onOpenChange={setSelectOpen} />
+      ) : null}
+    </>
+  )
+}
+
+function ImageTransformDialog({
+  bucket,
+  objectKey,
+  open,
+  onOpenChange,
+  onDone,
+}: {
+  bucket: string
+  objectKey: string
+  open: boolean
+  onOpenChange: (o: boolean) => void
+  onDone: () => void
+}) {
+  const [op, setOp] = React.useState<"resize" | "compress" | "crop">("resize")
+  const [width, setWidth] = React.useState("")
+  const [height, setHeight] = React.useState("")
+  const [quality, setQuality] = React.useState("80")
+  const [saving, setSaving] = React.useState(false)
+
+  const submit = async () => {
+    setSaving(true)
+    try {
+      const res = await bucketApi.imageTransform(bucket, {
+        key: objectKey,
+        op,
+        width: width ? Number(width) : undefined,
+        height: height ? Number(height) : undefined,
+        quality: quality ? Number(quality) : undefined,
+      })
+      toast.success(`已生成 ${res.key}`)
+      onOpenChange(false)
+      onDone()
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "图片处理失败")
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="sm:max-w-md">
+        <DialogHeader>
+          <DialogTitle>图片处理</DialogTitle>
+          <DialogDescription className="break-all">{objectKey}</DialogDescription>
+        </DialogHeader>
+        <div className="flex flex-col gap-3">
+          <FormSelect
+            label="操作"
+            value={op}
+            onChange={(v) => setOp(v as "resize" | "compress" | "crop")}
+            options={[
+              { label: "缩放到指定尺寸", value: "resize" },
+              { label: "压缩", value: "compress" },
+              { label: "裁剪", value: "crop" },
+            ]}
+          />
+          <div className="grid grid-cols-2 gap-3">
+            <FormInput label="宽度（px）" value={width} onChange={setWidth} type="number" />
+            <FormInput label="高度（px）" value={height} onChange={setHeight} type="number" disabled={op === "compress"} />
+          </div>
+          {op === "compress" ? (
+            <FormInput label="质量（1-100）" value={quality} onChange={setQuality} type="number" />
           ) : null}
-        </SheetHeader>
-
-        <div className="min-h-0 flex-1 overflow-y-auto px-4 pb-6">
-          {detail.error ? (
-            <p className="py-10 text-center text-sm text-destructive">{detail.error.message}</p>
-          ) : detail.initialLoading || !obj ? (
-            <LoadingRows rows={5} className="pt-4" />
-          ) : (
-            <Tabs defaultValue="overview" className="gap-4 pt-3">
-              <TabsList className="w-full gap-0.5 [&>[data-slot=tabs-trigger]]:gap-1 [&>[data-slot=tabs-trigger]]:px-1 [&>[data-slot=tabs-trigger]]:text-[13px]">
-                <TabsTrigger value="overview">
-                  <InfoIcon className="size-3.5" />
-                  概览
-                </TabsTrigger>
-                <TabsTrigger value="tags">
-                  <TagIcon className="size-3.5" />
-                  标签
-                </TabsTrigger>
-                <TabsTrigger value="versions">
-                  <HistoryIcon className="size-3.5" />
-                  版本
-                </TabsTrigger>
-                <TabsTrigger value="access">
-                  <ShieldIcon className="size-3.5" />
-                  权限
-                </TabsTrigger>
-                <TabsTrigger value="storage">
-                  <SnowflakeIcon className="size-3.5" />
-                  存储
-                </TabsTrigger>
-              </TabsList>
-
-              <TabsContent value="overview">
-                <OverviewTab bucket={bucket} obj={obj} />
-              </TabsContent>
-
-              <TabsContent value="tags">
-                <TagsTab bucket={bucket} obj={obj} onChanged={() => detail.reload()} />
-              </TabsContent>
-
-              <TabsContent value="versions">
-                <VersionsTab bucket={bucket} obj={obj} onChanged={onChanged} />
-              </TabsContent>
-
-              <TabsContent value="access">
-                <AccessTab bucket={bucket} obj={obj} onChanged={() => detail.reload()} />
-              </TabsContent>
-
-              <TabsContent value="storage">
-                <StorageTab bucket={bucket} obj={obj} onChanged={() => detail.reload()} />
-              </TabsContent>
-            </Tabs>
-          )}
+          <p className="text-[10.5px] text-[var(--ink-3)]">将生成新对象，原对象保持不变。</p>
         </div>
-      </SheetContent>
-    </Sheet>
+        <DialogFooter>
+          <Button variant="outline" onClick={() => onOpenChange(false)}>
+            取消
+          </Button>
+          <Button onClick={() => void submit()} disabled={saving}>
+            {saving ? "处理中…" : "开始处理"}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  )
+}
+
+function SelectDialog({
+  bucket,
+  objectKey,
+  open,
+  onOpenChange,
+}: {
+  bucket: string
+  objectKey: string
+  open: boolean
+  onOpenChange: (o: boolean) => void
+}) {
+  const [sql, setSql] = React.useState("SELECT * FROM s3object LIMIT 20")
+  const [result, setResult] = React.useState<{ columns: string[]; rows: unknown[][]; row_count: number; truncated: boolean } | null>(null)
+  const [error, setError] = React.useState<string | null>(null)
+  const [running, setRunning] = React.useState(false)
+  const run = async () => {
+    setRunning(true)
+    setError(null)
+    try {
+      setResult(await bucketApi.select(bucket, objectKey, sql))
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "查询失败")
+    } finally {
+      setRunning(false)
+    }
+  }
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="sm:max-w-3xl">
+        <DialogHeader>
+          <DialogTitle>S3 Select 查询</DialogTitle>
+          <DialogDescription className="break-all">{objectKey}</DialogDescription>
+        </DialogHeader>
+        <Textarea
+          value={sql}
+          onChange={(e) => setSql(e.target.value)}
+          className="h-24 resize-none rounded-[10px] font-mono text-[11px]"
+          spellCheck={false}
+        />
+        <div className="flex items-center gap-2">
+          <Button size="sm" onClick={() => void run()} disabled={running || !sql.trim()}>
+            {running ? "查询中…" : "执行查询"}
+          </Button>
+          {error ? <span className="text-[11.5px] text-[var(--rose)]">{error}</span> : null}
+        </div>
+        {result ? (
+          <div className="max-h-64 overflow-auto rounded-xl border border-[var(--line)]">
+            <table className="w-full text-[11px]">
+              <thead className="bg-[var(--surface-2)] text-left">
+                <tr>
+                  {result.columns.map((c) => (
+                    <th key={c} className="px-2 py-1.5 font-mono font-medium">
+                      {c}
+                    </th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {result.rows.map((row, i) => (
+                  <tr key={i} className="border-t border-[var(--line)]">
+                    {row.map((cell, j) => (
+                      <td key={j} className="px-2 py-1.5 font-mono">
+                        {typeof cell === "object" ? JSON.stringify(cell) : String(cell ?? "")}
+                      </td>
+                    ))}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            <p className="p-2 text-[10.5px] text-[var(--ink-3)]">
+              共 {result.row_count} 行{result.truncated ? "（结果已截断）" : ""}
+            </p>
+          </div>
+        ) : null}
+        <DialogFooter>
+          <Button variant="outline" onClick={() => onOpenChange(false)}>
+            关闭
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   )
 }
 
 function Row({ label, children }: { label: React.ReactNode; children: React.ReactNode }) {
   return (
-    <div className="flex items-start justify-between gap-4 py-2 text-sm">
-      <span className="shrink-0 text-muted-foreground">{label}</span>
-      <span className="min-w-0 break-all text-right">{children}</span>
+    <div className="flex items-start justify-between gap-4 border-b border-[var(--line)] py-2 text-[12px] last:border-0">
+      <span className="shrink-0 text-[var(--ink-3)]">{label}</span>
+      <span className="min-w-0 text-right break-all">{children}</span>
     </div>
   )
 }
@@ -196,13 +406,13 @@ function OverviewTab({ bucket, obj }: { bucket: string; obj: ObjectDetail }) {
   return (
     <div className="flex flex-col">
       <Row label="键">
-        <span className="font-mono text-xs">{obj.key}</span>
+        <span className="font-mono text-[11px]">{obj.key}</span>
       </Row>
       <Row label="大小">{formatBytes(obj.size)}</Row>
       <Row label="类型">{obj.content_type || "—"}</Row>
       <Row label="ETag">
-        <span className="font-mono text-xs">{formatEtag(obj.etag)}</span>
-        <CopyButton value={obj.etag} className="ml-1 inline-flex align-middle" size="icon-xs" />
+        <span className="font-mono text-[11px]">{formatEtag(obj.etag)}</span>
+        <CopyButton value={obj.etag} className="ml-1 inline-flex align-middle" />
       </Row>
       <Row label="最后修改">{formatDateTime(obj.last_modified)}</Row>
       <Row label="存储级别">{storageClassLabel(obj.storage_class)}</Row>
@@ -210,7 +420,7 @@ function OverviewTab({ bucket, obj }: { bucket: string; obj: ObjectDetail }) {
       <Row label="ACL">{obj.acl ?? "private"}</Row>
       {obj.version_id ? (
         <Row label="版本 ID">
-          <span className="font-mono text-xs">{obj.version_id.slice(0, 16)}…</span>
+          <span className="font-mono text-[11px]">{obj.version_id.slice(0, 16)}…</span>
         </Row>
       ) : null}
       {obj.restore_until ? <Row label="解冻至">{formatDateTime(obj.restore_until)}</Row> : null}
@@ -219,11 +429,11 @@ function OverviewTab({ bucket, obj }: { bucket: string; obj: ObjectDetail }) {
 
       {obj.metadata && Object.keys(obj.metadata).length > 0 ? (
         <>
-          <Separator className="my-2" />
-          <p className="mb-1 text-xs font-medium text-muted-foreground">自定义元数据</p>
+          <Separator className="my-3" />
+          <p className="mb-1 text-[10.5px] font-medium text-[var(--ink-3)]">自定义元数据</p>
           {Object.entries(obj.metadata).map(([k, v]) => (
-            <Row key={k} label={<span className="font-mono text-xs">{k}</span>}>
-              <span className="font-mono text-xs">{v}</span>
+            <Row key={k} label={<span className="font-mono text-[11px]">{k}</span>}>
+              <span className="font-mono text-[11px]">{v}</span>
             </Row>
           ))}
         </>
@@ -231,8 +441,8 @@ function OverviewTab({ bucket, obj }: { bucket: string; obj: ObjectDetail }) {
 
       {exif.data ? (
         <>
-          <Separator className="my-2" />
-          <p className="mb-1 text-xs font-medium text-muted-foreground">图片信息</p>
+          <Separator className="my-3" />
+          <p className="mb-1 text-[10.5px] font-medium text-[var(--ink-3)]">图片信息</p>
           <Row label="尺寸">
             {exif.data.width ?? "?"} × {exif.data.height ?? "?"}
           </Row>
@@ -241,8 +451,8 @@ function OverviewTab({ bucket, obj }: { bucket: string; obj: ObjectDetail }) {
             ? Object.entries(exif.data.exif)
                 .slice(0, 12)
                 .map(([k, v]) => (
-                  <Row key={k} label={<span className="font-mono text-xs">{k}</span>}>
-                    <span className="font-mono text-xs">{String(v)}</span>
+                  <Row key={k} label={<span className="font-mono text-[11px]">{k}</span>}>
+                    <span className="font-mono text-[11px]">{String(v)}</span>
                   </Row>
                 ))
             : null}
@@ -281,23 +491,17 @@ function TagsTab({ bucket, obj, onChanged }: { bucket: string; obj: ObjectDetail
   return (
     <div className="flex flex-col gap-3">
       {tags.map((tag, i) => (
-        <motion.div
-          key={i}
-          initial={{ opacity: 0, y: 6 }}
-          animate={{ opacity: 1, y: 0 }}
-          transition={{ duration: 0.3, delay: i * 0.03 }}
-          className="flex items-center gap-2"
-        >
+        <div key={i} className="flex items-center gap-2">
           <Input
             value={tag.key}
             placeholder="键"
-            className="w-2/5 font-mono text-xs"
+            className="h-9 w-2/5 rounded-[10px] font-mono text-[11px]"
             onChange={(e) => setTags((prev) => prev.map((t, j) => (j === i ? { ...t, key: e.target.value } : t)))}
           />
           <Input
             value={tag.value}
             placeholder="值"
-            className="flex-1 font-mono text-xs"
+            className="h-9 flex-1 rounded-[10px] font-mono text-[11px]"
             onChange={(e) => setTags((prev) => prev.map((t, j) => (j === i ? { ...t, value: e.target.value } : t)))}
           />
           <Button
@@ -308,7 +512,7 @@ function TagsTab({ bucket, obj, onChanged }: { bucket: string; obj: ObjectDetail
           >
             <XIcon className="size-3.5" />
           </Button>
-        </motion.div>
+        </div>
       ))}
 
       <div className="flex items-center gap-2">
@@ -329,8 +533,14 @@ function TagsTab({ bucket, obj, onChanged }: { bucket: string; obj: ObjectDetail
   )
 }
 
+const VERSION_PAGE_SIZE = 10
+
 function VersionsTab({ bucket, obj, onChanged }: { bucket: string; obj: ObjectDetail; onChanged: () => void }) {
-  const versions = useAsync(() => bucketApi.versions(bucket, obj.key), [bucket, obj.key])
+  const [page, setPage] = React.useState(0)
+  const versions = useAsync(
+    () => bucketApi.versions(bucket, obj.key, VERSION_PAGE_SIZE, page * VERSION_PAGE_SIZE),
+    [bucket, obj.key, page],
+  )
   const [busy, setBusy] = React.useState<string | null>(null)
 
   const act = async (fn: () => Promise<unknown>, okMsg: string) => {
@@ -347,34 +557,31 @@ function VersionsTab({ bucket, obj, onChanged }: { bucket: string; obj: ObjectDe
     }
   }
 
-  if (versions.initialLoading) return <LoadingRows rows={3} />
-  if (versions.error) return <p className="py-6 text-center text-sm text-destructive">{versions.error.message}</p>
+  if (versions.initialLoading) return <LoadingRows rows={3} className="border-0 shadow-none" />
+  if (versions.error) return <p className="py-6 text-center text-[12px] text-[var(--rose)]">{versions.error.message}</p>
 
-  const list = Array.isArray(versions.data) ? versions.data : []
+  const list = versions.data?.items ?? []
   if (list.length === 0) {
-    return <p className="py-8 text-center text-sm text-muted-foreground">该对象没有历史版本（版本控制未开启）</p>
+    return <p className="py-8 text-center text-[12px] text-[var(--ink-3)]">该对象没有历史版本（版本控制未开启）</p>
   }
 
   return (
     <div className="flex flex-col gap-2">
       {list.map((v: ObjectVersion, i) => (
-        <motion.div
+        <div
           key={v.version_id ?? i}
-          initial={{ opacity: 0, y: 6 }}
-          animate={{ opacity: 1, y: 0 }}
-          transition={{ duration: 0.3, delay: i * 0.03 }}
           className={cn(
-            "flex items-center gap-3 rounded-xl border border-border/70 p-3",
-            v.is_latest && "border-brand/30 bg-brand-soft/40",
+            "flex items-center gap-3 rounded-xl border border-[var(--line)] p-3",
+            v.is_latest && "border-[var(--brand)]/30 bg-[var(--brand-soft)]/40",
           )}
         >
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-2">
-              <span className="truncate font-mono text-xs">{(v.version_id ?? "—").slice(0, 12)}…</span>
-              {v.is_latest ? <Badge variant="secondary">当前</Badge> : null}
-              {v.is_delete_marker ? <Badge variant="destructive">删除标记</Badge> : null}
+              <span className="truncate font-mono text-[11px]">{(v.version_id ?? "—").slice(0, 12)}…</span>
+              {v.is_latest ? <Badge variant="secondary" className="text-[10px]">当前</Badge> : null}
+              {v.is_delete_marker ? <Badge variant="destructive" className="text-[10px]">删除标记</Badge> : null}
             </div>
-            <p className="mt-1 text-xs text-muted-foreground">
+            <p className="mt-1 text-[10.5px] text-[var(--ink-3)]">
               {formatBytes(v.size)} · {formatRelative(v.last_modified)}
             </p>
           </div>
@@ -408,8 +615,15 @@ function VersionsTab({ bucket, obj, onChanged }: { bucket: string; obj: ObjectDe
           >
             <Trash2Icon className="size-3.5" />
           </Button>
-        </motion.div>
+        </div>
       ))}
+      <PaginationBar
+        page={page}
+        pageSize={VERSION_PAGE_SIZE}
+        total={versions.data?.total ?? 0}
+        onPageChange={setPage}
+        className="mt-2"
+      />
     </div>
   )
 }
@@ -454,47 +668,21 @@ function AccessTab({ bucket, obj, onChanged }: { bucket: string; obj: ObjectDeta
   }
 
   return (
-    <div className="flex flex-col gap-5">
-      <Field>
-        <FieldLabel>访问控制列表（ACL）</FieldLabel>
-        <Select
-          items={ACL_OPTIONS.map((o) => ({ label: o.label, value: o.value }))}
-          value={acl}
-          onValueChange={(v) => void saveAcl(v as string)}
-        >
-          <SelectTrigger className="w-full">
-            <SelectValue />
-          </SelectTrigger>
-          <SelectContent>
-            {ACL_OPTIONS.map((o) => (
-              <SelectItem key={o.value} value={o.value}>
-                {o.label}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-      </Field>
+    <div className="flex flex-col gap-4">
+      <FormSelect label="访问控制列表（ACL）" value={acl} onChange={(v) => void saveAcl(v)} options={ACL_OPTIONS} />
 
       <Separator />
 
       <div className="flex flex-col gap-3">
-        <p className="flex items-center gap-1.5 text-sm font-medium">
-          <LockIcon className="size-3.5 text-muted-foreground" />
+        <p className="flex items-center gap-1.5 text-[12px] font-medium">
+          <LockIcon className="size-3.5 text-[var(--ink-3)]" />
           对象锁
         </p>
-        <Field orientation="horizontal">
-          <FieldLabel htmlFor="legal-hold">法律保全</FieldLabel>
-          <Switch id="legal-hold" checked={legalHold} onCheckedChange={setLegalHold} />
-        </Field>
-        <Field>
-          <FieldLabel htmlFor="retain-until">保留到期日（UTC）</FieldLabel>
-          <Input
-            id="retain-until"
-            type="date"
-            value={retainUntil}
-            onChange={(e) => setRetainUntil(e.target.value)}
-          />
-        </Field>
+        <div className="flex items-center justify-between gap-3 rounded-xl border border-[var(--line)] px-3 py-2.5">
+          <span className="text-[12px] text-[var(--ink-2)]">法律保全</span>
+          <Switch checked={legalHold} onCheckedChange={setLegalHold} />
+        </div>
+        <FormInput label="保留到期日（UTC）" value={retainUntil} onChange={setRetainUntil} type="date" />
         <Button size="sm" onClick={() => void saveLock()} disabled={saving} className="self-start">
           {saving ? "保存中…" : "保存对象锁"}
         </Button>
@@ -541,32 +729,22 @@ function StorageTab({ bucket, obj, onChanged }: { bucket: string; obj: ObjectDet
   const archived = isArchivedClass(cls)
 
   return (
-    <div className="flex flex-col gap-5">
-      <Field>
-        <FieldLabel>存储级别</FieldLabel>
-        <Select
-          items={[
-            { label: "标准（STANDARD）", value: "STANDARD" },
-            { label: "归档（GLACIER）", value: "GLACIER" },
-          ]}
-          value={cls}
-          onValueChange={(v) => void changeClass(v as string)}
-          disabled={busy}
-        >
-          <SelectTrigger className="w-full">
-            <SelectValue />
-          </SelectTrigger>
-          <SelectContent>
-            <SelectItem value="STANDARD">标准（STANDARD）</SelectItem>
-            <SelectItem value="GLACIER">归档（GLACIER）</SelectItem>
-          </SelectContent>
-        </Select>
-      </Field>
+    <div className="flex flex-col gap-4">
+      <FormSelect
+        label="存储级别"
+        value={cls}
+        onChange={(v) => void changeClass(v)}
+        disabled={busy}
+        options={[
+          { label: "标准（STANDARD）", value: "STANDARD" },
+          { label: "归档（GLACIER）", value: "GLACIER" },
+        ]}
+      />
 
       {archived ? (
-        <div className="flex flex-col gap-3 rounded-xl border border-border/70 p-3">
-          <p className="flex items-center gap-1.5 text-sm font-medium">
-            <SnowflakeIcon className="size-4 text-muted-foreground" />
+        <div className="flex flex-col gap-3 rounded-xl border border-[var(--line)] p-3">
+          <p className="flex items-center gap-1.5 text-[12px] font-medium">
+            <SnowflakeIcon className="size-4 text-[var(--ink-3)]" />
             解冻
           </p>
           <div className="flex items-center gap-2">
@@ -576,15 +754,15 @@ function StorageTab({ bucket, obj, onChanged }: { bucket: string; obj: ObjectDet
               max={3650}
               value={days}
               onChange={(e) => setDays(e.target.value)}
-              className="w-24"
+              className="h-9 w-24 rounded-[10px]"
             />
-            <span className="text-sm text-muted-foreground">天内可读</span>
+            <span className="text-[12px] text-[var(--ink-3)]">天内可读</span>
             <Button size="sm" className="ml-auto" onClick={() => void restore()} disabled={busy}>
               {busy ? "提交中…" : "解冻"}
             </Button>
           </div>
           {obj.restore_until ? (
-            <p className="text-xs text-muted-foreground">当前解冻有效期至 {formatDateTime(obj.restore_until)}</p>
+            <p className="text-[10.5px] text-[var(--ink-3)]">当前解冻有效期至 {formatDateTime(obj.restore_until)}</p>
           ) : null}
         </div>
       ) : null}
@@ -592,21 +770,21 @@ function StorageTab({ bucket, obj, onChanged }: { bucket: string; obj: ObjectDet
       <Separator />
 
       <div className="flex flex-col gap-2">
-        <p className="text-sm font-medium">复制状态</p>
+        <p className="text-[12px] font-medium">复制状态</p>
         {replication.initialLoading ? (
-          <p className="text-sm text-muted-foreground">加载中…</p>
+          <p className="text-[12px] text-[var(--ink-3)]">加载中…</p>
         ) : replication.error ? (
-          <p className="text-sm text-muted-foreground">未配置复制或无法获取状态</p>
+          <p className="text-[12px] text-[var(--ink-3)]">未配置复制或无法获取状态</p>
         ) : replication.data?.replicated ? (
-          <div className="flex flex-col gap-1 text-sm">
-            <span className="flex items-center gap-1.5 text-success">
+          <div className="flex flex-col gap-1 text-[12px]">
+            <span className="flex items-center gap-1.5 text-[var(--brand-strong)] dark:text-[var(--brand)]">
               <CheckIcon className="size-3.5" />
               已复制到 {replication.data.target_bucket ?? "目标桶"}
             </span>
-            <span className="text-xs text-muted-foreground">{formatDateTime(replication.data.replicated_at)}</span>
+            <span className="text-[10.5px] text-[var(--ink-3)]">{formatDateTime(replication.data.replicated_at)}</span>
           </div>
         ) : (
-          <p className="text-sm text-muted-foreground">尚未复制</p>
+          <p className="text-[12px] text-[var(--ink-3)]">尚未复制</p>
         )}
       </div>
     </div>
@@ -665,14 +843,14 @@ export function TextEditorDialog({
         </DialogHeader>
 
         {content.error ? (
-          <p className="py-8 text-center text-sm text-destructive">{content.error.message}</p>
+          <p className="py-8 text-center text-[12px] text-[var(--rose)]">{content.error.message}</p>
         ) : content.initialLoading ? (
-          <div className="h-64 animate-shimmer rounded-lg bg-muted/40" />
+          <div className="h-64 animate-pulse rounded-xl bg-[var(--surface-3)]" />
         ) : (
           <Textarea
             value={text}
             onChange={(e) => setText(e.target.value)}
-            className="h-[52vh] resize-none font-mono text-xs leading-relaxed"
+            className="h-[52vh] resize-none rounded-xl font-mono text-[11px] leading-relaxed"
             spellCheck={false}
           />
         )}

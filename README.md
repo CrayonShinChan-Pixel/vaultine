@@ -15,14 +15,14 @@ MinIO 类远程对象存储：Rust 后端（axum + PostgreSQL + Redis）+ React 
 
 ```bash
 cargo build --release
-cd web && npm install && npm run build
+cd web-next && npm install && npm run build
 ```
 
 运行（环境变量见 `deploy/install.sh`）：
 
 ```bash
 DATABASE_URL=postgres://... REDIS_URL=redis://127.0.0.1:6379 \
-PORT=9000 DATA_DIR=/opt/object-store/data DIST_DIR=web/dist \
+PORT=9000 DATA_DIR=/opt/object-store/data DIST_DIR=web-next/dist \
 ./target/release/object-store
 ```
 

@@ -1142,6 +1142,20 @@ pub async fn run_external_backup(state: &AppState) -> Result<Value, String> {
     let _ = state
         .set_setting("external_backup_last_run_at", &Utc::now().timestamp().to_string())
         .await;
+    let report = json!({
+        "uploaded": uploaded,
+        "skipped": skipped,
+        "errors": errors,
+        "error_count": errors.len(),
+        "total": rows.len(),
+        "endpoint": endpoint,
+        "bucket": bucket,
+        "prefix": prefix,
+        "finished_at": util::iso8601(Utc::now()),
+    });
+    let _ = state
+        .set_setting("external_backup_last_report", &report.to_string())
+        .await;
     store::log_line(
         "info",
         format!(
@@ -1151,15 +1165,374 @@ pub async fn run_external_backup(state: &AppState) -> Result<Value, String> {
             errors.len()
         ),
     );
-    Ok(json!({
-        "uploaded": uploaded,
-        "skipped": skipped,
-        "errors": errors,
-        "total": rows.len(),
-        "endpoint": endpoint,
-        "bucket": bucket,
-        "prefix": prefix,
+    if let Some(webhook) = state.get_setting("alert_webhook_url").await {
+        if !webhook.trim().is_empty() {
+            let payload = json!({
+                "type": "external_backup",
+                "message": format!("external backup finished: uploaded {} skipped {} errors {}", uploaded, skipped, errors.len()),
+                "report": report,
+                "time": util::iso8601(Utc::now()),
+            });
+            let _ = AppState::deliver_notification(webhook.trim(), &payload).await;
+        }
+    }
+    Ok(report)
+}
+
+#[derive(Deserialize)]
+pub struct ManifestQuery {
+    limit: Option<i64>,
+    offset: Option<i64>,
+}
+
+pub async fn external_backup_manifest(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Query(q): Query<ManifestQuery>,
+) -> Response {
+    if let Err(r) = admin_or_err(&user) {
+        return r;
+    }
+    let limit = q.limit.unwrap_or(200).clamp(1, 1000);
+    let offset = q.offset.unwrap_or(0).max(0);
+    let total: i64 = match sqlx::query_scalar("SELECT count(*) FROM external_backup_manifest")
+        .fetch_one(&state.db)
+        .await
+    {
+        Ok(v) => v,
+        Err(e) => return api::db_err(e),
+    };
+    let items = match sqlx::query(
+        "SELECT bucket,key,etag,size,backed_at FROM external_backup_manifest \
+         ORDER BY backed_at DESC LIMIT $1 OFFSET $2",
+    )
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(&state.db)
+    .await
+    {
+        Ok(rows) => rows
+            .iter()
+            .map(|r| {
+                json!({
+                    "bucket": r.get::<String,_>("bucket"),
+                    "key": r.get::<String,_>("key"),
+                    "etag": r.get::<String,_>("etag"),
+                    "size": r.get::<i64,_>("size"),
+                    "backed_at": util::iso8601(r.get("backed_at")),
+                })
+            })
+            .collect::<Vec<_>>(),
+        Err(e) => return api::db_err(e),
+    };
+    let last_report = state
+        .get_setting("external_backup_last_report")
+        .await
+        .and_then(|v| serde_json::from_str::<Value>(&v).ok());
+    ok(json!({
+        "items": items,
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+        "last_run_at": state.setting_i64("external_backup_last_run_at", 0).await,
+        "last_report": last_report,
     }))
+}
+
+#[derive(Deserialize)]
+pub struct ExternalRestoreReq {
+    bucket: String,
+    key: String,
+}
+
+async fn external_get_to_temp(
+    client: &reqwest::Client,
+    endpoint: &str,
+    bucket: &str,
+    object_key: &str,
+    access_key: &str,
+    secret_key: &str,
+    region: &str,
+) -> Result<(PathBuf, i64, String), String> {
+    use futures::StreamExt as _;
+    use tokio::io::AsyncWriteExt;
+    let after_scheme = endpoint
+        .strip_prefix("https://")
+        .or_else(|| endpoint.strip_prefix("http://"))
+        .ok_or("external_backup_endpoint must start with http:// or https://")?;
+    let (authority, base_path) = match after_scheme.split_once('/') {
+        Some((a, rest)) => (a.to_string(), format!("/{}", rest.trim_end_matches('/'))),
+        None => (after_scheme.to_string(), String::new()),
+    };
+    let encode_path = |p: &str| -> String {
+        p.split('/')
+            .map(|seg| util::aws_uri_encode(seg, true))
+            .collect::<Vec<_>>()
+            .join("/")
+    };
+    let canonical_uri = format!(
+        "{}/{}/{}",
+        encode_path(&base_path),
+        util::aws_uri_encode(bucket, true),
+        encode_path(object_key)
+    );
+    let payload_hash = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    let now = Utc::now();
+    let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
+    let date_stamp = now.format("%Y%m%d").to_string();
+    let canonical_headers = format!(
+        "host:{}\nx-amz-content-sha256:{}\nx-amz-date:{}\n",
+        authority, payload_hash, amz_date
+    );
+    let signed_headers = "host;x-amz-content-sha256;x-amz-date";
+    let canonical_request = format!(
+        "GET\n{}\n\n{}\n{}\n{}",
+        canonical_uri, canonical_headers, signed_headers, payload_hash
+    );
+    let scope = format!("{}/{}/s3/aws4_request", date_stamp, region);
+    let string_to_sign = format!(
+        "AWS4-HMAC-SHA256\n{}\n{}\n{}",
+        amz_date,
+        scope,
+        hex::encode(Sha256::digest(canonical_request.as_bytes()))
+    );
+    let k_date = hmac_sha256(format!("AWS4{}", secret_key).as_bytes(), date_stamp.as_bytes());
+    let k_region = hmac_sha256(&k_date, region.as_bytes());
+    let k_service = hmac_sha256(&k_region, b"s3");
+    let k_signing = hmac_sha256(&k_service, b"aws4_request");
+    let signature = hex::encode(hmac_sha256(&k_signing, string_to_sign.as_bytes()));
+    let authorization = format!(
+        "AWS4-HMAC-SHA256 Credential={}/{}, SignedHeaders={}, Signature={}",
+        access_key, scope, signed_headers, signature
+    );
+    let url = format!("{}{}", endpoint.trim_end_matches('/'), {
+        let base_enc = encode_path(&base_path);
+        canonical_uri
+            .strip_prefix(&base_enc)
+            .unwrap_or(&canonical_uri)
+            .to_string()
+    });
+    let resp = client
+        .get(&url)
+        .header(header::AUTHORIZATION, authorization)
+        .header("x-amz-date", &amz_date)
+        .header("x-amz-content-sha256", payload_hash)
+        .send()
+        .await
+        .map_err(|e| format!("GET {} failed: {}", url, e))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        return Err(format!("GET {} -> HTTP {} {}", url, status, text.chars().take(300).collect::<String>()));
+    }
+    let path = std::env::temp_dir().join(format!("external-restore-{}.tmp", util::random_hex(16)));
+    let mut file = tokio::fs::File::create(&path).await.map_err(|e| format!("{}", e))?;
+    let mut stream = resp.bytes_stream();
+    let mut size = 0i64;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| format!("download body failed: {}", e))?;
+        file.write_all(&chunk).await.map_err(|e| format!("{}", e))?;
+        size += chunk.len() as i64;
+    }
+    file.flush().await.map_err(|e| format!("{}", e))?;
+    let md5 = {
+        use tokio::io::AsyncReadExt;
+        let mut f = tokio::fs::File::open(&path).await.map_err(|e| format!("{}", e))?;
+        let mut hasher = Md5::new();
+        let mut buf = vec![0u8; 256 * 1024];
+        loop {
+            let n = f.read(&mut buf).await.map_err(|e| format!("{}", e))?;
+            if n == 0 { break; }
+            hasher.update(&buf[..n]);
+        }
+        hex::encode(hasher.finalize())
+    };
+    Ok((path, size, md5))
+}
+
+pub async fn external_backup_restore(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Json(req): Json<ExternalRestoreReq>,
+) -> Response {
+    if let Err(r) = admin_or_err(&user) {
+        return r;
+    }
+    let exists = match state.get_bucket(&req.bucket).await {
+        Ok(Some(_)) => true,
+        Ok(None) => return err(StatusCode::BAD_REQUEST, "target bucket does not exist"),
+        Err(e) => return api::db_err(e),
+    };
+    if !exists {
+        return err(StatusCode::BAD_REQUEST, "target bucket does not exist");
+    }
+    let row = match sqlx::query(
+        "SELECT etag,size FROM external_backup_manifest WHERE bucket=$1 AND key=$2",
+    )
+    .bind(&req.bucket)
+    .bind(&req.key)
+    .fetch_optional(&state.db)
+    .await
+    {
+        Ok(Some(r)) => r,
+        Ok(None) => return err(StatusCode::NOT_FOUND, "object not found in external backup manifest"),
+        Err(e) => return api::db_err(e),
+    };
+    let _: (String, i64) = (row.get("etag"), row.get("size"));
+    let endpoint = state.get_setting("external_backup_endpoint").await.unwrap_or_default();
+    let bucket = state.get_setting("external_backup_bucket").await.unwrap_or_default();
+    let access_key = state.get_setting("external_backup_access_key").await.unwrap_or_default();
+    let stored_secret = state.get_setting("external_backup_secret").await.unwrap_or_default();
+    if endpoint.is_empty() || bucket.is_empty() || access_key.is_empty() || stored_secret.is_empty() {
+        return err(StatusCode::BAD_REQUEST, "external backup is not configured");
+    }
+    let secret_key = match auth::decrypt_secret(&state.master_key, &stored_secret) {
+        Some(v) => v,
+        None => return err(StatusCode::BAD_REQUEST, "external_backup_secret cannot be decrypted"),
+    };
+    let prefix = state
+        .get_setting("external_backup_prefix")
+        .await
+        .unwrap_or_default()
+        .trim_matches('/')
+        .to_string();
+    let region = state
+        .get_setting("external_backup_region")
+        .await
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "us-east-1".to_string());
+    let object_key = if prefix.is_empty() {
+        format!("{}/{}", req.bucket, req.key)
+    } else {
+        format!("{}/{}/{}", prefix, req.bucket, req.key)
+    };
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(600))
+        .build()
+        .map_err(|e| format!("http client: {}", e));
+    let client = match client {
+        Ok(c) => c,
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &e),
+    };
+    let (tmp, size, md5) = match external_get_to_temp(
+        &client,
+        &endpoint,
+        &bucket,
+        &object_key,
+        &access_key,
+        &secret_key,
+        &region,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => return err(StatusCode::BAD_REQUEST, &e),
+    };
+    let content_type = state
+        .get_object_meta(&req.bucket, &req.key)
+        .await
+        .ok()
+        .flatten()
+        .map(|m| m.content_type)
+        .unwrap_or_else(|| "application/octet-stream".to_string());
+    let meta = match state
+        .finalize_object_ex(
+            &req.bucket,
+            &req.key,
+            &tmp,
+            size,
+            &md5,
+            &content_type,
+            &json!({}),
+            &store::FinalizeOpts::default(),
+        )
+        .await
+    {
+        Ok(m) => m,
+        Err(e) => {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return api::any_err(e);
+        }
+    };
+    state.audit(
+        "external_backup_restore",
+        &format!("{}/{}", req.bucket, req.key),
+        &format!("{} bytes", size),
+    );
+    ok(json!({
+        "bucket": req.bucket,
+        "key": req.key,
+        "size": meta.size,
+        "etag": meta.etag,
+    }))
+}
+
+pub async fn alerts_history(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Query(q): Query<ManifestQuery>,
+) -> Response {
+    if let Err(r) = admin_or_err(&user) {
+        return r;
+    }
+    let limit = q.limit.unwrap_or(100).clamp(1, 500);
+    let offset = q.offset.unwrap_or(0).max(0);
+    let total: i64 = match sqlx::query_scalar("SELECT count(*) FROM alert_events")
+        .fetch_one(&state.db)
+        .await
+    {
+        Ok(v) => v,
+        Err(e) => return api::db_err(e),
+    };
+    match sqlx::query(
+        "SELECT id,kind,bucket,message,payload,created_at FROM alert_events \
+         ORDER BY id DESC LIMIT $1 OFFSET $2",
+    )
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(&state.db)
+    .await
+    {
+        Ok(rows) => ok(json!({
+            "items": rows.iter().map(|r| json!({
+                "id": r.get::<i64,_>("id"),
+                "kind": r.get::<String,_>("kind"),
+                "bucket": r.get::<String,_>("bucket"),
+                "message": r.get::<String,_>("message"),
+                "payload": r.try_get::<Option<Value>,_>("payload").ok().flatten().unwrap_or(Value::Null),
+                "created_at": util::iso8601(r.get("created_at")),
+            })).collect::<Vec<_>>(),
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+        })),
+        Err(e) => api::db_err(e),
+    }
+}
+
+pub async fn alerts_test(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+) -> Response {
+    if let Err(r) = admin_or_err(&user) {
+        return r;
+    }
+    let webhook = state.get_setting("alert_webhook_url").await.unwrap_or_default();
+    if webhook.trim().is_empty() {
+        return err(StatusCode::BAD_REQUEST, "alert_webhook_url is not configured");
+    }
+    let payload = json!({
+        "type": "test",
+        "message": "Vaultine test alert webhook",
+        "time": util::iso8601(Utc::now()),
+    });
+    match AppState::deliver_notification(webhook.trim(), &payload).await {
+        Ok(()) => {
+            state.audit("alert_webhook_test", "system", "");
+            ok(json!({"sent": true}))
+        }
+        Err(e) => err(StatusCode::BAD_REQUEST, &e),
+    }
 }
 
 pub async fn external_backup_run(
@@ -1522,14 +1895,27 @@ pub async fn sse_rotate(
         return r;
     }
     {
-        let rs = rotation_state().lock().unwrap();
+        // Claim the rotation slot atomically before any await so two
+        // concurrent requests can never derive/overwrite the same key version.
+        let mut rs = rotation_state().lock().unwrap();
         if rs.rotating {
             return err(StatusCode::CONFLICT, "SSE key rotation already in progress");
         }
+        *rs = RotationState {
+            rotating: true,
+            started_at: Some(Utc::now()),
+            ..Default::default()
+        };
     }
+    let cancel_claim = || {
+        rotation_state().lock().unwrap().rotating = false;
+    };
     let (current_key, current_version) = match state.ensure_sse_key_versioned().await {
         Ok(v) => v,
-        Err(e) => return api::any_err(e),
+        Err(e) => {
+            cancel_claim();
+            return api::any_err(e);
+        }
     };
     let new_version = current_version + 1;
     let new_key_hex = util::random_hex(32);
@@ -1546,6 +1932,7 @@ pub async fn sse_rotate(
         ("sse_key_version", new_version.to_string()),
     ] {
         if let Err(e) = state.set_setting(k, &v).await {
+            cancel_claim();
             return api::db_err(e);
         }
     }
@@ -1921,7 +2308,7 @@ async fn run_batch_job(state: AppState, job_id: i64, req: BatchJobReq, target_bu
                     if meta.is_glacier_locked() {
                         return Err("object is in GLACIER and not restored".to_string());
                     }
-                    let (tmp, size, _md5) = state
+                    let (tmp, size, md5) = state
                         .copy_object_to_temp(&meta)
                         .await
                         .map_err(|e| format!("{}", e))?;
@@ -1938,7 +2325,7 @@ async fn run_batch_job(state: AppState, job_id: i64, req: BatchJobReq, target_bu
                             &dest_key,
                             &tmp,
                             size,
-                            &meta.etag,
+                            &md5,
                             &meta.content_type,
                             &meta.metadata,
                             &opts,
@@ -2050,6 +2437,7 @@ async fn run_batch_job(state: AppState, job_id: i64, req: BatchJobReq, target_bu
 #[derive(Deserialize)]
 pub struct BatchListQuery {
     limit: Option<i64>,
+    offset: Option<i64>,
 }
 
 pub async fn batch_list(
@@ -2058,17 +2446,33 @@ pub async fn batch_list(
     Query(q): Query<BatchListQuery>,
 ) -> Response {
     let limit = q.limit.unwrap_or(50).clamp(1, 200);
+    let offset = q.offset.unwrap_or(0).max(0);
+    let total: i64 = match sqlx::query_scalar(
+        "SELECT count(*) FROM batch_jobs WHERE $1 OR created_by=$2",
+    )
+    .bind(user.is_admin())
+    .bind(&user.username)
+    .fetch_one(&state.db)
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => return api::db_err(e),
+    };
     match sqlx::query(
-        "SELECT * FROM batch_jobs WHERE ($1 OR created_by=$2) ORDER BY id DESC LIMIT $3",
+        "SELECT * FROM batch_jobs WHERE ($1 OR created_by=$2) ORDER BY id DESC LIMIT $3 OFFSET $4",
     )
     .bind(user.is_admin())
     .bind(&user.username)
     .bind(limit)
+    .bind(offset)
     .fetch_all(&state.db)
     .await
     {
         Ok(rows) => ok(json!({
             "items": rows.iter().map(batch_job_json).collect::<Vec<_>>(),
+            "total": total,
+            "limit": limit,
+            "offset": offset,
         })),
         Err(e) => api::db_err(e),
     }
@@ -2156,6 +2560,7 @@ fn notification_row_json(r: &sqlx::postgres::PgRow) -> Value {
 pub struct NotificationQueueQuery {
     status: Option<String>,
     limit: Option<i64>,
+    offset: Option<i64>,
 }
 
 pub async fn notification_queue_list(
@@ -2167,18 +2572,33 @@ pub async fn notification_queue_list(
         return r;
     }
     let limit = q.limit.unwrap_or(100).clamp(1, 500);
+    let offset = q.offset.unwrap_or(0).max(0);
     let status = q.status.filter(|s| !s.is_empty());
+    let total: i64 = match sqlx::query_scalar(
+        "SELECT count(*) FROM notification_queue WHERE ($1::text IS NULL OR status=$1)",
+    )
+    .bind(&status)
+    .fetch_one(&state.db)
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => return api::db_err(e),
+    };
     match sqlx::query(
         "SELECT * FROM notification_queue \
-         WHERE ($1::text IS NULL OR status=$1) ORDER BY id DESC LIMIT $2",
+         WHERE ($1::text IS NULL OR status=$1) ORDER BY id DESC LIMIT $2 OFFSET $3",
     )
     .bind(&status)
     .bind(limit)
+    .bind(offset)
     .fetch_all(&state.db)
     .await
     {
         Ok(rows) => ok(json!({
             "items": rows.iter().map(notification_row_json).collect::<Vec<_>>(),
+            "total": total,
+            "limit": limit,
+            "offset": offset,
         })),
         Err(e) => api::db_err(e),
     }
@@ -2368,6 +2788,7 @@ pub async fn health_detail(
 pub struct LogsQuery {
     level: Option<String>,
     limit: Option<usize>,
+    offset: Option<usize>,
 }
 
 pub async fn logs_list(
@@ -2388,15 +2809,26 @@ pub async fn logs_list(
         }
     }
     let limit = q.limit.unwrap_or(200).clamp(1, 2000);
-    let (items, total) = store::log_snapshot(level.as_deref(), limit);
+    let offset = q.offset.unwrap_or(0);
+    let (items, total, total_buffered) =
+        store::log_snapshot_page(level.as_deref(), limit, offset);
+    let file = store::log_file_path();
     ok(json!({
         "items": items.iter().map(|(time, level, message)| json!({
             "time": util::iso8601(*time),
             "level": level,
             "message": message,
         })).collect::<Vec<_>>(),
-        "total_buffered": total,
-        "note": "内存环形缓冲（上限 2000 条），重启即丢失；持久历史见审计日志",
+        "total": total,
+        "total_buffered": total_buffered,
+        "limit": limit,
+        "offset": offset,
+        "file": file,
+        "note": if file.is_some() {
+            "内存环形缓冲（上限 2000 条）+ 持久化日志文件（10MB 轮转）；持久历史另见审计日志"
+        } else {
+            "内存环形缓冲（上限 2000 条），重启即丢失；持久历史见审计日志"
+        },
     }))
 }
 
@@ -2501,7 +2933,29 @@ pub async fn metrics(State(state): State<AppState>) -> Response {
         ),
         None => (0, 0, 0),
     };
-    let body = format!(
+    let (duration_us, duration_count) = store::request_duration();
+    let extras = sqlx::query(
+        "SELECT (SELECT count(*) FROM multipart_uploads) AS uploads, \
+                (SELECT count(*) FROM access_keys) AS keys",
+    )
+    .fetch_one(&state.db)
+    .await
+    .ok();
+    let (uploads, keys) = match &extras {
+        Some(r) => (r.get::<i64, _>("uploads"), r.get::<i64, _>("keys")),
+        None => (0, 0),
+    };
+    let bucket_rows = sqlx::query(
+        "SELECT b.name, count(o.key) FILTER (WHERE NOT o.is_delete_marker) AS objects, \
+                coalesce(sum(o.size) FILTER (WHERE NOT o.is_delete_marker),0)::bigint AS bytes \
+         FROM buckets b LEFT JOIN objects o ON o.bucket=b.name \
+         GROUP BY b.name ORDER BY b.name",
+    )
+    .fetch_all(&state.db)
+    .await
+    .unwrap_or_default();
+    let label = |v: &str| v.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n");
+    let mut body = format!(
         "# HELP vaultine_buckets Number of buckets\n\
          # TYPE vaultine_buckets gauge\n\
          vaultine_buckets {}\n\
@@ -2514,19 +2968,65 @@ pub async fn metrics(State(state): State<AppState>) -> Response {
          # HELP vaultine_requests_total HTTP requests served since start\n\
          # TYPE vaultine_requests_total counter\n\
          vaultine_requests_total {}\n\
+         # HELP vaultine_http_errors_total HTTP 5xx responses since start\n\
+         # TYPE vaultine_http_errors_total counter\n\
+         vaultine_http_errors_total {}\n\
+         # HELP vaultine_http_request_duration_seconds_sum Total HTTP request duration\n\
+         # TYPE vaultine_http_request_duration_seconds_sum counter\n\
+         vaultine_http_request_duration_seconds_sum {:.6}\n\
+         # HELP vaultine_http_request_duration_seconds_count HTTP request duration observations\n\
+         # TYPE vaultine_http_request_duration_seconds_count counter\n\
+         vaultine_http_request_duration_seconds_count {}\n\
          # HELP vaultine_uptime_seconds Process uptime in seconds\n\
          # TYPE vaultine_uptime_seconds gauge\n\
          vaultine_uptime_seconds {}\n\
          # HELP vaultine_db_up PostgreSQL reachable (1) or not (0)\n\
          # TYPE vaultine_db_up gauge\n\
-         vaultine_db_up {}\n",
+         vaultine_db_up {}\n\
+         # HELP vaultine_multipart_uploads Incomplete multipart uploads\n\
+         # TYPE vaultine_multipart_uploads gauge\n\
+         vaultine_multipart_uploads {}\n\
+         # HELP vaultine_access_keys Access keys\n\
+         # TYPE vaultine_access_keys gauge\n\
+         vaultine_access_keys {}\n",
         buckets,
         objects,
         total_bytes,
         store::request_count(),
+        store::request_error_count(),
+        duration_us as f64 / 1_000_000.0,
+        duration_count,
         store::uptime_secs(),
         if counts.is_some() { 1 } else { 0 },
+        uploads,
+        keys,
     );
+    if !bucket_rows.is_empty() {
+        body.push_str(
+            "# HELP vaultine_bucket_objects Live objects per bucket\n\
+             # TYPE vaultine_bucket_objects gauge\n",
+        );
+        for r in &bucket_rows {
+            let name: String = r.get("name");
+            body.push_str(&format!(
+                "vaultine_bucket_objects{{bucket=\"{}\"}} {}\n",
+                label(&name),
+                r.get::<i64, _>("objects")
+            ));
+        }
+        body.push_str(
+            "# HELP vaultine_bucket_bytes Live bytes per bucket\n\
+             # TYPE vaultine_bucket_bytes gauge\n",
+        );
+        for r in &bucket_rows {
+            let name: String = r.get("name");
+            body.push_str(&format!(
+                "vaultine_bucket_bytes{{bucket=\"{}\"}} {}\n",
+                label(&name),
+                r.get::<i64, _>("bytes")
+            ));
+        }
+    }
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")
@@ -2538,6 +3038,15 @@ pub async fn metrics(State(state): State<AppState>) -> Response {
 
 pub async fn hourly_maintenance(state: &AppState) {
     recycle_cleanup(state).await;
+    let audit_days = state.setting_i64("audit_retention_days", 0).await;
+    if audit_days > 0 {
+        let _ = sqlx::query(
+            "DELETE FROM audit_log WHERE created_at < now() - make_interval(days => $1::int)",
+        )
+        .bind(audit_days.clamp(1, 3650) as i32)
+        .execute(&state.db)
+        .await;
+    }
     let integrity_interval = state.setting_i64("integrity_interval_hours", 0).await;
     if integrity_interval > 0 {
         let last = state.setting_i64("integrity_last_run_at", 0).await;

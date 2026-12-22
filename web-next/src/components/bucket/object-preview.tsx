@@ -1,7 +1,8 @@
 import * as React from "react"
 import { toast } from "sonner"
 import { DownloadIcon, FileIcon, Loader2Icon } from "lucide-react"
-import { FileIconBadge } from "@/components/common/file-icon"
+
+import { FileIconBadge } from "@/components/design"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { ScrollArea } from "@/components/ui/scroll-area"
@@ -37,8 +38,6 @@ export function ObjectPreview({
   const [size, setSize] = React.useState(0)
   const [loading, setLoading] = React.useState(false)
   const [error, setError] = React.useState<string | null>(null)
-  // 图片/视频的 object URL：只在替换或卸载时回收，关闭弹层时保留到退场动画结束，
-  // 否则图片会在淡出途中变成裂图（看起来闪一下）。
   const objectUrlRef = React.useRef<string | null>(null)
 
   const releaseObjectUrl = React.useCallback(() => {
@@ -109,14 +108,14 @@ export function ObjectPreview({
           </div>
         </DialogHeader>
 
-        <div className="flex min-h-[320px] max-h-[64vh] items-center justify-center overflow-hidden rounded-xl bg-muted/40">
+        <div className="flex max-h-[64vh] min-h-[320px] items-center justify-center overflow-hidden rounded-xl bg-[var(--surface-2)]">
           {loading ? (
-            <div className="flex flex-col items-center gap-3 text-muted-foreground">
+            <div className="flex flex-col items-center gap-3 text-[var(--ink-3)]">
               <Loader2Icon className="size-6 animate-spin" />
-              <span className="text-sm">正在载入预览…</span>
+              <span className="text-[12px]">正在载入预览…</span>
             </div>
           ) : error ? (
-            <p className="px-6 text-center text-sm text-destructive">{error}</p>
+            <p className="px-6 text-center text-[12px] text-[var(--rose)]">{error}</p>
           ) : kind === "image" && url ? (
             <img src={url} alt={objectKey ?? ""} className="max-h-[64vh] w-auto object-contain" />
           ) : kind === "video" && url ? (
@@ -127,12 +126,12 @@ export function ObjectPreview({
             <iframe src={url} title={objectKey ?? "pdf"} className="h-[64vh] w-full" />
           ) : kind === "text" && text != null ? (
             <ScrollArea className="h-[64vh] w-full">
-              <pre className="p-4 font-mono text-xs leading-relaxed whitespace-pre-wrap break-all">{text}</pre>
+              <pre className="p-4 font-mono text-[11px] leading-relaxed break-all whitespace-pre-wrap">{text}</pre>
             </ScrollArea>
           ) : (
-            <div className="flex flex-col items-center gap-3 py-12 text-muted-foreground">
+            <div className="flex flex-col items-center gap-3 py-12 text-[var(--ink-3)]">
               <FileIcon className="size-10 opacity-40" />
-              <p className="text-sm">该类型不支持在线预览</p>
+              <p className="text-[12px]">该类型不支持在线预览</p>
             </div>
           )}
         </div>
@@ -142,11 +141,7 @@ export function ObjectPreview({
             关闭
           </Button>
           {objectKey ? (
-            <Button
-              onClick={() =>
-                void bucketApi.download(bucket, objectKey).catch((e) => toast.error(e.message))
-              }
-            >
+            <Button onClick={() => void bucketApi.download(bucket, objectKey).catch((e) => toast.error(e.message))}>
               <DownloadIcon className="size-4" />
               下载
             </Button>

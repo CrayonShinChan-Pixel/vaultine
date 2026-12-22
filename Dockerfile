@@ -5,9 +5,9 @@
 # ---- frontend ----
 FROM node:22-alpine AS web
 WORKDIR /web
-COPY web/package.json web/package-lock.json ./
+COPY web-next/package.json web-next/package-lock.json ./
 RUN npm ci
-COPY web/ ./
+COPY web-next/ ./
 RUN npm run build
 
 # ---- backend ----
@@ -32,16 +32,16 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --home /app --shell /usr/sbin/nologin vaultine \
-    && mkdir -p /app/web/dist /data \
+    && mkdir -p /app/web-next/dist /data \
     && chown -R vaultine:vaultine /app /data
 COPY --from=build /src/target/release/object-store /app/object-store
-COPY --from=web /web/dist/ /app/web/dist/
+COPY --from=web /web/dist/ /app/web-next/dist/
 USER vaultine
 WORKDIR /app
 ENV HOST=0.0.0.0 \
     PORT=9000 \
     DATA_DIR=/data \
-    DIST_DIR=/app/web/dist
+    DIST_DIR=/app/web-next/dist
 # DATABASE_URL / REDIS_URL / MASTER_KEY come from compose or the operator.
 VOLUME ["/data"]
 EXPOSE 9000

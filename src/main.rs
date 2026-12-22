@@ -41,7 +41,7 @@ impl Config {
             redis_url: std::env::var("REDIS_URL").ok().filter(|s| !s.is_empty()),
             data_dir: PathBuf::from(std::env::var("DATA_DIR").unwrap_or_else(|_| "data".to_string())),
             dist_dir: PathBuf::from(
-                std::env::var("DIST_DIR").unwrap_or_else(|_| "web/dist".to_string()),
+                std::env::var("DIST_DIR").unwrap_or_else(|_| "web-next/dist".to_string()),
             ),
             master_key_env: std::env::var("MASTER_KEY").ok().filter(|s| !s.is_empty()),
         }
@@ -226,8 +226,12 @@ CREATE TABLE IF NOT EXISTS usage_bucket_snapshots(
 CREATE INDEX IF NOT EXISTS idx_usage_bucket_snapshots ON usage_bucket_snapshots(bucket, created_at);
 CREATE TABLE IF NOT EXISTS oidc_states(
     state TEXT PRIMARY KEY,
+    nonce TEXT,
+    code_verifier TEXT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+ALTER TABLE oidc_states ADD COLUMN IF NOT EXISTS nonce TEXT;
+ALTER TABLE oidc_states ADD COLUMN IF NOT EXISTS code_verifier TEXT;
 
 -- ===== v5 migration (idempotent): image/edit/recycle/integrity/external
 -- backup/zip-restore/SSE rotation/batch/replication-status/notification
@@ -282,6 +286,27 @@ CREATE TABLE IF NOT EXISTS notification_queue(
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_notification_queue_due ON notification_queue(status, next_retry_at);
+
+-- ===== v6 migration (idempotent): sessions/2FA/access-key governance/
+-- LDAP/alerts history/audit retention =====
+ALTER TABLE admin_users ADD COLUMN IF NOT EXISTS totp_recovery_codes JSONB;
+ALTER TABLE admin_users ADD COLUMN IF NOT EXISTS totp_last_step BIGINT;
+ALTER TABLE admin_users ADD COLUMN IF NOT EXISTS ldap_dn TEXT;
+ALTER TABLE admin_users ADD COLUMN IF NOT EXISTS ldap_mail TEXT;
+ALTER TABLE access_keys ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;
+ALTER TABLE access_keys ADD COLUMN IF NOT EXISTS ip_allowlist TEXT;
+ALTER TABLE access_keys ADD COLUMN IF NOT EXISTS request_count BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS ip TEXT NOT NULL DEFAULT '';
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS user_agent TEXT NOT NULL DEFAULT '';
+CREATE TABLE IF NOT EXISTS alert_events(
+    id BIGSERIAL PRIMARY KEY,
+    kind TEXT NOT NULL,
+    bucket TEXT NOT NULL DEFAULT '',
+    message TEXT NOT NULL,
+    payload JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_alert_events_created ON alert_events(created_at DESC, id DESC);
 "#;
 
 const BACKFILL: &str = r#"
@@ -379,10 +404,33 @@ async fn health() -> Response {
     Json(serde_json::json!({"status": "ok"})).into_response()
 }
 
-/// Prometheus request counter (GET /metrics reads it).
+/// Prometheus request metrics (GET /metrics reads them).
 async fn count_requests(req: Request, next: Next) -> Response {
-    store::inc_request_count();
-    next.run(req).await
+    let started = std::time::Instant::now();
+    let resp = next.run(req).await;
+    store::record_request(started.elapsed(), resp.status().as_u16());
+    resp
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
+    store::log_line("info", "shutdown signal received, draining HTTP server");
 }
 
 /// Fallback dispatch: /api (unknown) > static files > S3.
@@ -630,6 +678,11 @@ async fn main() {
         k
     });
 
+    let log_file = std::env::var("LOG_FILE")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "logs/app.log".to_string());
+    store::init_log_file(std::path::Path::new(&log_file));
     let state = AppState {
         db,
         redis,
@@ -792,6 +845,15 @@ async fn main() {
             get(api::list_access_keys).post(api::create_access_key),
         )
         .route("/api/access-keys/{id}", delete(api::delete_access_key))
+        .route("/api/access-keys/{id}/rotate", post(api::rotate_access_key))
+        .route("/api/auth/sessions", get(api::list_sessions))
+        .route("/api/auth/sessions/{id}", delete(api::revoke_session))
+        .route("/api/auth/totp/recovery-codes", post(api::totp_regenerate_recovery_codes))
+        .route("/api/admin/alerts/history", get(extra::alerts_history))
+        .route("/api/admin/alerts/test", post(extra::alerts_test))
+        .route("/api/admin/backup/external/manifest", get(extra::external_backup_manifest))
+        .route("/api/admin/backup/external/restore", post(extra::external_backup_restore))
+        .route("/api/admin/audit/export.json", get(api::export_audit_json))
         .route("/api/auth/totp", get(api::totp_status))
         .route("/api/auth/totp/setup", post(api::totp_setup))
         .route("/api/auth/totp/enable", post(api::totp_enable))
@@ -895,6 +957,7 @@ async fn main() {
         .route("/api/auth/oidc/config", get(api::oidc_config))
         .route("/api/auth/oidc/login", get(api::oidc_login))
         .route("/api/auth/oidc/callback", get(api::oidc_callback))
+        .route("/api/auth/oidc/logout", get(api::oidc_logout))
         .route("/website/{bucket}", get(api::website_serve))
         .route("/website/{bucket}/", get(api::website_serve))
         .route("/website/{bucket}/{*path}", get(api::website_serve))
@@ -919,7 +982,9 @@ async fn main() {
         listener,
         app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
+    .with_graceful_shutdown(shutdown_signal())
     .await
     .expect("serve");
+    store::log_line("info", "server stopped");
 }
 

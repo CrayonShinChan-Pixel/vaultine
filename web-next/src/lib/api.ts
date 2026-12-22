@@ -63,6 +63,11 @@ export interface ObjectList {
   prefix: string
   folders: FolderItem[]
   objects: ObjectItem[]
+  total?: number
+  folder_count?: number
+  object_count?: number
+  limit?: number
+  offset?: number
 }
 
 export interface ObjectDetail {
@@ -99,6 +104,7 @@ export interface LifecycleRule {
   expire_date?: string | null
   abort_multipart_days: number
   noncurrent_expire_days: number
+  transition_days?: number
   tag_key?: string | null
   tag_value?: string | null
 }
@@ -136,6 +142,9 @@ export interface AccessKey {
   description: string
   created_at: string
   last_used_at: string | null
+  expires_at?: string | null
+  ip_allowlist?: string | null
+  request_count?: number
   permission?: KeyPermission
   buckets?: string[] | null
   owner?: string
@@ -231,6 +240,39 @@ export interface PresignResult {
   id: number
 }
 
+export interface LoginSession {
+  id: string
+  created_at: string
+  expires_at: string
+  ip: string
+  user_agent: string
+  current: boolean
+}
+
+export interface AlertEvent {
+  id: number
+  kind: string
+  bucket: string
+  message: string
+  payload?: unknown
+  created_at: string
+}
+
+export interface ExternalBackupItem {
+  bucket: string
+  key: string
+  etag: string
+  size: number
+  backed_at: string
+}
+
+export interface SelectResult {
+  columns: string[]
+  rows: unknown[][]
+  row_count: number
+  truncated: boolean
+}
+
 export interface MultipartUpload {
   upload_id: string
   key: string
@@ -272,13 +314,6 @@ export interface FolderOpResult {
   errors: unknown[]
 }
 
-export interface SelectResult {
-  columns: string[]
-  rows: unknown[][]
-  row_count: number
-  truncated: boolean
-}
-
 export interface ObjectContent {
   content: string
   size: number
@@ -318,6 +353,13 @@ export interface SystemSettings {
   oidc_client_id: string
   oidc_has_secret: boolean
   oidc_redirect_uri: string
+  oidc_admin_group: string
+  ldap_url: string
+  ldap_base_dn: string
+  ldap_bind_dn: string
+  ldap_has_password: boolean
+  ldap_user_attr: string
+  audit_retention_days: number
   upload_rate_mbps: number
   download_rate_mbps: number
   recycle_retention_days: number
@@ -477,7 +519,6 @@ function qs(params: Record<string, string | number | undefined | null>): string 
   return s ? `?${s}` : ""
 }
 
-/** 带鉴权头的 fetch，返回原始 Response。 */
 async function authFetch(path: string, init: RequestInit = {}): Promise<Response> {
   const token = getToken()
   let resp: Response
@@ -523,7 +564,6 @@ export function saveBlob(blob: Blob, filename: string) {
   window.setTimeout(() => URL.revokeObjectURL(url), 10_000)
 }
 
-/** XHR 上传（可拿进度），解析统一信封。 */
 function xhrJson<T>(
   method: string,
   path: string,
@@ -587,10 +627,18 @@ export const auth = {
     }),
   totpStatus: () => api<{ enabled: boolean }>("/api/auth/totp"),
   totpSetup: () => api<{ secret: string; otpauth_url: string }>("/api/auth/totp/setup", { method: "POST" }),
-  totpEnable: (code: string) => api<{ enabled: boolean }>("/api/auth/totp/enable", { method: "POST", body: { code } }),
+  totpEnable: (code: string) =>
+    api<{ enabled: boolean; recovery_codes?: string[] }>("/api/auth/totp/enable", { method: "POST", body: { code } }),
   totpDisable: (password: string, code: string) =>
     api<{ enabled: boolean }>("/api/auth/totp/disable", { method: "POST", body: { password, code } }),
+  totpRecoveryCodes: (password: string, code: string) =>
+    api<{ recovery_codes: string[] }>("/api/auth/totp/recovery-codes", { method: "POST", body: { password, code } }),
   oidcConfig: () => api<{ enabled: boolean }>("/api/auth/oidc/config"),
+  oidcLogout: () => api<Record<string, never>>("/api/auth/oidc/logout"),
+  sessions: (limit = 20, offset = 0) =>
+    api<Paged<LoginSession>>(`/api/auth/sessions${qs({ limit, offset })}`),
+  revokeSession: (id: string) =>
+    api<Record<string, never>>(`/api/auth/sessions/${encodeURIComponent(id)}`, { method: "DELETE" }),
 }
 
 /* ───────────────────────── 概览 / 统计 ───────────────────────── */
@@ -606,11 +654,13 @@ export const stats = {
 
 export const buckets = {
   list: () => api<Bucket[]>("/api/buckets"),
+  page: (limit = 12, offset = 0, search = "") =>
+    api<Paged<Bucket>>(`/api/buckets${qs({ limit, offset, search })}`),
   create: (name: string) => api<{ name: string }>("/api/buckets", { method: "POST", body: { name } }),
   remove: (name: string) => api<Record<string, never>>(bucketPath(name), { method: "DELETE" }),
 
-  objects: (name: string, prefix = "", search = "") =>
-    api<ObjectList>(`${bucketPath(name)}/objects${qs({ prefix, search })}`),
+  objects: (name: string, prefix = "", search = "", limit?: number, offset?: number) =>
+    api<ObjectList>(`${bucketPath(name)}/objects${qs({ prefix, search, limit, offset })}`),
   createFolder: (name: string, prefix: string) =>
     api<Record<string, never>>(`${bucketPath(name)}/folders`, { method: "POST", body: { prefix } }),
   deleteFolder: (name: string, prefix: string) =>
@@ -669,21 +719,20 @@ export const buckets = {
   setConfig: (name: string, body: Partial<BucketConfig>) =>
     api<BucketConfig>(`${bucketPath(name)}/config`, { method: "PUT", body }),
 
-  versions: async (name: string, key: string, limit = 100, offset = 0) => {
-    // 后端：带 limit 时返回 { items, total, limit, offset }，不带时返回纯数组
-    const data = await api<ObjectVersion[] | Paged<ObjectVersion>>(
-      `${bucketPath(name)}/versions${qs({ key, limit, offset })}`,
-    )
-    return Array.isArray(data) ? data : (data?.items ?? [])
-  },
+  versions: (name: string, key: string, limit = 20, offset = 0) =>
+    api<Paged<ObjectVersion>>(`${bucketPath(name)}/versions${qs({ key, limit, offset })}`),
   restoreVersion: (name: string, key: string, version_id: string) =>
     api<UploadResult>(`${bucketPath(name)}/versions/restore`, { method: "POST", body: { key, version_id } }),
   deleteVersion: (name: string, key: string, version_id: string) =>
     api<Record<string, never>>(`${bucketPath(name)}/versions${qs({ key, version_id })}`, { method: "DELETE" }),
 
-  tags: (name: string, key: string) => api<{ key: string; tags: Record<string, string> }>(`${bucketPath(name)}/tags${qs({ key })}`),
+  tags: (name: string, key: string) =>
+    api<{ key: string; tags: Record<string, string> }>(`${bucketPath(name)}/tags${qs({ key })}`),
   setTags: (name: string, key: string, tags: Record<string, string>) =>
-    api<{ key: string; tags: Record<string, string> }>(`${bucketPath(name)}/tags`, { method: "PUT", body: { key, tags } }),
+    api<{ key: string; tags: Record<string, string> }>(`${bucketPath(name)}/tags`, {
+      method: "PUT",
+      body: { key, tags },
+    }),
 
   acl: (name: string, key: string) => api<{ key: string; acl: string }>(`${bucketPath(name)}/acl${qs({ key })}`),
   setAcl: (name: string, key: string, acl: string) =>
@@ -703,7 +752,8 @@ export const buckets = {
   presign: (name: string, key: string, expires_secs: number) =>
     api<PresignResult>(`${bucketPath(name)}/presign`, { method: "POST", body: { key, expires_secs } }),
 
-  content: (name: string, key: string) => api<ObjectContent>(`${bucketPath(name)}/content${qs({ key })}`),
+  content: (name: string, key: string) =>
+    api<ObjectContent>(`${bucketPath(name)}/content${qs({ key })}`),
   saveContent: (name: string, key: string, content: string) =>
     api<{ key: string; size: number; etag: string; version_id?: string | null }>(
       `${bucketPath(name)}/content${qs({ key })}`,
@@ -714,7 +764,49 @@ export const buckets = {
     api<SelectResult>(`${bucketPath(name)}/select`, { method: "POST", body: { key, sql } }),
   runInventory: (name: string) => api<unknown>(`${bucketPath(name)}/inventory/run`, { method: "POST" }),
 
-  multipartUploads: (name: string) => api<MultipartUpload[]>(`${bucketPath(name)}/multipart`),
+  multipartUploads: (name: string, limit = 20, offset = 0) =>
+    api<Paged<MultipartUpload>>(`${bucketPath(name)}/multipart${qs({ limit, offset })}`),
+  abortMultipart: (name: string, uploadId: string) =>
+    api<Record<string, never>>(`${bucketPath(name)}/multipart/${encodeURIComponent(uploadId)}`, {
+      method: "DELETE",
+    }),
+  imageTransform: (
+    name: string,
+    body: {
+      key: string
+      op: "crop" | "compress" | "resize"
+      x?: number
+      y?: number
+      width?: number
+      height?: number
+      quality?: number
+      output_key?: string
+      overwrite?: boolean
+    },
+  ) =>
+    api<{ key: string; etag: string; size: number; width?: number; height?: number }>(
+      `${bucketPath(name)}/image-transform`,
+      { method: "POST", body },
+    ),
+  restoreZip: async (name: string, file: File, conflict: "skip" | "overwrite" = "skip") => {
+    const form = new FormData()
+    form.append("file", file)
+    form.append("conflict", conflict)
+    return xhrJson<{ restored: number; skipped: number; errors: unknown[]; total: number }>(
+      "POST",
+      `${bucketPath(name)}/restore-zip`,
+      form,
+      null,
+    )
+  },
+  restoreFromObject: (
+    name: string,
+    body: { source_bucket: string; source_key: string; conflict?: "skip" | "overwrite" },
+  ) =>
+    api<{ restored: number; skipped: number; errors: unknown[]; total: number }>(
+      `${bucketPath(name)}/restore-from-object`,
+      { method: "POST", body },
+    ),
 
   previewBlob: (name: string, key: string) => fetchBlob(`${bucketPath(name)}/preview${qs({ key })}`),
   thumbnailBlob: (name: string, key: string, w = 96) =>
@@ -734,16 +826,25 @@ export const buckets = {
 /* ───────────────────────── Access Key ───────────────────────── */
 
 export const accessKeys = {
-  list: () => api<AccessKey[]>("/api/access-keys"),
-  create: (body: { description: string; permission: KeyPermission; buckets: string[] | null }) =>
-    api<CreatedAccessKey>("/api/access-keys", { method: "POST", body }),
+  list: (limit = 20, offset = 0) =>
+    api<Paged<AccessKey>>(`/api/access-keys${qs({ limit, offset })}`),
+  create: (body: {
+    description: string
+    permission: KeyPermission
+    buckets: string[] | null
+    expires_at?: string
+    ip_allowlist?: string
+  }) => api<CreatedAccessKey>("/api/access-keys", { method: "POST", body }),
+  rotate: (id: number) =>
+    api<{ id: number; secret_key: string }>(`/api/access-keys/${id}/rotate`, { method: "POST" }),
   remove: (id: number) => api<Record<string, never>>(`/api/access-keys/${id}`, { method: "DELETE" }),
 }
 
 /* ───────────────────────── 用户 ───────────────────────── */
 
 export const users = {
-  list: () => api<ManagedUser[]>("/api/users"),
+  list: (limit = 20, offset = 0) =>
+    api<Paged<ManagedUser>>(`/api/users${qs({ limit, offset })}`),
   create: (body: { username: string; password: string; role: Role }) =>
     api<{ id: number; username: string; role: Role }>("/api/users", { method: "POST", body }),
   patch: (id: number, body: { role?: Role; disabled?: boolean }) =>
@@ -775,7 +876,8 @@ export interface SearchQuery {
 }
 
 export const search = {
-  objects: (q: SearchQuery) => api<Paged<SearchItem>>(`/api/search${qs(q as Record<string, string | number>)}`),
+  objects: (q: SearchQuery) =>
+    api<Paged<SearchItem>>(`/api/search${qs(q as Record<string, string | number>)}`),
 }
 
 export const recycle = {
@@ -796,7 +898,8 @@ export const shares = {
 /* ───────────────────────── 批量任务 / 迁移 ───────────────────────── */
 
 export const batchJobs = {
-  list: (limit = 20) => api<{ items: BatchJob[] }>(`/api/batch-jobs${qs({ limit })}`),
+  list: (limit = 20, offset = 0) =>
+    api<Paged<BatchJob>>(`/api/batch-jobs${qs({ limit, offset })}`),
   create: (body: {
     kind: "copy" | "tag" | "restore"
     bucket: string
@@ -805,14 +908,22 @@ export const batchJobs = {
     target_prefix?: string
     tags?: Record<string, string>
     restore_days?: number
-  }) => api<{ id: number; kind: string; status: string; total: number; done: number }>("/api/batch-jobs", { method: "POST", body }),
+  }) =>
+    api<{ id: number; kind: string; status: string; total: number; done: number }>("/api/batch-jobs", {
+      method: "POST",
+      body,
+    }),
   get: (id: number) => api<BatchJob>(`/api/batch-jobs/${id}`),
 }
 
 export const migrations = {
-  list: () => api<{ items: MigrateJob[] }>("/api/admin/migrate"),
+  list: (limit = 20, offset = 0) =>
+    api<Paged<MigrateJob>>(`/api/admin/migrate${qs({ limit, offset })}`),
   create: (source: string, target: string, include_versions = false) =>
-    api<{ job_id: number }>("/api/admin/migrate", { method: "POST", body: { source, target, include_versions } }),
+    api<{ job_id: number }>("/api/admin/migrate", {
+      method: "POST",
+      body: { source, target, include_versions },
+    }),
   get: (id: number) => api<MigrateJob>(`/api/admin/migrate/${id}`),
 }
 
@@ -829,35 +940,75 @@ export const admin = {
     const blob = await fetchBlob("/api/admin/audit/export.csv")
     saveBlob(blob, "audit-log.csv")
   },
+  auditExportJson: async () => {
+    const blob = await fetchBlob("/api/admin/audit/export.json")
+    saveBlob(blob, "audit-log.json")
+  },
   exportConfig: async () => {
     const blob = await fetchBlob("/api/admin/export")
     saveBlob(blob, "vaultine-config.json")
   },
 
   health: () => api<HealthDetail>("/api/admin/health-detail"),
-  logs: (level?: string, limit = 200) => api<{ items: LogLine[]; total_buffered: number; note: string }>(`/api/admin/logs${qs({ level, limit })}`),
+  logs: (level?: string, limit = 100, offset = 0) =>
+    api<{
+      items: LogLine[]
+      total: number
+      total_buffered: number
+      limit: number
+      offset: number
+      note: string
+    }>(`/api/admin/logs${qs({ level, limit, offset })}`),
   updateCheck: () => api<UpdateCheck>("/api/admin/update-check"),
 
   runLifecycle: () =>
-    api<{ expired_objects: number; aborted_multipart: number; expired_versions: number }>("/api/admin/lifecycle/run", { method: "POST" }),
-  runBackup: () => api<unknown>("/api/admin/backup/run", { method: "POST" }),
-  runExternalBackup: () =>
-    api<{ uploaded: number; skipped: number; errors: unknown; total: number; endpoint: string; bucket: string; prefix: string }>(
-      "/api/admin/backup/external/run",
+    api<{ expired_objects: number; aborted_multipart: number; expired_versions: number }>(
+      "/api/admin/lifecycle/run",
       { method: "POST" },
     ),
+  runBackup: () => api<unknown>("/api/admin/backup/run", { method: "POST" }),
+  runExternalBackup: () =>
+    api<{
+      uploaded: number
+      skipped: number
+      errors: unknown
+      total: number
+      endpoint: string
+      bucket: string
+      prefix: string
+    }>("/api/admin/backup/external/run", { method: "POST" }),
   checkAlerts: () => api<{ disk_pct: number; alerts: unknown }>("/api/admin/alerts/check", { method: "POST" }),
+  alertsHistory: (limit = 20, offset = 0) =>
+    api<Paged<AlertEvent>>(`/api/admin/alerts/history${qs({ limit, offset })}`),
+  testAlert: () => api<{ sent: boolean }>("/api/admin/alerts/test", { method: "POST" }),
+  externalManifest: (limit = 20, offset = 0) =>
+    api<Paged<ExternalBackupItem> & { last_run_at: number; last_report: unknown }>(
+      `/api/admin/backup/external/manifest${qs({ limit, offset })}`,
+    ),
+  restoreExternal: (bucket: string, key: string) =>
+    api<{ bucket: string; key: string; size: number; etag: string }>(
+      "/api/admin/backup/external/restore",
+      { method: "POST", body: { bucket, key } },
+    ),
 
-  integrity: () => api<{ report: IntegrityReport | null; interval_hours: number; last_run_at: number }>("/api/admin/integrity"),
+  integrity: () =>
+    api<{ report: IntegrityReport | null; interval_hours: number; last_run_at: number }>(
+      "/api/admin/integrity",
+    ),
   runIntegrity: (clean_orphans = false) =>
     api<IntegrityReport>("/api/admin/integrity/run", { method: "POST", body: { clean_orphans } }),
 
   sseStatus: () => api<SseStatus>("/api/admin/sse/status"),
-  sseRotate: () => api<{ rotating: boolean; from_version: number; to_version: number; total: number; done: number }>("/api/admin/sse/rotate", { method: "POST" }),
-  sseExportKey: () => api<{ key_hex: string; key_version: number; warning: string }>("/api/admin/sse/export-key"),
+  sseRotate: () =>
+    api<{ rotating: boolean; from_version: number; to_version: number; total: number; done: number }>(
+      "/api/admin/sse/rotate",
+      { method: "POST" },
+    ),
+  sseExportKey: () =>
+    api<{ key_hex: string; key_version: number; warning: string }>("/api/admin/sse/export-key"),
 
-  notificationQueue: (status?: string, limit = 100) =>
-    api<{ items: NotificationItem[] }>(`/api/admin/notification-queue${qs({ status, limit })}`),
+  notificationQueue: (status?: string, limit = 20, offset = 0) =>
+    api<Paged<NotificationItem>>(`/api/admin/notification-queue${qs({ status, limit, offset })}`),
   retryNotification: (id: number) =>
     api<NotificationItem>(`/api/admin/notification-queue/${id}/retry`, { method: "POST" }),
 
@@ -915,7 +1066,7 @@ function saveResumeUploads(list: ResumeRecord[]) {
   try {
     localStorage.setItem(RESUME_KEY, JSON.stringify(list))
   } catch {
-    /* 配额满时忽略 */
+    // 配额满时忽略
   }
 }
 
@@ -1047,24 +1198,59 @@ export async function uploadMultipart(
   for (const n of doneParts) sentBefore += Math.min(partSize, file.size - (n - 1) * partSize)
   onPct(Math.min(99, Math.floor((sentBefore / file.size) * 100)))
 
-  try {
-    for (let n = 1; n <= partCount; n += 1) {
-      if (doneParts.has(n)) continue
-      if (opts.signal?.aborted) throw new DOMException("aborted", "AbortError")
+  const queue: number[] = []
+  for (let n = 1; n <= partCount; n += 1) if (!doneParts.has(n)) queue.push(n)
+  const partLoaded = new Map<number, number>()
+  const report = () => {
+    let active = 0
+    for (const v of partLoaded.values()) active += v
+    onPct(Math.min(99, Math.floor(((sentBefore + active) / file.size) * 100)))
+  }
+  const batchCtrl = new AbortController()
+  const onAbort = () => batchCtrl.abort()
+  opts.signal?.addEventListener("abort", onAbort, { once: true })
+  if (opts.signal?.aborted) batchCtrl.abort()
+  let cursor = 0
+  let firstError: unknown = null
+  const worker = async () => {
+    while (true) {
+      if (firstError) return
+      if (batchCtrl.signal.aborted) {
+        firstError = new DOMException("aborted", "AbortError")
+        return
+      }
+      const idx = cursor++
+      if (idx >= queue.length) return
+      const n = queue[idx]
       const start = (n - 1) * partSize
       const chunk = file.slice(start, Math.min(start + partSize, file.size))
-      await xhrJson(
-        "PUT",
-        `${base}/parts/${n}`,
-        chunk,
-        "application/octet-stream",
-        (loaded) => onPct(Math.min(99, Math.floor(((sentBefore + loaded) / file.size) * 100))),
-        opts.signal,
-      )
-      sentBefore += chunk.size
-      onPct(Math.min(99, Math.floor((sentBefore / file.size) * 100)))
-      upsertResumeUpload({ ...record, updatedAt: Date.now() })
+      try {
+        await xhrJson(
+          "PUT",
+          `${base}/parts/${n}`,
+          chunk,
+          "application/octet-stream",
+          (loaded) => {
+            partLoaded.set(n, Math.min(loaded, chunk.size))
+            report()
+          },
+          batchCtrl.signal,
+        )
+        partLoaded.delete(n)
+        sentBefore += chunk.size
+        report()
+        upsertResumeUpload({ ...record, updatedAt: Date.now() })
+      } catch (e) {
+        firstError = firstError ?? e
+        batchCtrl.abort()
+        return
+      }
     }
+  }
+  try {
+    const concurrency = Math.min(3, Math.max(1, queue.length))
+    await Promise.all(Array.from({ length: concurrency }, () => worker()))
+    if (firstError) throw firstError
     const result = await api<UploadResult>(`${base}/complete`, { method: "POST" })
     removeResumeUpload(uploadId)
     onPct(100)
@@ -1072,6 +1258,8 @@ export async function uploadMultipart(
   } catch (e) {
     upsertResumeUpload({ ...record, updatedAt: Date.now() })
     throw e
+  } finally {
+    opts.signal?.removeEventListener("abort", onAbort)
   }
 }
 

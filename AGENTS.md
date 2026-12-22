@@ -6,7 +6,6 @@
 
 - `src/`：Rust + axum 后端（REST `/api/*`、S3 路径风格、静态资源托管），单端口 `9000`。
 - `web-next/`：**当前使用的前端**（React 19 + Vite + Tailwind CSS v4 + shadcn/ui `base-nova` 风格），构建产物 `web-next/dist` 由后端托管。
-- `web/`：旧前端，仅作历史参考，不再维护、不再托管。
 - `data/`：运行期对象存储目录与 `.master_key`；`logs/`：运行日志；`run-local.ps1`：本机（非 Docker）启动脚本。
 
 ## 2. UI 组件：只用 shadcn/ui，且必须用 MCP 生成
