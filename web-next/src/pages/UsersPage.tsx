@@ -4,6 +4,7 @@ import {
   CheckIcon,
   ChevronDownIcon,
   EllipsisIcon,
+  GaugeIcon,
   KeyRoundIcon,
   Loader2Icon,
   RefreshCwIcon,
@@ -46,6 +47,8 @@ import {
 } from "@/components/ui/dropdown-menu"
 import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/input-group"
 import { Input } from "@/components/ui/input"
+import { Label } from "@/components/ui/label"
+import { Progress } from "@/components/ui/progress"
 import { Switch } from "@/components/ui/switch"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { Textarea } from "@/components/ui/textarea"
@@ -53,7 +56,7 @@ import { useAsync, useClampPage, useDebounced } from "@/hooks/use-async"
 import { useLastNonNull } from "@/hooks/use-last-non-null"
 import { useAuth } from "@/lib/auth"
 import { users as usersApi, type ManagedUser, type Role } from "@/lib/api"
-import { formatDate, formatNumber } from "@/lib/format"
+import { formatBytes, formatDate, formatNumber } from "@/lib/format"
 import { cn } from "@/lib/utils"
 
 const ROLE_OPTIONS = [
@@ -75,12 +78,48 @@ const STATUS_FILTERS = [
 
 const PAGE_SIZE = 20
 
+type QuotaUnit = "MB" | "GB" | "TB"
+
+const QUOTA_UNIT_OPTIONS = [
+  { label: "MB", value: "MB" },
+  { label: "GB", value: "GB" },
+  { label: "TB", value: "TB" },
+]
+
+const QUOTA_UNIT_BYTES: Record<QuotaUnit, number> = {
+  MB: 1024 ** 2,
+  GB: 1024 ** 3,
+  TB: 1024 ** 4,
+}
+
 const initials = (name: string) => name.slice(0, 2).toUpperCase()
 
 const hasPolicy = (u: ManagedUser) => u.policy != null
 
 function roleLabel(role: Role) {
   return role === "admin" ? "管理员" : "普通用户"
+}
+
+function bytesToQuotaInput(bytes: number | null): { amount: string; unit: QuotaUnit } {
+  if (bytes == null) return { amount: "", unit: "GB" }
+  const units: QuotaUnit[] = ["TB", "GB", "MB"]
+  for (const unit of units) {
+    const factor = QUOTA_UNIT_BYTES[unit]
+    if (bytes >= factor && bytes % factor === 0) {
+      return { amount: String(bytes / factor), unit }
+    }
+  }
+  return { amount: String(Math.round((bytes / QUOTA_UNIT_BYTES.MB) * 100) / 100), unit: "MB" }
+}
+
+function parseQuotaInput(amount: string, unit: QuotaUnit): number | null | "invalid" {
+  const trimmed = amount.trim()
+  if (!trimmed) return null
+  const n = Number(trimmed)
+  if (!Number.isFinite(n) || n < 0) return "invalid"
+  const bytes = Math.round(n * QUOTA_UNIT_BYTES[unit])
+  if (!Number.isFinite(bytes) || bytes < 0) return "invalid"
+  return bytes
 }
 
 export function UsersPage() {
@@ -106,6 +145,7 @@ export function UsersPage() {
   const [createOpen, setCreateOpen] = React.useState(false)
   const [target, setTarget] = React.useState<ManagedUser | null>(null)
   const [policyTarget, setPolicyTarget] = React.useState<ManagedUser | null>(null)
+  const [quotaTarget, setQuotaTarget] = React.useState<ManagedUser | null>(null)
   const [resetResult, setResetResult] = React.useState<{ user: ManagedUser; password: string } | null>(null)
   const [deleting, setDeleting] = React.useState(false)
   const [updating, setUpdating] = React.useState<Set<number>>(new Set())
@@ -131,7 +171,11 @@ export function UsersPage() {
       return next
     })
 
-  const updateUser = async (u: ManagedUser, body: { role?: Role; disabled?: boolean }, okMsg: string) => {
+  const updateUser = async (
+    u: ManagedUser,
+    body: { role?: Role; disabled?: boolean; quota_bytes?: number | null },
+    okMsg: string,
+  ) => {
     setUpdatingFor(u.id, true)
     try {
       await usersApi.patch(u.id, body)
@@ -173,7 +217,7 @@ export function UsersPage() {
       <PageHeader
         eyebrow="访问控制"
         title="用户"
-        subtitle="管理可登录控制台与访问 API 的账号，支持角色、启停状态与 IAM 策略。"
+        subtitle="管理可登录控制台与访问 API 的账号，支持角色、启停状态、容量配额与 IAM 策略。"
         actions={
           <>
             <Button variant="outline" size="sm" className="h-9 rounded-[10px]" onClick={reload}>
@@ -318,7 +362,7 @@ export function UsersPage() {
                     <TableRow className="border-[var(--line)] hover:bg-transparent">
                       <TableHead className="h-9 pl-3 text-[11px] text-[var(--ink-3)]">用户</TableHead>
                       <TableHead className="h-9 w-36 text-[11px] text-[var(--ink-3)]">角色</TableHead>
-                      <TableHead className="h-9 w-28 text-[11px] text-[var(--ink-3)]">存储桶</TableHead>
+                      <TableHead className="h-9 w-48 text-[11px] text-[var(--ink-3)]">存储 / 配额</TableHead>
                       <TableHead className="h-9 w-32 text-[11px] text-[var(--ink-3)]">IAM 策略</TableHead>
                       <TableHead className="h-9 w-44 text-[11px] text-[var(--ink-3)]">状态</TableHead>
                       <TableHead className="hidden h-9 w-36 text-[11px] text-[var(--ink-3)] lg:table-cell">创建时间</TableHead>
@@ -385,10 +429,7 @@ export function UsersPage() {
                             />
                           </TableCell>
                           <TableCell>
-                            <div className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--line)] bg-[var(--surface-2)] px-2 py-1 text-[11.5px] text-[var(--ink-2)]">
-                              <BoxesIcon className="size-3.5 text-[var(--ink-3)]" />
-                              <span className="font-num font-medium">{formatNumber(u.bucket_count)}</span>
-                            </div>
+                            <QuotaUsage user={u} onClick={() => setQuotaTarget(u)} />
                           </TableCell>
                           <TableCell>
                             <PolicyChip user={u} onClick={() => setPolicyTarget(u)} />
@@ -435,6 +476,7 @@ export function UsersPage() {
                               disabled={busy}
                               onResetPassword={() => void resetPassword(u)}
                               onPolicy={() => setPolicyTarget(u)}
+                              onQuota={() => setQuotaTarget(u)}
                               onDelete={() => setTarget(u)}
                             />
                           </TableCell>
@@ -485,10 +527,25 @@ export function UsersPage() {
                           disabled={busy}
                           onResetPassword={() => void resetPassword(u)}
                           onPolicy={() => setPolicyTarget(u)}
+                          onQuota={() => setQuotaTarget(u)}
                           onDelete={() => setTarget(u)}
                         />
                       </div>
-                      <div className="mt-3 grid grid-cols-2 gap-2.5 rounded-xl border border-[var(--line)] bg-[var(--surface-2)] p-2.5">
+                      <div className="mt-3 rounded-xl border border-[var(--line)] bg-[var(--surface-2)] p-2.5">
+                        <div className="mb-1 flex items-center justify-between gap-2">
+                          <span className="text-[10px] text-[var(--ink-3)]">存储 / 配额</span>
+                          <Button
+                            variant="ghost"
+                            size="xs"
+                            className="h-5 rounded-md px-1.5 text-[10px] text-[var(--ink-3)]"
+                            onClick={() => setQuotaTarget(u)}
+                          >
+                            调整
+                          </Button>
+                        </div>
+                        <QuotaUsage user={u} onClick={() => setQuotaTarget(u)} showLabel={false} />
+                      </div>
+                      <div className="mt-2.5 grid grid-cols-2 gap-2.5 rounded-xl border border-[var(--line)] bg-[var(--surface-2)] p-2.5">
                         <div className="flex flex-col gap-1.5">
                           <span className="text-[10px] text-[var(--ink-3)]">角色</span>
                           <RoleMenu
@@ -547,6 +604,7 @@ export function UsersPage() {
 
       <CreateUserDialog open={createOpen} onOpenChange={setCreateOpen} onCreated={reload} />
       <PolicyDialog user={policyTarget} onClose={() => setPolicyTarget(null)} onSaved={reload} />
+      <QuotaDialog user={quotaTarget} onClose={() => setQuotaTarget(null)} onSaved={reload} />
 
       <Dialog open={!!resetResult} onOpenChange={(o) => !o && setResetResult(null)}>
         <DialogContent className="sm:max-w-md">
@@ -672,12 +730,227 @@ function PolicyChip({ user, onClick }: { user: ManagedUser; onClick: () => void 
   )
 }
 
+function QuotaUsage({
+  user,
+  onClick,
+  showLabel = true,
+}: {
+  user: ManagedUser
+  onClick?: () => void
+  showLabel?: boolean
+}) {
+  const used = user.used_bytes ?? 0
+  const quota = user.quota_bytes
+  const pct = quota != null ? (quota <= 0 ? 100 : Math.min(100, (used / quota) * 100)) : null
+  const near = pct != null && pct >= 90
+  const content = (
+    <>
+      {showLabel ? (
+        <div className="flex items-baseline justify-between gap-2">
+          <span className="font-num text-[11.5px] font-medium text-[var(--ink)]">{formatBytes(used)}</span>
+          <span className="font-num text-[10.5px] text-[var(--ink-3)]">
+            / {quota != null ? formatBytes(quota) : "不限"}
+          </span>
+        </div>
+      ) : (
+        <div className="flex items-baseline justify-between gap-2 text-[11.5px]">
+          <span className="font-num font-medium text-[var(--ink)]">{formatBytes(used)}</span>
+          <span className="font-num text-[10.5px] text-[var(--ink-3)]">
+            {quota != null ? `配额 ${formatBytes(quota)} · ${pct?.toFixed(0)}%` : "未设上限"}
+          </span>
+        </div>
+      )}
+      {quota != null ? (
+        <Progress
+          value={pct ?? 0}
+          className={cn(
+            "mt-1.5 [&>[data-slot=progress-track]]:h-1.5 [&>[data-slot=progress-track]]:bg-[var(--surface-3)]",
+            near
+              ? "[&_[data-slot=progress-indicator]]:bg-[var(--rose)]"
+              : "[&_[data-slot=progress-indicator]]:bg-[var(--brand)]",
+          )}
+        />
+      ) : null}
+      {showLabel ? (
+        <div className="mt-1 flex items-center gap-1 text-[10px] text-[var(--ink-3)]">
+          <BoxesIcon className="size-3" />
+          {formatNumber(user.bucket_count)} 个存储桶
+          {quota != null ? <span>· 已用 {pct?.toFixed(0)}%</span> : null}
+        </div>
+      ) : null}
+    </>
+  )
+  if (!onClick) return <div className="w-full">{content}</div>
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      title="点击调整容量配额"
+      className="block w-full rounded-lg text-left outline-none focus-visible:ring-3 focus-visible:ring-[var(--brand-ring)]"
+    >
+      {content}
+    </button>
+  )
+}
+
+function QuotaField({
+  amount,
+  unit,
+  onAmountChange,
+  onUnitChange,
+  description,
+  disabled,
+}: {
+  amount: string
+  unit: QuotaUnit
+  onAmountChange: (v: string) => void
+  onUnitChange: (v: QuotaUnit) => void
+  description?: React.ReactNode
+  disabled?: boolean
+}) {
+  const id = React.useId()
+  return (
+    <div className="flex flex-col gap-1.5">
+      <Label htmlFor={id} className="text-[12px] font-medium text-[var(--ink-2)]">
+        容量上限
+      </Label>
+      <div className="flex items-center gap-2">
+        <Input
+          id={id}
+          type="number"
+          min="0"
+          step="any"
+          disabled={disabled}
+          value={amount}
+          onChange={(e) => onAmountChange(e.target.value)}
+          placeholder="留空表示不限制"
+          className="h-10 flex-1 rounded-[10px] text-[12.5px] md:h-9"
+        />
+        <FormSelect
+          className="w-24 shrink-0"
+          value={unit}
+          onChange={(v) => onUnitChange(v as QuotaUnit)}
+          options={QUOTA_UNIT_OPTIONS}
+          disabled={disabled}
+        />
+      </div>
+      {description ? <p className="text-[10.5px] leading-4 text-[var(--ink-3)]">{description}</p> : null}
+    </div>
+  )
+}
+
+function QuotaDialog({
+  user,
+  onClose,
+  onSaved,
+}: {
+  user: ManagedUser | null
+  onClose: () => void
+  onSaved: () => void
+}) {
+  const [amount, setAmount] = React.useState("")
+  const [unit, setUnit] = React.useState<QuotaUnit>("GB")
+  const [saving, setSaving] = React.useState(false)
+  const [error, setError] = React.useState<string | null>(null)
+  const shown = useLastNonNull(user)
+
+  React.useEffect(() => {
+    if (!user) return
+    const init = bytesToQuotaInput(user.quota_bytes)
+    setAmount(init.amount)
+    setUnit(init.unit)
+    setError(null)
+  }, [user])
+
+  const parsed = parseQuotaInput(amount, unit)
+  const belowUsed = user && parsed !== "invalid" && parsed != null && parsed < user.used_bytes
+
+  const save = async () => {
+    if (!user) return
+    if (parsed === "invalid") {
+      setError("容量上限格式不正确，请输入大于等于 0 的数字")
+      return
+    }
+    setSaving(true)
+    setError(null)
+    try {
+      await usersApi.patch(user.id, { quota_bytes: parsed })
+      toast.success(parsed == null ? "已取消容量限制" : "容量配额已更新")
+      onClose()
+      onSaved()
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "保存失败")
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const used = shown?.used_bytes ?? 0
+  return (
+    <Dialog open={!!user} onOpenChange={(o) => !o && onClose()}>
+      <DialogContent className="sm:max-w-md">
+        <DialogHeader>
+          <DialogTitle className="flex flex-wrap items-center gap-2">
+            容量配额
+            <span className="font-mono text-[12px] font-normal text-[var(--ink-3)]">{shown?.username}</span>
+          </DialogTitle>
+          <DialogDescription>
+            限制该用户全部存储桶的已用容量总和，超出后新的上传会被拒绝；留空表示不限制。
+          </DialogDescription>
+        </DialogHeader>
+
+        <div className="flex flex-col gap-2 rounded-xl border border-[var(--line)] bg-[var(--surface-2)] px-3 py-2.5">
+          <div className="flex items-baseline justify-between gap-2 text-[11.5px]">
+            <span className="text-[var(--ink-3)]">当前已用</span>
+            <span className="font-num font-medium text-[var(--ink)]">{formatBytes(used)}</span>
+          </div>
+          {shown?.quota_bytes != null ? (
+            <div className="flex items-baseline justify-between gap-2 text-[11px]">
+              <span className="text-[var(--ink-3)]">当前配额</span>
+              <span className="font-num text-[var(--ink-2)]">{formatBytes(shown.quota_bytes)}</span>
+            </div>
+          ) : null}
+        </div>
+
+        <QuotaField
+          amount={amount}
+          unit={unit}
+          onAmountChange={(v) => {
+            setAmount(v)
+            if (error) setError(null)
+          }}
+          onUnitChange={setUnit}
+          disabled={saving}
+          description="容量上限会按所选单位换算为字节保存"
+        />
+        {belowUsed ? (
+          <div className="flex items-start gap-2 rounded-xl border border-[var(--amber)]/25 bg-[var(--amber-soft)] px-3 py-2.5 text-[10.5px] leading-relaxed text-[var(--amber)]">
+            <GaugeIcon className="mt-0.5 size-3.5 shrink-0" />
+            <span>该上限低于当前已用容量，保存后用户将无法继续上传新对象。</span>
+          </div>
+        ) : null}
+        {error ? <Notice tone="danger">{error}</Notice> : null}
+
+        <DialogFooter>
+          <Button variant="outline" onClick={onClose} disabled={saving}>
+            取消
+          </Button>
+          <Button onClick={() => void save()} disabled={saving}>
+            {saving ? "保存中…" : "保存配额"}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  )
+}
+
 function UserActions({
   user,
   isSelf,
   disabled,
   onResetPassword,
   onPolicy,
+  onQuota,
   onDelete,
 }: {
   user: ManagedUser
@@ -685,6 +958,7 @@ function UserActions({
   disabled?: boolean
   onResetPassword: () => void
   onPolicy: () => void
+  onQuota: () => void
   onDelete: () => void
 }) {
   return (
@@ -710,6 +984,10 @@ function UserActions({
         <DropdownMenuItem className="gap-2 rounded-lg text-[12px]" onClick={onPolicy}>
           <ShieldIcon className="size-3.5" />
           IAM 策略
+        </DropdownMenuItem>
+        <DropdownMenuItem className="gap-2 rounded-lg text-[12px]" onClick={onQuota}>
+          <GaugeIcon className="size-3.5" />
+          容量配额
         </DropdownMenuItem>
         <DropdownMenuSeparator />
         <DropdownMenuItem
@@ -738,6 +1016,8 @@ function CreateUserDialog({
   const [username, setUsername] = React.useState("")
   const [password, setPassword] = React.useState("")
   const [role, setRole] = React.useState<Role>("user")
+  const [quotaAmount, setQuotaAmount] = React.useState("")
+  const [quotaUnit, setQuotaUnit] = React.useState<QuotaUnit>("GB")
   const [submitting, setSubmitting] = React.useState(false)
   const [error, setError] = React.useState<string | null>(null)
 
@@ -746,6 +1026,8 @@ function CreateUserDialog({
       setUsername("")
       setPassword("")
       setRole("user")
+      setQuotaAmount("")
+      setQuotaUnit("GB")
       setError(null)
     }
   }, [open])
@@ -760,10 +1042,15 @@ function CreateUserDialog({
       setError("密码至少 8 位")
       return
     }
+    const quotaBytes = parseQuotaInput(quotaAmount, quotaUnit)
+    if (quotaBytes === "invalid") {
+      setError("容量上限格式不正确，请输入大于等于 0 的数字")
+      return
+    }
     setSubmitting(true)
     setError(null)
     try {
-      await usersApi.create({ username: username.trim(), password, role })
+      await usersApi.create({ username: username.trim(), password, role, quota_bytes: quotaBytes })
       toast.success("用户已创建")
       onOpenChange(false)
       onCreated()
@@ -806,6 +1093,17 @@ function CreateUserDialog({
               description="创建后请通过安全渠道告知用户"
             />
             <FormSelect label="角色" value={role} onChange={(v) => setRole(v as Role)} options={ROLE_OPTIONS} />
+            <QuotaField
+              amount={quotaAmount}
+              unit={quotaUnit}
+              onAmountChange={(v) => {
+                setQuotaAmount(v)
+                if (error) setError(null)
+              }}
+              onUnitChange={setQuotaUnit}
+              disabled={submitting}
+              description="限制该用户所有存储桶的总容量，留空表示不限制"
+            />
             <div className="flex items-start gap-2 rounded-xl border border-[var(--line)] bg-[var(--surface-2)] px-3 py-2.5 text-[10.5px] leading-relaxed text-[var(--ink-3)]">
               {role === "admin" ? (
                 <ShieldCheckIcon className="mt-0.5 size-3.5 shrink-0 text-[var(--brand)]" />

@@ -443,6 +443,31 @@ buckets_a = [b["Name"] for b in s3_a.list_buckets()["Buckets"]]
 check("S3 A list_buckets scoped", BUCKET_A in buckets_a and BUCKET_B not in buckets_a, f"{buckets_a}")
 s3_a.put_object(Bucket=BUCKET_A, Key="mine.txt", Body=b"mine")
 check("S3 A put own bucket", s3_a.get_object(Bucket=BUCKET_A, Key="mine.txt")["Body"].read() == b"mine")
+
+# per-user storage quota
+status, _ = jreq("PATCH", f"/api/users/{user_a_id}", token, {"quota_bytes": 5})
+check("set user quota", status == 200, f"got {status}")
+status, resp = jreq("GET", "/api/users", token)
+ua = next((u for u in resp["data"] if u["username"] == USER_A), None)
+check("user list exposes quota and used bytes",
+      ua and ua.get("quota_bytes") == 5 and ua.get("used_bytes", 0) >= 4, f"{ua}")
+try:
+    s3_a.put_object(Bucket=BUCKET_A, Key="over-quota.txt", Body=b"xx")
+    check("S3 user quota blocks over-limit upload", False, "succeeded")
+except ClientError as e:
+    check("S3 user quota blocks over-limit upload",
+          e.response["Error"]["Code"] == "QuotaExceeded", f"{e.response['Error']}")
+s3_a.put_object(Bucket=BUCKET_A, Key="mine.txt", Body=b"1")
+check("S3 user quota allows overwrite within limit",
+      s3_a.get_object(Bucket=BUCKET_A, Key="mine.txt")["Body"].read() == b"1")
+status, resp = jreq("GET", "/api/stats", token_a)
+check("stats expose personal quota",
+      status == 200 and resp["data"].get("quota_bytes") == 5, f"{resp}")
+status, _ = jreq("PATCH", f"/api/users/{user_a_id}", token, {"quota_bytes": None})
+check("clear user quota", status == 200, f"got {status}")
+s3_a.put_object(Bucket=BUCKET_A, Key="after-quota.txt", Body=b"larger")
+check("S3 upload allowed after quota cleared",
+      s3_a.get_object(Bucket=BUCKET_A, Key="after-quota.txt")["Body"].read() == b"larger")
 for op_name, fn in [
     ("list", lambda: s3_a.list_objects_v2(Bucket=BUCKET_B)),
     ("get", lambda: s3_a.get_object(Bucket=BUCKET_B, Key="mine.txt")),

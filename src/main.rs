@@ -329,6 +329,9 @@ CREATE TABLE IF NOT EXISTS backup_runs(
     finished_at TIMESTAMPTZ
 );
 CREATE INDEX IF NOT EXISTS idx_backup_runs_created ON backup_runs(created_at DESC, id DESC);
+
+-- ===== v8 migration (idempotent): per-user storage quota =====
+ALTER TABLE admin_users ADD COLUMN IF NOT EXISTS quota_bytes BIGINT;
 "#;
 
 const BACKFILL: &str = r#"

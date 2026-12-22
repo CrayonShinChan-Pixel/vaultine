@@ -1006,6 +1006,37 @@ impl AppState {
                     }
                 }
             }
+            // Per-user storage quota across all buckets owned by the owner.
+            if let Some(owner_id) = b.owner_id {
+                let owner_quota: Option<i64> = sqlx::query_scalar(
+                    "SELECT quota_bytes FROM admin_users WHERE id=$1",
+                )
+                .bind(owner_id)
+                .fetch_optional(&self.db)
+                .await?
+                .flatten();
+                if let Some(q) = owner_quota {
+                    let row = sqlx::query(
+                        "SELECT coalesce(sum(o.size),0)::bigint AS bytes \
+                         FROM objects o JOIN buckets b ON b.name=o.bucket \
+                         WHERE b.owner_id=$1 AND NOT o.is_delete_marker \
+                           AND NOT (o.bucket=$2 AND o.key=$3)",
+                    )
+                    .bind(owner_id)
+                    .bind(bucket)
+                    .bind(key)
+                    .fetch_one(&self.db)
+                    .await?;
+                    let cur_bytes: i64 = row.get("bytes");
+                    if cur_bytes + size > q {
+                        let _ = tokio::fs::remove_file(tmp_path).await;
+                        anyhow::bail!(
+                            "quota exceeded: user storage quota {} bytes would be exceeded",
+                            q
+                        );
+                    }
+                }
+            }
         }
         // SSE (envelope encryption): each object gets its own random data key
         // (DEK). The blob is encrypted with the DEK, and the DEK is wrapped by

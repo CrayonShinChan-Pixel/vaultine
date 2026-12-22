@@ -19,6 +19,8 @@ export interface ManagedUser {
   role: Role
   disabled: boolean
   bucket_count: number
+  used_bytes: number
+  quota_bytes: number | null
   created_at: string
   policy?: unknown
 }
@@ -39,11 +41,7 @@ export interface Stats {
   objects: number
   total_bytes: number
   access_keys: number
-  disk_total?: number
-  disk_free?: number
-  disk_pct?: number
-  uptime_secs?: number
-  version?: string
+  quota_bytes: number | null
 }
 
 export interface Bucket {
@@ -1006,9 +1004,12 @@ export const users = {
     offset = 0,
     filters: { search?: string; role?: string; status?: string } = {},
   ) => api<UserPage>(`/api/users${qs({ limit, offset, ...filters })}`),
-  create: (body: { username: string; password: string; role: Role }) =>
-    api<{ id: number; username: string; role: Role }>("/api/users", { method: "POST", body }),
-  patch: (id: number, body: { role?: Role; disabled?: boolean }) =>
+  create: (body: { username: string; password: string; role: Role; quota_bytes?: number | null }) =>
+    api<{ id: number; username: string; role: Role; quota_bytes: number | null }>("/api/users", {
+      method: "POST",
+      body,
+    }),
+  patch: (id: number, body: { role?: Role; disabled?: boolean; quota_bytes?: number | null }) =>
     api<Record<string, never>>(`/api/users/${id}`, { method: "PATCH", body }),
   resetPassword: (id: number, new_password?: string) =>
     api<{ password: string }>(`/api/users/${id}/reset-password`, {

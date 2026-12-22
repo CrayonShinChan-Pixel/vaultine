@@ -608,38 +608,26 @@ pub async fn change_password(
 // ---------- stats / buckets ----------
 
 pub async fn stats(State(state): State<AppState>, Extension(user): Extension<UserInfo>) -> Response {
-    // Scoped: admin sees everything, a user only their own buckets/keys.
+    // Always scoped to the signed-in user's own buckets, objects and keys.
     let row = sqlx::query(
-        "SELECT (SELECT count(*) FROM buckets WHERE $1 OR owner_id=$2) AS buckets, \
+        "SELECT (SELECT count(*) FROM buckets WHERE owner_id=$1) AS buckets, \
                 (SELECT count(*) FROM objects o JOIN buckets b ON b.name=o.bucket \
-                  WHERE ($1 OR b.owner_id=$2) AND NOT o.is_delete_marker) AS objects, \
+                  WHERE b.owner_id=$1 AND NOT o.is_delete_marker) AS objects, \
                 (SELECT coalesce(sum(o.size),0)::bigint FROM objects o JOIN buckets b ON b.name=o.bucket \
-                  WHERE ($1 OR b.owner_id=$2) AND NOT o.is_delete_marker) AS total_bytes, \
-                (SELECT count(*) FROM access_keys WHERE $1 OR user_id=$2) AS access_keys",
+                  WHERE b.owner_id=$1 AND NOT o.is_delete_marker) AS total_bytes, \
+                (SELECT count(*) FROM access_keys WHERE user_id=$1) AS access_keys, \
+                (SELECT quota_bytes FROM admin_users WHERE id=$1) AS quota_bytes",
     )
-    .bind(user.is_admin())
     .bind(user.id)
     .fetch_one(&state.db)
     .await;
-    let (disk_total, disk_free) = store::disk_total_free(&state.data_dir)
-        .or_else(|| store::disk_total_free(std::path::Path::new(&state.storage_prefix())))
-        .unwrap_or((0, 0));
-    let disk_pct = if disk_total > 0 {
-        ((disk_total - disk_free) as f64 * 1000.0 / disk_total as f64).round() / 10.0
-    } else {
-        0.0
-    };
     match row {
         Ok(r) => ok(json!({
             "buckets": r.get::<i64,_>("buckets"),
             "objects": r.get::<i64,_>("objects"),
             "total_bytes": r.get::<i64,_>("total_bytes"),
             "access_keys": r.get::<i64,_>("access_keys"),
-            "disk_total": disk_total,
-            "disk_free": disk_free,
-            "disk_pct": disk_pct,
-            "uptime_secs": store::uptime_secs(),
-            "version": env!("CARGO_PKG_VERSION"),
+            "quota_bytes": r.try_get::<Option<i64>,_>("quota_bytes").ok().flatten(),
         })),
         Err(e) => db_err(e),
     }
@@ -1880,8 +1868,10 @@ pub async fn list_users(
         Err(e) => return db_err(e),
     };
     match sqlx::query(&format!(
-        "SELECT u.id,u.username,u.role,u.disabled,u.created_at,u.policy, \
-                (SELECT count(*) FROM buckets b WHERE b.owner_id=u.id) AS bucket_count \
+        "SELECT u.id,u.username,u.role,u.disabled,u.created_at,u.policy,u.quota_bytes, \
+                (SELECT count(*) FROM buckets b WHERE b.owner_id=u.id) AS bucket_count, \
+                (SELECT coalesce(sum(o.size),0)::bigint FROM objects o JOIN buckets b ON b.name=o.bucket \
+                  WHERE b.owner_id=u.id AND NOT o.is_delete_marker) AS used_bytes \
          FROM admin_users u WHERE {} ORDER BY u.id LIMIT $4 OFFSET $5",
         filter
     ))
@@ -1903,6 +1893,8 @@ pub async fn list_users(
                         "role": r.get::<String,_>("role"),
                         "disabled": r.get::<bool,_>("disabled"),
                         "bucket_count": r.get::<i64,_>("bucket_count"),
+                        "used_bytes": r.get::<i64,_>("used_bytes"),
+                        "quota_bytes": r.try_get::<Option<i64>,_>("quota_bytes").ok().flatten(),
                         "policy": r.try_get::<Option<Value>,_>("policy").ok().flatten(),
                         "created_at": util::iso8601(r.get("created_at")),
                     })
@@ -1928,6 +1920,7 @@ pub struct CreateUserReq {
     username: String,
     password: String,
     role: Option<String>,
+    quota_bytes: Option<i64>,
 }
 
 fn valid_username(name: &str) -> bool {
@@ -1956,19 +1949,28 @@ pub async fn create_user(
     if !["admin", "user"].contains(&role.as_str()) {
         return err(StatusCode::BAD_REQUEST, "role must be admin or user");
     }
+    if req.quota_bytes.map(|q| q < 0).unwrap_or(false) {
+        return err(StatusCode::BAD_REQUEST, "quota_bytes must be >= 0 or null");
+    }
     let hash = util::hash_password(&req.password);
     match sqlx::query(
-        "INSERT INTO admin_users(username,password_hash,role) VALUES($1,$2,$3) RETURNING id",
+        "INSERT INTO admin_users(username,password_hash,role,quota_bytes) VALUES($1,$2,$3,$4) RETURNING id",
     )
     .bind(&req.username)
     .bind(&hash)
     .bind(&role)
+    .bind(req.quota_bytes)
     .fetch_one(&state.db)
     .await
     {
         Ok(r) => {
             state.audit("user_create", &req.username, &role);
-            ok(json!({"id": r.get::<i32,_>("id"), "username": req.username, "role": role}))
+            ok(json!({
+                "id": r.get::<i32,_>("id"),
+                "username": req.username,
+                "role": role,
+                "quota_bytes": req.quota_bytes,
+            }))
         }
         Err(sqlx::Error::Database(db)) if db.code().as_deref() == Some("23505") => {
             err(StatusCode::CONFLICT, "username already exists")
@@ -1981,6 +1983,8 @@ pub async fn create_user(
 pub struct PatchUserReq {
     role: Option<String>,
     disabled: Option<bool>,
+    #[serde(default, deserialize_with = "double_option")]
+    quota_bytes: Option<Option<i64>>,
 }
 
 pub async fn patch_user(
@@ -1995,6 +1999,11 @@ pub async fn patch_user(
     if let Some(role) = &req.role {
         if !["admin", "user"].contains(&role.as_str()) {
             return err(StatusCode::BAD_REQUEST, "role must be admin or user");
+        }
+    }
+    if let Some(Some(q)) = req.quota_bytes {
+        if q < 0 {
+            return err(StatusCode::BAD_REQUEST, "quota_bytes must be >= 0 or null");
         }
     }
     let target = match state.get_user(id).await {
@@ -2050,7 +2059,24 @@ pub async fn patch_user(
                 .await;
         }
     }
-    state.audit("user_patch", &target.username, &format!("role={:?} disabled={:?}", req.role, req.disabled));
+    if let Some(quota) = req.quota_bytes {
+        if let Err(e) = sqlx::query("UPDATE admin_users SET quota_bytes=$1 WHERE id=$2")
+            .bind(quota)
+            .bind(id)
+            .execute(&state.db)
+            .await
+        {
+            return db_err(e);
+        }
+    }
+    state.audit(
+        "user_patch",
+        &target.username,
+        &format!(
+            "role={:?} disabled={:?} quota_bytes={:?}",
+            req.role, req.disabled, req.quota_bytes
+        ),
+    );
     ok(json!({}))
 }
 
@@ -4800,34 +4826,16 @@ pub async fn stats_history(
             Err(e) => db_err(e),
         };
     }
-    if !user.is_admin() {
-        // Ordinary users see only the aggregate of their own buckets.
-        return match sqlx::query(
-            "SELECT coalesce(sum(s.total_bytes),0)::bigint AS total_bytes, \
-                    coalesce(sum(s.objects),0)::bigint AS objects, \
-                    count(DISTINCT s.bucket) AS buckets, s.created_at \
-             FROM usage_bucket_snapshots s JOIN buckets b ON b.name=s.bucket \
-             WHERE b.owner_id=$1 AND s.created_at > now() - make_interval(days => $2::int) \
-             GROUP BY s.created_at ORDER BY s.created_at ASC",
-        )
-        .bind(user.id)
-        .bind(days)
-        .fetch_all(&state.db)
-        .await
-        {
-            Ok(rows) => ok(Value::Array(rows.iter().map(|r| json!({
-                "total_bytes": r.get::<i64,_>("total_bytes"),
-                "objects": r.get::<i64,_>("objects"),
-                "buckets": r.get::<i64,_>("buckets"),
-                "created_at": util::iso8601(r.get("created_at")),
-            })).collect())),
-            Err(e) => db_err(e),
-        };
-    }
+    // Aggregate snapshots of the signed-in user's own buckets.
     match sqlx::query(
-        "SELECT total_bytes,objects,buckets,created_at FROM usage_snapshots \
-         WHERE created_at > now() - make_interval(days => $1::int) ORDER BY created_at ASC",
+        "SELECT coalesce(sum(s.total_bytes),0)::bigint AS total_bytes, \
+                coalesce(sum(s.objects),0)::bigint AS objects, \
+                count(DISTINCT s.bucket) AS buckets, s.created_at \
+         FROM usage_bucket_snapshots s JOIN buckets b ON b.name=s.bucket \
+         WHERE b.owner_id=$1 AND s.created_at > now() - make_interval(days => $2::int) \
+         GROUP BY s.created_at ORDER BY s.created_at ASC",
     )
+    .bind(user.id)
     .bind(days)
     .fetch_all(&state.db)
     .await
@@ -6803,14 +6811,14 @@ pub async fn stats_lens(
     }
     let allowed = iam_allowed_buckets(&state, &user).await;
     let scope = "FROM objects o JOIN buckets b ON b.name=o.bucket \
-                 WHERE NOT o.is_delete_marker AND ($1 OR b.owner_id=$2) \
-                   AND ($3::text IS NULL OR o.bucket=$3) \
-                   AND ($4::text[] IS NULL OR o.bucket = ANY($4))";
+                 WHERE NOT o.is_delete_marker AND b.owner_id=$1 \
+                   AND ($2::text IS NULL OR o.bucket=$2) \
+                   AND ($3::text[] IS NULL OR o.bucket = ANY($3))";
     let totals = sqlx::query(&format!(
         "SELECT coalesce(sum(o.size),0)::bigint AS bytes, count(*) AS objects {}",
         scope
     ))
-    .bind(user.is_admin()).bind(user.id).bind(&bucket).bind(&allowed)
+    .bind(user.id).bind(&bucket).bind(&allowed)
     .fetch_one(&state.db)
     .await;
     let (total_bytes, total_objects) = match totals {
@@ -6822,7 +6830,7 @@ pub async fn stats_lens(
          GROUP BY o.bucket ORDER BY bytes DESC",
         scope
     ))
-    .bind(user.is_admin()).bind(user.id).bind(&bucket).bind(&allowed)
+    .bind(user.id).bind(&bucket).bind(&allowed)
     .fetch_all(&state.db)
     .await
     .unwrap_or_default();
@@ -6833,7 +6841,7 @@ pub async fn stats_lens(
          GROUP BY grp ORDER BY bytes DESC LIMIT 20",
         scope
     ))
-    .bind(user.is_admin()).bind(user.id).bind(&bucket).bind(&allowed)
+    .bind(user.id).bind(&bucket).bind(&allowed)
     .fetch_all(&state.db)
     .await
     .unwrap_or_default();
@@ -6844,7 +6852,7 @@ pub async fn stats_lens(
          GROUP BY grp ORDER BY bytes DESC",
         scope
     ))
-    .bind(user.is_admin()).bind(user.id).bind(&bucket).bind(&allowed)
+    .bind(user.id).bind(&bucket).bind(&allowed)
     .fetch_all(&state.db)
     .await
     .unwrap_or_default();
@@ -8700,7 +8708,7 @@ const OPENAPI_JSON: &str = r##"{
     },
     "/api/stats": {
       "get": {
-        "summary": "系统统计",
+        "summary": "个人统计",
         "responses": {
           "200": {
             "description": "成功",
@@ -8737,6 +8745,10 @@ const OPENAPI_JSON: &str = r##"{
                         "access_keys": {
                           "type": "integer",
                           "description": "Access Key 数量"
+                        },
+                        "quota_bytes": {
+                          "type": ["integer", "null"],
+                          "description": "个人容量配额（字节，null 表示不限制）"
                         }
                       }
                     }
@@ -8756,7 +8768,8 @@ const OPENAPI_JSON: &str = r##"{
                     ],
                     "objects": 1,
                     "total_bytes": 1,
-                    "access_keys": 1
+                    "access_keys": 1,
+                    "quota_bytes": null
                   }
                 }
               }
