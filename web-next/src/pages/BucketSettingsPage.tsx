@@ -1,17 +1,24 @@
 import * as React from "react"
 import { toast } from "sonner"
 import {
+  ActivityIcon,
   ArrowLeftIcon,
+  BoxesIcon,
+  CircleCheckIcon,
   ClockIcon,
   DownloadIcon,
   FileSpreadsheetIcon,
   GitBranchIcon,
   GlobeIcon,
+  HardDriveIcon,
+  InfoIcon,
   LockIcon,
   PlusIcon,
   RefreshCwIcon,
+  RotateCcwIcon,
   SaveIcon,
   Settings2Icon,
+  ShieldCheckIcon,
   ShieldIcon,
   Trash2Icon,
 } from "lucide-react"
@@ -41,21 +48,32 @@ import { useAsync } from "@/hooks/use-async"
 import { buckets as bucketApi, type BucketConfig, type LifecycleRule, type LifecycleTransition } from "@/lib/api"
 import { formatBytes, formatDateTime, formatNumber } from "@/lib/format"
 
+const BUCKET_TABS = [
+  { value: "config", label: "基础", icon: Settings2Icon },
+  { value: "versioning", label: "版本控制", icon: GitBranchIcon },
+  { value: "policy", label: "访问策略", icon: ShieldIcon },
+  { value: "lifecycle", label: "生命周期", icon: ClockIcon },
+  { value: "advanced", label: "高级", icon: GlobeIcon },
+]
+
+const BUCKET_TAB_TRIGGER =
+  "h-full flex-none gap-1.5 rounded-lg border border-transparent px-3 text-[11.5px] font-medium text-[var(--ink-3)] transition-all hover:bg-[var(--card)]/60 hover:text-[var(--ink)] data-active:border-[var(--line)] data-active:bg-[var(--card)] data-active:text-[var(--brand-strong)] data-active:shadow-[var(--shadow-soft)] dark:data-active:bg-[var(--surface-3)] dark:data-active:text-[var(--brand)]"
+
 export function BucketSettingsPage() {
   const { bucket = "" } = useParams()
   const navigate = useNavigate()
 
   return (
-    <div className="flex flex-col">
+    <div className="animate-fade-up flex flex-col">
       <PageHeader
         eyebrow="存储桶"
         title={`${bucket} · 设置`}
-        subtitle="配置存储桶的访问策略、生命周期、配额与高级能力。"
+        subtitle="配置访问策略、生命周期、容量配额与数据保护能力。"
         actions={
           <Button
             variant="outline"
             size="sm"
-            className="h-9 rounded-[10px]"
+            className="h-9 rounded-[10px] bg-[var(--card)]/80"
             onClick={() => navigate(`/buckets/${encodeURIComponent(bucket)}`)}
           >
             <ArrowLeftIcon className="size-3.5" />
@@ -64,43 +82,32 @@ export function BucketSettingsPage() {
         }
       />
 
-      <Tabs defaultValue="config" className="gap-3">
-        <TabsList className="no-scrollbar max-w-full justify-start overflow-x-auto">
-          <TabsTrigger value="config">
-            <Settings2Icon />
-            基础
-          </TabsTrigger>
-          <TabsTrigger value="versioning">
-            <GitBranchIcon />
-            版本控制
-          </TabsTrigger>
-          <TabsTrigger value="policy">
-            <ShieldIcon />
-            访问策略
-          </TabsTrigger>
-          <TabsTrigger value="lifecycle">
-            <ClockIcon />
-            生命周期
-          </TabsTrigger>
-          <TabsTrigger value="advanced">
-            <GlobeIcon />
-            高级
-          </TabsTrigger>
+      <Tabs defaultValue="config" className="gap-3.5">
+        <TabsList className="no-scrollbar h-10 max-w-full justify-start gap-1 overflow-x-auto rounded-xl border border-[var(--line)] bg-[var(--surface-2)]/70 p-1 backdrop-blur-md">
+          {BUCKET_TABS.map((tab) => {
+            const Icon = tab.icon
+            return (
+              <TabsTrigger key={tab.value} value={tab.value} className={BUCKET_TAB_TRIGGER}>
+                <Icon className="size-3.5" />
+                {tab.label}
+              </TabsTrigger>
+            )
+          })}
         </TabsList>
 
-        <TabsContent value="config">
+        <TabsContent value="config" className="mt-0 outline-none">
           <ConfigTab bucket={bucket} />
         </TabsContent>
-        <TabsContent value="versioning">
+        <TabsContent value="versioning" className="mt-0 outline-none">
           <VersioningTab bucket={bucket} />
         </TabsContent>
-        <TabsContent value="policy">
+        <TabsContent value="policy" className="mt-0 outline-none">
           <PolicyTab bucket={bucket} />
         </TabsContent>
-        <TabsContent value="lifecycle">
+        <TabsContent value="lifecycle" className="mt-0 outline-none">
           <LifecycleTab bucket={bucket} />
         </TabsContent>
-        <TabsContent value="advanced">
+        <TabsContent value="advanced" className="mt-0 outline-none">
           <AdvancedTab bucket={bucket} />
         </TabsContent>
       </Tabs>
@@ -110,6 +117,75 @@ export function BucketSettingsPage() {
 
 /* ───────────────────────── 基础：配额 / 加密 / 对象锁 ───────────────────────── */
 
+function toOptionalNumber(value: string) {
+  const trimmed = value.trim()
+  if (!trimmed) return null
+  const num = Number(trimmed)
+  if (!Number.isFinite(num) || num <= 0) return null
+  return Math.floor(num)
+}
+
+function UsageMetric({
+  icon,
+  label,
+  value,
+  limit,
+  percent,
+  hint,
+}: {
+  icon: React.ReactNode
+  label: string
+  value: string
+  limit: string
+  percent: number | null
+  hint: string
+}) {
+  const progressClass =
+    percent == null
+      ? ""
+      : percent >= 100
+        ? "[&>[data-slot=progress-track]]:h-1.5 [&>[data-slot=progress-track]]:bg-[var(--rose-soft)] [&_[data-slot=progress-indicator]]:bg-[var(--rose)]"
+        : percent >= 85
+          ? "[&>[data-slot=progress-track]]:h-1.5 [&>[data-slot=progress-track]]:bg-[var(--amber-soft)] [&_[data-slot=progress-indicator]]:bg-[var(--amber)]"
+          : "[&>[data-slot=progress-track]]:h-1.5 [&>[data-slot=progress-track]]:bg-[var(--surface-3)] [&_[data-slot=progress-indicator]]:bg-[var(--brand)]"
+  const percentClass =
+    percent == null
+      ? ""
+      : percent >= 100
+        ? "text-[var(--rose)]"
+        : percent >= 85
+          ? "text-[var(--amber)]"
+          : "text-[var(--brand-strong)] dark:text-[var(--brand)]"
+
+  return (
+    <div className="rounded-2xl border border-[var(--line)] bg-[var(--surface-2)]/80 p-3.5">
+      <div className="flex items-start justify-between gap-3">
+        <div className="flex min-w-0 items-start gap-2.5">
+          <span className="grid size-8 shrink-0 place-items-center rounded-lg bg-[var(--brand-soft)] text-[var(--brand-strong)] dark:text-[var(--brand)]">
+            {icon}
+          </span>
+          <div className="min-w-0">
+            <p className="text-[11.5px] font-medium text-[var(--ink-2)]">{label}</p>
+            <p className="mt-0.5 text-[10.5px] text-[var(--ink-3)]">{hint}</p>
+          </div>
+        </div>
+        {percent != null ? (
+          <span className={`font-num shrink-0 text-[11px] font-semibold ${percentClass}`}>
+            {Math.min(percent, 999.9).toFixed(1)}%
+          </span>
+        ) : null}
+      </div>
+      <div className="mt-3 flex items-baseline gap-1.5">
+        <span className="font-num text-[22px] font-semibold leading-none tracking-[-0.04em] text-[var(--ink)]">
+          {value}
+        </span>
+        <span className="font-num text-[10.5px] text-[var(--ink-3)]">{limit}</span>
+      </div>
+      {percent != null ? <Progress value={Math.min(100, percent)} className={`mt-2.5 ${progressClass}`} /> : null}
+    </div>
+  )
+}
+
 function ConfigTab({ bucket }: { bucket: string }) {
   const cfg = useAsync(() => bucketApi.config(bucket), [bucket])
   const [form, setForm] = React.useState<BucketConfig | null>(null)
@@ -118,6 +194,16 @@ function ConfigTab({ bucket }: { bucket: string }) {
   React.useEffect(() => {
     if (cfg.data) setForm(cfg.data)
   }, [cfg.data])
+
+  const dirty = React.useMemo(() => {
+    if (!form || !cfg.data) return false
+    return (
+      form.quota_bytes !== cfg.data.quota_bytes ||
+      form.quota_objects !== cfg.data.quota_objects ||
+      form.object_lock_days !== cfg.data.object_lock_days ||
+      form.encryption !== cfg.data.encryption
+    )
+  }, [form, cfg.data])
 
   const save = async () => {
     if (!form) return
@@ -138,6 +224,10 @@ function ConfigTab({ bucket }: { bucket: string }) {
     }
   }
 
+  const reset = () => {
+    if (cfg.data) setForm(cfg.data)
+  }
+
   if (cfg.error) return <ErrorState error={cfg.error} onRetry={cfg.reload} />
   if (cfg.initialLoading || !form) return <LoadingRows rows={5} />
 
@@ -145,76 +235,181 @@ function ConfigTab({ bucket }: { bucket: string }) {
   const objPct = form.quota_objects ? Math.min(100, (form.used_objects / form.quota_objects) * 100) : null
 
   return (
-    <div className="grid gap-3 lg:grid-cols-2">
-      <Panel title="用量" icon={<Settings2Icon className="size-3.5" />}>
-        <div className="flex flex-col gap-3">
-          <div className="flex flex-col gap-2">
-            <div className="flex items-baseline justify-between text-[12px]">
-              <span className="text-[var(--ink-3)]">存储空间</span>
-              <span className="font-num">
-                {formatBytes(form.used_bytes)}
-                {form.quota_bytes ? ` / ${formatBytes(form.quota_bytes)}` : ""}
-              </span>
-            </div>
-            {usedPct != null ? (
-              <Progress
-                value={usedPct}
-                className="[&>[data-slot=progress-track]]:h-1.5 [&>[data-slot=progress-track]]:bg-[var(--surface-3)] [&_[data-slot=progress-indicator]]:bg-[var(--brand)]"
-              />
-            ) : null}
+    <div className="grid items-start gap-3.5 xl:grid-cols-[minmax(0,0.86fr)_minmax(0,1.45fr)]">
+      <Panel
+        title="用量概览"
+        icon={<ActivityIcon className="size-3.5" />}
+        extra={<Badge variant="secondary" className="font-normal">实时统计</Badge>}
+      >
+        <div className="flex h-full flex-col gap-3">
+          <div className="flex flex-col gap-2.5">
+            <UsageMetric
+              icon={<HardDriveIcon className="size-4" />}
+              label="存储空间"
+              value={formatBytes(form.used_bytes)}
+              limit={form.quota_bytes ? `/ ${formatBytes(form.quota_bytes)}` : "/ 不限"}
+              percent={usedPct}
+              hint={usedPct != null ? "当前已用容量占比" : "未设置容量配额"}
+            />
+            <UsageMetric
+              icon={<BoxesIcon className="size-4" />}
+              label="对象数量"
+              value={formatNumber(form.used_objects)}
+              limit={form.quota_objects ? `/ ${formatNumber(form.quota_objects)}` : "/ 不限"}
+              percent={objPct}
+              hint={objPct != null ? "当前对象数占比" : "未设置对象数配额"}
+            />
           </div>
-          <div className="flex flex-col gap-2">
-            <div className="flex items-baseline justify-between text-[12px]">
-              <span className="text-[var(--ink-3)]">对象数量</span>
-              <span className="font-num">
-                {formatNumber(form.used_objects)}
-                {form.quota_objects ? ` / ${formatNumber(form.quota_objects)}` : ""}
-              </span>
+
+          <Separator />
+
+          <div className="grid gap-2.5 sm:grid-cols-2 xl:grid-cols-1 2xl:grid-cols-2">
+            <div className="rounded-xl border border-[var(--line)] bg-[var(--surface-2)]/70 px-3 py-2.5">
+              <div className="flex items-center gap-1.5 text-[10.5px] text-[var(--ink-3)]">
+                <ShieldCheckIcon className="size-3.5" />
+                服务端加密
+              </div>
+              <p className="mt-1.5 text-[12px] font-medium text-[var(--ink)]">
+                {form.encryption ? "已开启 SSE" : "未开启"}
+              </p>
+              <p className="mt-0.5 text-[10px] leading-4 text-[var(--ink-3)]">
+                {form.encryption ? "新写入对象自动加密存储" : "对象按明文方式存储"}
+              </p>
             </div>
-            {objPct != null ? (
-              <Progress
-                value={objPct}
-                className="[&>[data-slot=progress-track]]:h-1.5 [&>[data-slot=progress-track]]:bg-[var(--surface-3)] [&_[data-slot=progress-indicator]]:bg-[var(--brand)]"
-              />
-            ) : null}
+            <div className="rounded-xl border border-[var(--line)] bg-[var(--surface-2)]/70 px-3 py-2.5">
+              <div className="flex items-center gap-1.5 text-[10.5px] text-[var(--ink-3)]">
+                <LockIcon className="size-3.5" />
+                对象锁
+              </div>
+              <p className="mt-1.5 text-[12px] font-medium text-[var(--ink)]">
+                {form.object_lock_days ? `默认 ${form.object_lock_days} 天` : "未启用"}
+              </p>
+              <p className="mt-0.5 text-[10px] leading-4 text-[var(--ink-3)]">
+                {form.object_lock_days ? "保留期内不可删除或覆盖" : "写入后可自由删除或覆盖"}
+              </p>
+            </div>
           </div>
+
+          <p className="mt-auto flex items-start gap-1.5 rounded-xl border border-[var(--line)] bg-[var(--surface-2)]/60 px-3 py-2 text-[10.5px] leading-4 text-[var(--ink-3)]">
+            <InfoIcon className="mt-0.5 size-3.5 shrink-0" />
+            达到容量或对象数配额后，新的写入请求会被拒绝；可在右侧调整限制或留空取消限制。
+          </p>
         </div>
       </Panel>
 
-      <Panel title="配额与保护" icon={<LockIcon className="size-3.5" />}>
-        <div className="flex flex-col gap-3">
-          <FormInput
-            label="容量配额（字节）"
-            value={form.quota_bytes == null ? "" : String(form.quota_bytes)}
-            onChange={(v) => setForm({ ...form, quota_bytes: v ? Number(v) : null })}
-            type="number"
-            placeholder="不限"
-          />
-          <FormInput
-            label="对象数配额"
-            value={form.quota_objects == null ? "" : String(form.quota_objects)}
-            onChange={(v) => setForm({ ...form, quota_objects: v ? Number(v) : null })}
-            type="number"
-            placeholder="不限"
-          />
-          <FormInput
-            label="对象锁默认保留天数"
-            value={form.object_lock_days == null ? "" : String(form.object_lock_days)}
-            onChange={(v) => setForm({ ...form, object_lock_days: v ? Number(v) : null })}
-            type="number"
-            placeholder="不启用"
-          />
-          <div className="flex items-center justify-between gap-3 rounded-xl border border-[var(--line)] px-3 py-2.5">
-            <span className="flex items-center gap-1.5 text-[12px] font-medium text-[var(--ink-2)]">
-              <LockIcon className="size-3.5 text-[var(--ink-3)]" />
-              服务端加密（SSE）
+      <Panel
+        title="配额与保护"
+        icon={<LockIcon className="size-3.5" />}
+        extra={
+          dirty ? (
+            <span className="inline-flex items-center gap-1.5 text-[10.5px] font-medium text-[var(--amber)]">
+              <span className="size-1.5 rounded-full bg-[var(--amber)]" />
+              有未保存修改
             </span>
-            <Switch checked={form.encryption} onCheckedChange={(v) => setForm({ ...form, encryption: v })} />
+          ) : (
+            <span className="text-[10.5px] text-[var(--ink-3)]">保存后立即生效</span>
+          )
+        }
+      >
+        <div className="flex flex-col gap-4">
+          <section className="flex flex-col gap-3">
+            <div>
+              <h3 className="text-[12px] font-semibold tracking-[-0.01em] text-[var(--ink)]">容量与数量限制</h3>
+              <p className="mt-0.5 text-[10.5px] leading-4 text-[var(--ink-3)]">
+                留空表示不限制；限额达到后新的上传与写入请求会被拒绝。
+              </p>
+            </div>
+            <div className="grid gap-3 sm:grid-cols-2">
+              <FormInput
+                label="容量配额"
+                value={form.quota_bytes == null ? "" : String(form.quota_bytes)}
+                onChange={(v) => setForm({ ...form, quota_bytes: toOptionalNumber(v) })}
+                type="number"
+                min="0"
+                placeholder="不限"
+                description={form.quota_bytes ? `约 ${formatBytes(form.quota_bytes)}` : "留空表示不限容量"}
+              />
+              <FormInput
+                label="对象数配额"
+                value={form.quota_objects == null ? "" : String(form.quota_objects)}
+                onChange={(v) => setForm({ ...form, quota_objects: toOptionalNumber(v) })}
+                type="number"
+                min="0"
+                placeholder="不限"
+                description={
+                  form.quota_objects ? `最多 ${formatNumber(form.quota_objects)} 个对象` : "留空表示不限数量"
+                }
+              />
+            </div>
+          </section>
+
+          <Separator />
+
+          <section className="flex flex-col gap-3">
+            <div>
+              <h3 className="text-[12px] font-semibold tracking-[-0.01em] text-[var(--ink)]">对象锁保护</h3>
+              <p className="mt-0.5 text-[10.5px] leading-4 text-[var(--ink-3)]">
+                为新写入的对象设置默认保留时间，保留期内不可删除或覆盖。
+              </p>
+            </div>
+            <FormInput
+              label="对象锁默认保留天数"
+              value={form.object_lock_days == null ? "" : String(form.object_lock_days)}
+              onChange={(v) => setForm({ ...form, object_lock_days: toOptionalNumber(v) })}
+              type="number"
+              min="0"
+              placeholder="不启用"
+              description="留空表示默认不启用对象锁。"
+            />
+          </section>
+
+          <Separator />
+
+          <section>
+            <div className="flex items-center justify-between gap-3 rounded-2xl border border-[var(--line)] bg-[var(--surface-2)]/80 p-3">
+              <div className="flex min-w-0 items-start gap-2.5">
+                <span className="grid size-8 shrink-0 place-items-center rounded-lg bg-[var(--brand-soft)] text-[var(--brand-strong)] dark:text-[var(--brand)]">
+                  <ShieldCheckIcon className="size-4" />
+                </span>
+                <div className="min-w-0">
+                  <p className="flex items-center gap-1.5 text-[12px] font-medium text-[var(--ink)]">
+                    服务端加密（SSE）
+                    {form.encryption ? (
+                      <span className="rounded-full bg-[var(--brand-soft)] px-1.5 py-0.5 text-[9.5px] font-medium text-[var(--brand-strong)] dark:text-[var(--brand)]">
+                        已开启
+                      </span>
+                    ) : null}
+                  </p>
+                  <p className="mt-0.5 text-[10.5px] leading-4 text-[var(--ink-3)]">
+                    开启后新写入对象由服务端自动加密存储，读取时透明解密。
+                  </p>
+                </div>
+              </div>
+              <Switch checked={form.encryption} onCheckedChange={(v) => setForm({ ...form, encryption: v })} />
+            </div>
+          </section>
+
+          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--line)] pt-3">
+            <p className="text-[10.5px] text-[var(--ink-3)]">
+              {dirty ? "当前有未保存的更改" : "配置已与服务器同步"}
+            </p>
+            <div className="flex items-center gap-2">
+              <Button
+                variant="outline"
+                size="sm"
+                className="h-9 rounded-[10px]"
+                disabled={saving || !dirty}
+                onClick={reset}
+              >
+                <RotateCcwIcon className="size-3.5" />
+                重置
+              </Button>
+              <Button size="sm" className="h-9 rounded-[10px] px-3.5" disabled={saving || !dirty} onClick={() => void save()}>
+                <SaveIcon className="size-3.5" />
+                {saving ? "保存中…" : "保存更改"}
+              </Button>
+            </div>
           </div>
-          <Button onClick={() => void save()} disabled={saving} className="self-start">
-            <SaveIcon className="size-4" />
-            {saving ? "保存中…" : "保存"}
-          </Button>
         </div>
       </Panel>
     </div>
@@ -241,35 +436,86 @@ function VersioningTab({ bucket }: { bucket: string }) {
   }
 
   const current = state.data?.status ?? "disabled"
+  const enabled = current === "enabled"
+  const suspended = current === "suspended"
 
   if (state.error) return <ErrorState error={state.error} onRetry={state.reload} />
 
   return (
-    <Panel title="版本控制" icon={<GitBranchIcon className="size-3.5" />}>
-      {state.initialLoading ? (
-        <LoadingRows rows={2} className="border-0 shadow-none" />
-      ) : (
+    <div className="grid items-start gap-3.5 xl:grid-cols-[minmax(0,1.25fr)_minmax(0,0.75fr)]">
+      <Panel
+        title="版本控制"
+        icon={<GitBranchIcon className="size-3.5" />}
+        extra={
+          <Badge variant={enabled ? "default" : "secondary"}>
+            {enabled ? "已开启" : suspended ? "已暂停" : "未开启"}
+          </Badge>
+        }
+      >
+        {state.initialLoading ? (
+          <LoadingRows rows={2} className="border-0 shadow-none" />
+        ) : (
+          <div className="flex flex-col gap-3">
+            <div className="flex items-start justify-between gap-4 rounded-2xl border border-[var(--line)] bg-[var(--surface-2)]/80 p-3.5">
+              <div className="flex min-w-0 items-start gap-2.5">
+                <span className="grid size-9 shrink-0 place-items-center rounded-xl bg-[var(--brand-soft)] text-[var(--brand-strong)] dark:text-[var(--brand)]">
+                  <GitBranchIcon className="size-4" />
+                </span>
+                <div className="min-w-0">
+                  <p className="text-[12.5px] font-medium text-[var(--ink)]">
+                    {enabled ? "版本控制运行中" : suspended ? "版本控制已暂停" : "尚未开启版本控制"}
+                  </p>
+                  <p className="mt-1 text-[11.5px] leading-5 text-[var(--ink-3)]">
+                    {enabled
+                      ? "每次写入都会生成新的历史版本，当前版本与历史版本均可独立管理。"
+                      : suspended
+                        ? "新写入不再产生新版本；已有历史版本仍会保留，可随时重新开启。"
+                        : "开启后可为对象保留写入历史，支持恢复或删除历史版本。"}
+                  </p>
+                </div>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <Button onClick={() => void set("enabled")} disabled={busy || enabled}>
+                <GitBranchIcon className="size-4" />
+                开启版本控制
+              </Button>
+              <Button variant="outline" onClick={() => void set("suspended")} disabled={busy || !enabled}>
+                暂停版本控制
+              </Button>
+            </div>
+          </div>
+        )}
+      </Panel>
+
+      <Panel title="版本控制说明" icon={<InfoIcon className="size-3.5" />}>
         <div className="flex flex-col gap-3">
-          <div className="flex items-center gap-2">
-            <span className="text-[12px] text-[var(--ink-3)]">当前状态</span>
-            <Badge variant={current === "enabled" ? "default" : "secondary"}>
-              {current === "enabled" ? "已开启" : current === "suspended" ? "已暂停" : "未开启"}
-            </Badge>
-          </div>
-          <p className="text-[12px] leading-5 text-[var(--ink-3)]">
-            开启后会为每次对象写入保留历史版本，可随时恢复或删除历史版本；暂停后新写入不再产生新版本。
-          </p>
-          <div className="flex flex-wrap gap-2">
-            <Button onClick={() => void set("enabled")} disabled={busy || current === "enabled"}>
-              开启版本控制
-            </Button>
-            <Button variant="outline" onClick={() => void set("suspended")} disabled={busy || current !== "enabled"}>
-              暂停
-            </Button>
-          </div>
+          {[
+            {
+              title: "写入自动留存历史",
+              text: "覆盖或删除对象时，旧版本会作为历史版本保留，可随时恢复。",
+            },
+            {
+              title: "暂停后保留已有版本",
+              text: "暂停只影响后续写入，已生成的历史版本不会丢失。",
+            },
+            {
+              title: "可配合生命周期清理",
+              text: "可在「生命周期」中设置历史版本过期天数，自动清理旧版本。",
+            },
+          ].map((item) => (
+            <div key={item.title} className="flex items-start gap-2.5">
+              <CircleCheckIcon className="mt-0.5 size-4 shrink-0 text-[var(--brand)]" />
+              <div className="min-w-0">
+                <p className="text-[11.5px] font-medium text-[var(--ink-2)]">{item.title}</p>
+                <p className="mt-0.5 text-[10.5px] leading-4 text-[var(--ink-3)]">{item.text}</p>
+              </div>
+            </div>
+          ))}
         </div>
-      )}
-    </Panel>
+      </Panel>
+    </div>
   )
 }
 
@@ -335,30 +581,63 @@ function PolicyTab({ bucket }: { bucket: string }) {
   if (policy.error) return <ErrorState error={policy.error} onRetry={policy.reload} />
 
   return (
-    <Panel title="桶策略" icon={<ShieldIcon className="size-3.5" />}>
+    <Panel
+      title="桶策略"
+      icon={<ShieldIcon className="size-3.5" />}
+      extra={
+        <div className="flex items-center gap-1.5">
+          <Button
+            size="xs"
+            variant="outline"
+            className="h-7 rounded-lg"
+            onClick={() => setText(POLICY_TEMPLATE.replace("BUCKET", bucket))}
+            disabled={saving}
+          >
+            填入模板
+          </Button>
+          <Button
+            size="xs"
+            variant="ghost"
+            className="h-7 rounded-lg text-[var(--rose)] hover:text-[var(--rose)]"
+            onClick={() => void remove()}
+            disabled={saving || !policy.data?.policy}
+          >
+            <Trash2Icon className="size-3.5" />
+            删除策略
+          </Button>
+        </div>
+      }
+    >
       {policy.initialLoading ? (
-        <div className="h-64 animate-pulse rounded-xl bg-[var(--surface-3)]" />
+        <div className="h-72 animate-pulse rounded-2xl bg-[var(--surface-3)]" />
       ) : (
         <div className="flex flex-col gap-3">
+          <div className="flex items-start gap-2 rounded-xl border border-[var(--line)] bg-[var(--surface-2)]/70 px-3 py-2 text-[10.5px] leading-4 text-[var(--ink-3)]">
+            <InfoIcon className="mt-0.5 size-3.5 shrink-0" />
+            <span>
+              使用 S3 Bucket Policy JSON 控制匿名或指定主体的访问权限；保存后会立即对该存储桶生效。
+            </span>
+          </div>
           <Textarea
             value={text}
-            onChange={(e) => setText(e.target.value)}
+            onChange={(e) => {
+              setText(e.target.value)
+              if (error) setError(null)
+            }}
             placeholder={POLICY_TEMPLATE.replace("BUCKET", bucket)}
-            className="h-[340px] resize-none rounded-xl font-mono text-[11px] leading-relaxed"
+            className="min-h-[360px] resize-y rounded-2xl border-[var(--line)] bg-[var(--surface-2)]/70 p-3.5 font-mono text-[11.5px] leading-relaxed focus-visible:border-[var(--brand)]"
             spellCheck={false}
           />
-          {error ? <p className="text-[11.5px] text-[var(--rose)]">{error}</p> : null}
-          <div className="flex flex-wrap gap-2">
-            <Button onClick={() => void save()} disabled={saving || !text.trim()}>
-              <SaveIcon className="size-4" />
-              保存策略
-            </Button>
-            <Button variant="outline" onClick={() => setText(POLICY_TEMPLATE.replace("BUCKET", bucket))} disabled={saving}>
-              填入模板
-            </Button>
-            <Button variant="ghost" onClick={() => void remove()} disabled={saving || !policy.data?.policy}>
-              <Trash2Icon className="size-4" />
-              删除策略
+          {error ? (
+            <p className="rounded-lg bg-[var(--rose-soft)] px-2.5 py-1.5 text-[11px] text-[var(--rose)]">{error}</p>
+          ) : null}
+          <div className="flex items-center justify-between gap-2 border-t border-[var(--line)] pt-3">
+            <p className="text-[10.5px] text-[var(--ink-3)]">
+              {policy.data?.policy ? "已应用自定义桶策略" : "当前未设置自定义桶策略"}
+            </p>
+            <Button size="sm" className="h-9 rounded-[10px] px-3.5" onClick={() => void save()} disabled={saving || !text.trim()}>
+              <SaveIcon className="size-3.5" />
+              {saving ? "保存中…" : "保存策略"}
             </Button>
           </div>
         </div>
@@ -476,12 +755,12 @@ function LifecycleTab({ bucket }: { bucket: string }) {
   if (lc.error) return <ErrorState error={lc.error} onRetry={lc.reload} />
 
   return (
-    <div className="flex flex-col gap-3">
+    <div className="flex flex-col gap-3.5">
       <SectionTitle
         title="生命周期规则"
-        description="后台按小时自动执行过期清理、历史版本清理、分片清理与存储层级分级转换。"
+        description="后台按小时自动执行过期清理、历史版本清理、分片清理与存储层级转换。"
         actions={
-          <Button size="sm" variant="outline" onClick={() => setRules((p) => [...p, { ...EMPTY_RULE }])}>
+          <Button size="sm" variant="outline" className="h-9 rounded-[10px]" onClick={() => setRules((p) => [...p, { ...EMPTY_RULE }])}>
             <PlusIcon className="size-3.5" />
             添加规则
           </Button>
@@ -489,134 +768,158 @@ function LifecycleTab({ bucket }: { bucket: string }) {
       />
 
       {rules.length === 0 ? (
-        <EmptyState title="还没有生命周期规则" hint="添加一条规则后，后台会按小时自动执行。" />
+        <EmptyState
+          title="还没有生命周期规则"
+          hint="添加一条规则后，后台会按小时自动执行过期清理、版本清理与存储层级转换。"
+          icon={<ClockIcon className="size-4" />}
+          action={
+            <Button size="sm" variant="outline" className="h-9 rounded-[10px]" onClick={() => setRules([{ ...EMPTY_RULE }])}>
+              <PlusIcon className="size-3.5" />
+              添加第一条规则
+            </Button>
+          }
+        />
       ) : (
-        rules.map((rule, i) => (
-          <Panel key={rule.id ?? i} className="bg-[var(--surface-2)]">
-            <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
-              <FormInput
-                label="前缀"
-                value={rule.prefix}
-                onChange={(v) => update(i, { prefix: v })}
-                placeholder="留空 = 整个桶"
-                className="font-mono text-xs"
-              />
-              <FormInput
-                label="过期天数"
-                value={rule.expire_days ? String(rule.expire_days) : ""}
-                onChange={(v) => update(i, { expire_days: Number(v) || 0 })}
-                type="number"
-                placeholder="不启用"
-              />
-              <DatePicker
-                label="过期日期（UTC）"
-                value={rule.expire_date ?? ""}
-                onChange={(v) => update(i, { expire_date: v || null })}
-                placeholder="不启用"
-              />
-              <FormInput
-                label="未完成分片清理（天）"
-                value={rule.abort_multipart_days ? String(rule.abort_multipart_days) : ""}
-                onChange={(v) => update(i, { abort_multipart_days: Number(v) || 0 })}
-                type="number"
-                placeholder="不启用"
-              />
-              <FormInput
-                label="历史版本过期（天）"
-                value={rule.noncurrent_expire_days ? String(rule.noncurrent_expire_days) : ""}
-                onChange={(v) => update(i, { noncurrent_expire_days: Number(v) || 0 })}
-                type="number"
-                placeholder="不启用"
-              />
-              <div className="flex flex-col gap-1.5">
-                <span className="text-[12px] font-medium text-[var(--ink-2)]">标签匹配（键 / 值）</span>
-                <div className="flex gap-2">
-                  <Input
-                    value={rule.tag_key ?? ""}
-                    placeholder="键"
-                    onChange={(e) => update(i, { tag_key: e.target.value || null })}
-                    className="h-10 min-w-0 flex-1 rounded-[10px] font-mono text-xs"
-                  />
-                  <Input
-                    value={rule.tag_value ?? ""}
-                    placeholder="值"
-                    onChange={(e) => update(i, { tag_value: e.target.value || null })}
-                    className="h-10 min-w-0 flex-1 rounded-[10px] font-mono text-xs"
-                  />
-                </div>
-              </div>
-            </div>
-            <div className="mt-3 rounded-xl border border-[var(--line)] bg-[var(--card)] p-3">
-              <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <p className="text-[12px] font-medium text-[var(--ink-2)]">存储层级转换</p>
-                  <p className="text-[10.5px] text-[var(--ink-3)]">
-                    对象达到设定天数后按顺序转为更冷层级（只升级不降级），可配置多级转换。
-                  </p>
-                </div>
-                <Button size="xs" variant="outline" onClick={() => addTransition(i)}>
-                  <PlusIcon className="size-3" />
-                  添加转换层级
+        <div className="flex flex-col gap-3">
+          {rules.map((rule, i) => (
+            <Panel
+              key={rule.id ?? i}
+              title={`规则 ${i + 1}${rule.prefix ? ` · ${rule.prefix}` : ""}`}
+              icon={<ClockIcon className="size-3.5" />}
+              extra={
+                <Button
+                  variant="ghost"
+                  size="xs"
+                  className="h-7 rounded-lg text-[var(--rose)] hover:text-[var(--rose)]"
+                  onClick={() => setRules((p) => p.filter((_, j) => j !== i))}
+                >
+                  <Trash2Icon className="size-3.5" />
+                  移除
                 </Button>
-              </div>
-              {(rule.transitions ?? []).length === 0 ? (
-                <p className="text-[11px] text-[var(--ink-3)]">未配置存储层级转换</p>
-              ) : (
-                <div className="flex flex-col gap-2">
-                  {(rule.transitions ?? []).map((t, ti) => (
-                    <div key={ti} className="grid gap-2 sm:grid-cols-[1fr_140px_auto] sm:items-end">
-                      <FormSelect
-                        label="目标存储类"
-                        value={t.storage_class}
-                        onChange={(v) => updateTransition(i, ti, { storage_class: v })}
-                        options={TRANSITION_CLASSES}
-                      />
-                      <FormInput
-                        label="天数"
-                        value={t.days ? String(t.days) : ""}
-                        onChange={(v) => updateTransition(i, ti, { days: Number(v) || 0 })}
-                        type="number"
-                        min="1"
-                        placeholder="30"
-                      />
-                      <Button
-                        variant="ghost"
-                        size="icon-sm"
-                        aria-label="移除转换层级"
-                        className="mb-1 text-[var(--rose)] hover:text-[var(--rose)]"
-                        onClick={() => removeTransition(i, ti)}
-                      >
-                        <Trash2Icon className="size-3.5" />
-                      </Button>
-                    </div>
-                  ))}
+              }
+            >
+              <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
+                <FormInput
+                  label="前缀"
+                  value={rule.prefix}
+                  onChange={(v) => update(i, { prefix: v })}
+                  placeholder="留空 = 整个桶"
+                  className="font-mono text-xs"
+                />
+                <FormInput
+                  label="过期天数"
+                  value={rule.expire_days ? String(rule.expire_days) : ""}
+                  onChange={(v) => update(i, { expire_days: Number(v) || 0 })}
+                  type="number"
+                  placeholder="不启用"
+                />
+                <DatePicker
+                  label="过期日期（UTC）"
+                  value={rule.expire_date ?? ""}
+                  onChange={(v) => update(i, { expire_date: v || null })}
+                  placeholder="不启用"
+                />
+                <FormInput
+                  label="未完成分片清理（天）"
+                  value={rule.abort_multipart_days ? String(rule.abort_multipart_days) : ""}
+                  onChange={(v) => update(i, { abort_multipart_days: Number(v) || 0 })}
+                  type="number"
+                  placeholder="不启用"
+                />
+                <FormInput
+                  label="历史版本过期（天）"
+                  value={rule.noncurrent_expire_days ? String(rule.noncurrent_expire_days) : ""}
+                  onChange={(v) => update(i, { noncurrent_expire_days: Number(v) || 0 })}
+                  type="number"
+                  placeholder="不启用"
+                />
+                <div className="flex flex-col gap-1.5">
+                  <span className="text-[12px] font-medium text-[var(--ink-2)]">标签匹配（键 / 值）</span>
+                  <div className="flex gap-2">
+                    <Input
+                      value={rule.tag_key ?? ""}
+                      placeholder="键"
+                      onChange={(e) => update(i, { tag_key: e.target.value || null })}
+                      className="h-10 min-w-0 flex-1 rounded-[10px] font-mono text-xs md:h-9"
+                    />
+                    <Input
+                      value={rule.tag_value ?? ""}
+                      placeholder="值"
+                      onChange={(e) => update(i, { tag_value: e.target.value || null })}
+                      className="h-10 min-w-0 flex-1 rounded-[10px] font-mono text-xs md:h-9"
+                    />
+                  </div>
                 </div>
-              )}
-            </div>
-            <div className="mt-3">
-              <Button
-                variant="ghost"
-                size="sm"
-                className="text-[var(--rose)] hover:text-[var(--rose)]"
-                onClick={() => setRules((p) => p.filter((_, j) => j !== i))}
-              >
-                <Trash2Icon className="size-3.5" />
-                移除此规则
-              </Button>
-            </div>
-          </Panel>
-        ))
+              </div>
+
+              <div className="mt-3.5 rounded-2xl border border-[var(--line)] bg-[var(--surface-2)]/70 p-3.5">
+                <div className="mb-2.5 flex flex-wrap items-start justify-between gap-2">
+                  <div>
+                    <p className="text-[12px] font-medium text-[var(--ink-2)]">存储层级转换</p>
+                    <p className="mt-0.5 text-[10.5px] leading-4 text-[var(--ink-3)]">
+                      对象达到设定天数后按顺序转为更冷层级（只升级不降级），可配置多级转换。
+                    </p>
+                  </div>
+                  <Button size="xs" variant="outline" className="h-7 rounded-lg" onClick={() => addTransition(i)}>
+                    <PlusIcon className="size-3" />
+                    添加转换层级
+                  </Button>
+                </div>
+                {(rule.transitions ?? []).length === 0 ? (
+                  <p className="rounded-lg border border-dashed border-[var(--line)] px-2.5 py-2 text-[11px] text-[var(--ink-3)]">
+                    未配置存储层级转换
+                  </p>
+                ) : (
+                  <div className="flex flex-col gap-2">
+                    {(rule.transitions ?? []).map((t, ti) => (
+                      <div key={ti} className="grid gap-2 sm:grid-cols-[1fr_140px_auto] sm:items-end">
+                        <FormSelect
+                          label="目标存储类"
+                          value={t.storage_class}
+                          onChange={(v) => updateTransition(i, ti, { storage_class: v })}
+                          options={TRANSITION_CLASSES}
+                        />
+                        <FormInput
+                          label="天数"
+                          value={t.days ? String(t.days) : ""}
+                          onChange={(v) => updateTransition(i, ti, { days: Number(v) || 0 })}
+                          type="number"
+                          min="1"
+                          placeholder="30"
+                        />
+                        <Button
+                          variant="ghost"
+                          size="icon-sm"
+                          aria-label="移除转换层级"
+                          className="mb-0.5 text-[var(--rose)] hover:text-[var(--rose)]"
+                          onClick={() => removeTransition(i, ti)}
+                        >
+                          <Trash2Icon className="size-3.5" />
+                        </Button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </Panel>
+          ))}
+        </div>
       )}
 
-      <div className="flex gap-2">
-        <Button onClick={() => void save()} disabled={saving}>
-          <SaveIcon className="size-4" />
-          {saving ? "保存中…" : "保存规则"}
-        </Button>
-        <Button variant="outline" onClick={() => lc.reload()}>
-          <RefreshCwIcon className="size-4" />
-          重新载入
-        </Button>
+      <div className="sticky bottom-3 z-10 flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-[var(--line)] bg-[var(--card)]/90 px-3.5 py-2.5 shadow-[var(--shadow-lift)] backdrop-blur-md">
+        <p className="text-[11px] text-[var(--ink-3)]">
+          {rules.length > 0 ? `共 ${rules.length} 条规则 · 保存后按小时自动执行` : "暂无规则，添加后可保存"}
+        </p>
+        <div className="flex items-center gap-2">
+          <Button variant="outline" size="sm" className="h-9 rounded-[10px]" onClick={() => lc.reload()}>
+            <RefreshCwIcon className="size-3.5" />
+            重新载入
+          </Button>
+          <Button size="sm" className="h-9 rounded-[10px] px-3.5" onClick={() => void save()} disabled={saving}>
+            <SaveIcon className="size-3.5" />
+            {saving ? "保存中…" : "保存规则"}
+          </Button>
+        </div>
       </div>
     </div>
   )
@@ -696,8 +999,9 @@ function AdvancedTab({ bucket }: { bucket: string }) {
   }
 
   return (
-    <div className="flex flex-col gap-3">
-      <div className="grid gap-3 lg:grid-cols-2">
+    <div className="flex flex-col gap-4">
+      <SectionTitle title="站点与事件" description="静态网站、跨桶复制、事件通知、访问日志与清单导出。" />
+      <div className="grid gap-3.5 lg:grid-cols-2">
         <Panel title="静态网站" icon={<GlobeIcon className="size-3.5" />}>
           <div className="flex flex-col gap-3">
             <div className="flex items-center justify-between gap-3 rounded-xl border border-[var(--line)] px-3 py-2.5">
@@ -960,7 +1264,7 @@ function AdvancedTab({ bucket }: { bucket: string }) {
         </Panel>
       </div>
 
-      <Separator />
+      <SectionTitle title="备份与恢复" description="导出整桶备份、从 ZIP 恢复，以及处理未完成的分片上传。" />
 
       <Panel title="备份与恢复" icon={<DownloadIcon className="size-3.5" />}>
         <div className="flex flex-col gap-3">
