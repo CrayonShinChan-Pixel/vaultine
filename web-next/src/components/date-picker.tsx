@@ -128,7 +128,6 @@ export function DatePicker(props: BasePickerProps) {
         defaultMonth={date}
         startMonth={new Date(2000, 0)}
         endMonth={new Date(2100, 11)}
-        captionLayout="dropdown"
         locale={zhCN}
         onSelect={(next) => {
           onChange(next ? format(next, "yyyy-MM-dd") : "")
@@ -167,7 +166,6 @@ export function DateTimePicker(props: BasePickerProps) {
         defaultMonth={date}
         startMonth={new Date(2000, 0)}
         endMonth={new Date(2100, 11)}
-        captionLayout="dropdown"
         locale={zhCN}
         onSelect={setDate}
       />
